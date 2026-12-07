@@ -1,0 +1,75 @@
+# Workspace root: one repository, many small crates that build together.
+# See docs/ARCHITECTURE.md for how the crates fit.
+#
+# Useful commands (run from this folder):
+#   cargo build                  build everything (debug)
+#   cargo run -p sandbox         run the sandbox game
+#   cargo run -p sandbox --release   run it fast (ALWAYS measure in release)
+#   cargo test --workspace       run every crate's tests
+#   cargo clippy --workspace     lint for bugs and slow code
+#   cargo doc --open             browse the docs, including each crate's plan
+
+[workspace]
+resolver = "3"
+members = ["crates/*", "games/*"]
+
+# Shared by every crate: they write `version.workspace = true` etc.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Internal crates. A member depends on one with `kiln-math.workspace = true`.
+[workspace.dependencies]
+kiln-math = { path = "crates/math" }
+kiln-trace = { path = "crates/trace", default-features = false }
+kiln-alloc = { path = "crates/alloc" }
+kiln-input = { path = "crates/input" }
+kiln-render = { path = "crates/render" }
+kiln-platform = { path = "crates/platform" }
+kiln-debug = { path = "crates/debug" }
+kiln-runtime = { path = "crates/runtime" }
+kiln = { path = "crates/kiln" }
+
+# Lints every crate opts into with `[lints] workspace = true`.
+[workspace.lints.rust]
+# `unsafe` is denied everywhere. The one crate that needs it (kiln-alloc)
+# allows it explicitly, so unsafe code stays fenced in one place.
+unsafe_code = "deny"
+
+[workspace.lints.cargo]
+# The crate stubs declare their dependencies before any code uses them, which
+# makes Cargo warn "unused dependency". Delete this line once Phase 7 is done,
+# so the warning catches dependencies you really no longer need.
+unused_dependencies = "allow"
+
+[workspace.lints.clippy]
+# Clippy's "perf" group flags code that is needlessly slow.
+perf = { level = "warn", priority = -1 }
+# Flags taking ownership when a borrow would do (needless copies/moves).
+needless_pass_by_value = "warn"
+# Small Copy types (Vec2, Color) are faster passed by value than by reference.
+trivially_copy_pass_by_ref = "warn"
+# Big structs passed by value get memcpy'd. Pass a reference instead.
+large_types_passed_by_value = "warn"
+# Big arrays on the stack can overflow it. Put them in a Vec, allocated once.
+large_stack_arrays = "warn"
+
+# Debug builds of Rust are very slow (often 10-50x). This keeps your own code
+# quick to compile but lightly optimized, and fully optimizes dependencies.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"                 # optimize across crate boundaries
+codegen-units = 1            # slower compile, faster code
+debug = "line-tables-only"   # profilers can still show file:line
+
+# `cargo build --profile profiling`: release speed plus full debug info,
+# for use with samply / perf.
+[profile.profiling]
+inherits = "release"
+debug = true

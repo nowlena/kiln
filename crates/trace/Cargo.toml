@@ -1,0 +1,17 @@
+[package]
+name = "kiln-trace"
+description = "Frame timing, profiling zones, counters, and trace export."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+
+[features]
+# Off by default. The `kiln` crate turns it on with its `trace` feature.
+# When off, every zone!() call compiles to nothing.
+enabled = []
+
+[lints]
+workspace = true

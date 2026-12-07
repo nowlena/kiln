@@ -1,0 +1,12 @@
+[package]
+name = "kiln-alloc"
+description = "Counting global allocator so every frame reports its heap allocations."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

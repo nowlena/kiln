@@ -1,0 +1,12 @@
+[package]
+name = "sandbox"
+description = "Scratch game for trying out engine pieces as you build them."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiln.workspace = true
+
+[lints]
+workspace = true

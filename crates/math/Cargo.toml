@@ -1,0 +1,12 @@
+[package]
+name = "kiln-math"
+description = "Small, Copy math types: Vec2, Rect, Color, a seeded RNG."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

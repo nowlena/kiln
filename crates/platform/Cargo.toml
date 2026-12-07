@@ -1,0 +1,14 @@
+[package]
+name = "kiln-platform"
+description = "The only crate that talks to the OS: window, events, presenting pixels."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiln-input.workspace = true
+kiln-trace.workspace = true
+# Phase 4 adds: winit and softbuffer (via `cargo add`).
+
+[lints]
+workspace = true
