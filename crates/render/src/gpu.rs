@@ -6,7 +6,8 @@ use kiln_alloc::Scope;
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake};
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
 
@@ -63,8 +64,24 @@ pub struct Gpu {
     pub(crate) adapter: wgpu::Adapter,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
+    /// Staging belts for uploads (D37), lent out one per
+    /// [`crate::FrameEncoder`] and given back when it is submitted. A belt
+    /// serves one encoder at a time (frames built on two threads at once
+    /// would otherwise reuse each other's staging buffers too early), so
+    /// there is one per frame being built at the same moment: usually one.
+    pub(crate) belts: Mutex<Vec<wgpu::util::StagingBelt>>,
+    /// Numbers frames ([`crate::FrameEncoder`]), so renderers know when a
+    /// new frame starts.
+    pub(crate) frames: AtomicU64,
+    /// The device has `TIMESTAMP_QUERY` (D41).
+    pub(crate) timestamps: bool,
     info: GpuInfo,
 }
+
+/// The staging belt's chunk size: bigger than any one frame's upload of a
+/// typical overlay (25,000 instances are 800 KB). Bigger uploads get a
+/// dedicated buffer, which the belt then keeps and reuses.
+pub(crate) const BELT_CHUNK: u64 = 1 << 20;
 
 impl fmt::Debug for Gpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -138,8 +155,12 @@ impl Gpu {
     }
 
     fn open(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Gpu, RenderError> {
+        // GPU timing where the GPU supports it (D41); everything else is
+        // core WebGPU.
+        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kiln"),
+            required_features: features,
             // Everything the GPU can do: later phases need more than the
             // defaults (storage buffers, bigger textures).
             required_limits: adapter.limits(),
@@ -147,11 +168,15 @@ impl Gpu {
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
         let info = info_of(&adapter.get_info());
+        let belts = Mutex::new(Vec::with_capacity(4));
         Ok(Gpu {
             instance,
             adapter,
             device,
             queue,
+            belts,
+            frames: AtomicU64::new(0),
+            timestamps: !features.is_empty(),
             info,
         })
     }
@@ -160,6 +185,13 @@ impl Gpu {
     #[must_use]
     pub fn info(&self) -> &GpuInfo {
         &self.info
+    }
+
+    /// Whether this GPU can time its own work (timestamp queries, D41). A
+    /// [`GpuTimer`](crate::GpuTimer) does nothing without it.
+    #[must_use]
+    pub fn can_time_gpu(&self) -> bool {
+        self.timestamps
     }
 
     /// Waits until the GPU has finished all submitted work.

@@ -5,9 +5,12 @@
 #
 # Windows programs don't see WSL's environment variables unless WSLENV lists
 # them, so this passes on the ones kiln and its libraries read.
+# WSL_DISTRO_NAME lets a program find its shader files through
+# \\wsl.localhost\<distro>\..., for hot reload (docs/DECISIONS.md D40).
 for name in RUST_BACKTRACE RUST_LOG RUST_TEST_THREADS RUST_MIN_STACK \
     WGPU_BACKEND WGPU_ADAPTER_NAME WGPU_POWER_PREF WGPU_DEBUG WGPU_VALIDATION \
-    KILN_REQUIRE_GPU KILN_UNCAPPED KILN_FRAMES; do
+    KILN_REQUIRE_GPU KILN_UNCAPPED KILN_FRAMES KILN_SHADER_RELOAD \
+    WSL_DISTRO_NAME; do
     if [ -n "$(printenv "$name")" ]; then
         WSLENV="${WSLENV:+$WSLENV:}$name"
     fi

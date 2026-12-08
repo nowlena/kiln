@@ -1,12 +1,17 @@
 //! Sandbox: a scratch program for trying each engine piece as it is built.
 //!
-//! Right now (Phase 4) it:
+//! Right now (Phase 5) it:
 //! 1. shows which everyday Rust lines allocate and which don't;
 //! 2. opens a window and runs frames until you press Escape: fake game work
-//!    on two threads (see `lib.rs`), a drifting background and a few
-//!    thousand spinning triangles (Up / Down: twice as many / half);
-//! 3. prints the GPU, the frame timings and the allocations per frame by
-//!    scope (kiln's own must be 0), and exports a Perfetto trace.
+//!    on two threads (see `lib.rs`), a drifting background, a few thousand
+//!    spinning triangles (Up / Down: twice as many / half), and a spinning
+//!    wireframe cube;
+//! 3. draws an overlay with live numbers: frame time, GPU time, allocations
+//!    per frame by scope (kiln's own must be 0) and a frame-time graph;
+//! 4. reloads its shaders when you edit them: change a file in
+//!    `crates/render/src/shaders/` while it runs;
+//! 5. prints the GPU, the frame timings and the allocations at the end, and
+//!    exports a Perfetto trace, with the GPU's own timings on a "GPU" track.
 //!
 //! Run it on Windows with `cargo win -p sandbox --profile fast` (or
 //! `--release` for numbers you record). Open `sandbox.pftrace` at
@@ -15,6 +20,7 @@
 //! Environment variables:
 //! - `KILN_UNCAPPED=1`: no vsync, as many frames as the GPU can draw;
 //! - `KILN_FRAMES=600`: close by itself after that many frames;
+//! - `KILN_SHADER_RELOAD=0`: don't watch the shader files;
 //! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!
 //! With `--features backtraces`, it also prints which call stacks allocated

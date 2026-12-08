@@ -36,6 +36,7 @@ mod macros;
 
 mod aabb;
 mod color;
+mod color_tables;
 mod mat4;
 mod quat;
 mod rng;
@@ -45,7 +46,7 @@ mod vec3;
 mod vec4;
 
 pub use aabb::Aabb;
-pub use color::Color;
+pub use color::{Color, LinearRgba, linear_to_srgb8, srgb8_to_linear};
 pub use mat4::Mat4;
 pub use quat::Quat;
 pub use rng::{Rng, hash64};

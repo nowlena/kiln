@@ -19,6 +19,9 @@ bytemuck = { version = "1.25", features = ["derive"] }
 [dev-dependencies]
 # The benchmark compares kiln against raw wgpu calls.
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal", "gles"] }
+# Checks every .wgsl file without a GPU (D40). The same version wgpu builds,
+# so it costs no extra compile.
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 
 [lib]
 bench = false

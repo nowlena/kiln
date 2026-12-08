@@ -760,6 +760,7 @@ dependencies = [
  "kiln-alloc",
  "kiln-math",
  "kiln-trace",
+ "naga",
  "wgpu",
 ]
 

@@ -1,8 +1,8 @@
 //! CPU cost of submitting draws: `cargo bench -p kiln-render`, or on
-//! Windows `cargo win --release -p kiln-render --bench draws`.
+//! Windows `cargo bench --target x86_64-pc-windows-gnullvm -p kiln-render`.
 //! Choose the API with `WGPU_BACKEND=vulkan` (or `dx12`, `gl`).
 //!
-//! Rewrites D21's measurement: 10,000 small triangles drawn into an
+//! Part 1 rewrites D21's measurement: 10,000 small triangles drawn into an
 //! offscreen 1920 × 1080 target,
 //! - one draw call per triangle (a dynamic uniform offset each),
 //! - the same draws prerecorded once as a render bundle,
@@ -10,12 +10,21 @@
 //! - kiln's [`TriangleRenderer::draw`] (one instanced draw, plus uploading
 //!   the 10,000 instances, 320 KB, every frame).
 //!
+//! Part 2 is Phase 5's load (D37): 10,000 rects, 10,000 lines, 5,000
+//! glyphs, all three together, and 10,000 3D lines. "fill" is the game's
+//! side (recording into a `Canvas`), "draw" is kiln's (upload, record,
+//! submit), "gpu" the GPU's own time from a `GpuTimer`.
+//!
 //! "CPU" is recording plus submitting; the GPU's own time is excluded (each
 //! frame waits for the GPU before the next starts). p50 and p99 of 300
 //! frames, after 30 warm-up frames. Allocations are wgpu's, per frame.
 
 use kiln_alloc::CountingAlloc;
-use kiln_render::{Gpu, Offscreen, Triangle, TriangleRenderer};
+use kiln_math::{Color, LinearRgba, Mat4, Vec2, Vec3};
+use kiln_render::{
+    Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Offscreen,
+    Triangle, TriangleRenderer,
+};
 use std::time::Instant;
 
 #[global_allocator]
@@ -309,8 +318,203 @@ fn main() {
         .collect();
     measure(
         "kiln TriangleRenderer::draw (+upload)",
-        || renderer.draw(&gpu, target.target(), [0.0, 0.0, 0.0, 1.0], &triangles),
+        || {
+            let mut frame = FrameEncoder::new(&gpu, None);
+            {
+                let mut pass = frame.pass(target.target(), Some(LinearRgba::BLACK), "bench");
+                renderer.draw(&mut pass, &triangles);
+            }
+            frame.submit();
+        },
         || gpu.wait_idle(),
+    );
+
+    phase5(&gpu, &target);
+}
+
+/// xorshift: the same scenes every run.
+struct Xs(u64);
+impl Xs {
+    fn f(&mut self, max: f32) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32 * max
+    }
+    fn color(&mut self) -> Color {
+        Color(((self.0 >> 8) as u32) | 0xFF00_0000)
+    }
+}
+
+/// What one Phase 5 scene puts on the canvas.
+#[derive(Clone, Copy)]
+struct Scene {
+    rects: usize,
+    lines: usize,
+    glyphs: usize,
+}
+
+fn fill(c: &mut Canvas, scene: Scene) {
+    let mut r = Xs(0x9E37_79B9_7F4A_7C15);
+    c.clear();
+    for _ in 0..scene.rects {
+        let color = r.color();
+        c.rect(
+            Vec2::new(r.f(1900.0), r.f(1060.0)),
+            Vec2::new(16.0, 16.0),
+            color,
+        );
+    }
+    for _ in 0..scene.lines {
+        let a = Vec2::new(r.f(1880.0) + 20.0, r.f(1040.0) + 20.0);
+        let b = a + Vec2::new(r.f(40.0) - 20.0, r.f(40.0) - 20.0);
+        let color = r.color();
+        c.line(a, b, 1.0, color);
+    }
+    // 5,000 glyphs as 50 lines of 100 characters, at 2x.
+    const TEXT: &str = "The quick brown fox jumps over the lazy dog 0123456789 !?#%&*()[]{}<> frame 16.67 ms p99 gpu 52 us";
+    let mut left = scene.glyphs;
+    let mut y = 0.0;
+    while left > 0 {
+        let n = left.min(TEXT.len());
+        c.text(Vec2::new(r.f(200.0), y), 2, Color::WHITE, &TEXT[..n]);
+        left -= TEXT[..n].chars().filter(|&ch| ch != ' ').count().min(left);
+        y += 20.0;
+    }
+}
+
+fn phase5(gpu: &Gpu, target: &Offscreen) {
+    println!("\nPhase 5 (D37): fill = recording the canvas, draw = upload + record + submit");
+    let mut canvas_renderer = CanvasRenderer::new(gpu, target.format(), 32_768);
+    let mut line_renderer = LineRenderer::new(gpu, target.format(), 16_384);
+    let mut timer = GpuTimer::new(gpu);
+    let mut canvas = Canvas::with_capacity(32_768);
+    let mut lines = Lines3d::with_capacity(16_384);
+    let scenes = [
+        (
+            "10,000 rects 16x16",
+            Scene {
+                rects: 10_000,
+                lines: 0,
+                glyphs: 0,
+            },
+        ),
+        (
+            "10,000 lines ~28 px",
+            Scene {
+                rects: 0,
+                lines: 10_000,
+                glyphs: 0,
+            },
+        ),
+        (
+            "5,000 glyphs at 2x",
+            Scene {
+                rects: 0,
+                lines: 0,
+                glyphs: 5_000,
+            },
+        ),
+        (
+            "all of it (25,000)",
+            Scene {
+                rects: 10_000,
+                lines: 10_000,
+                glyphs: 5_000,
+            },
+        ),
+    ];
+    for (name, scene) in scenes {
+        fill(&mut canvas, scene);
+        let n = canvas.len();
+        let (mut fill_us, mut draw_us, mut gpu_us, mut allocs) =
+            (Vec::new(), Vec::new(), Vec::new(), 0);
+        for i in 0..WARM_UP + FRAMES {
+            let t = Instant::now();
+            fill(&mut canvas, scene);
+            let filled = t.elapsed().as_secs_f64() * 1e6;
+            let a = kiln_alloc::stats();
+            let t = Instant::now();
+            let mut frame = FrameEncoder::new(gpu, Some(&mut timer));
+            {
+                let mut pass = frame.pass(target.target(), Some(LinearRgba::BLACK), "2d");
+                canvas_renderer.draw(&mut pass, &canvas);
+            }
+            frame.submit();
+            let drawn = t.elapsed().as_secs_f64() * 1e6;
+            let d = kiln_alloc::stats().since(a);
+            gpu.wait_idle();
+            if i >= WARM_UP {
+                fill_us.push(filled);
+                draw_us.push(drawn);
+                allocs += d.heap_requests();
+                if let Some(g) = timer.last_frame_us() {
+                    gpu_us.push(f64::from(g));
+                }
+            }
+        }
+        report(name, n, &mut fill_us, &mut draw_us, &mut gpu_us, allocs);
+    }
+
+    // 10,000 3D lines through a camera.
+    let proj = Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1);
+    let vp = proj * Mat4::look_at_rh(Vec3::new(0.0, 2.0, 12.0), Vec3::ZERO, Vec3::Y);
+    let fill3 = |l: &mut Lines3d| {
+        let mut r = Xs(7);
+        l.clear();
+        for _ in 0..10_000 {
+            let a = Vec3::new(r.f(10.0) - 5.0, r.f(10.0) - 5.0, r.f(10.0) - 5.0);
+            let color = r.color();
+            l.line(a, a + Vec3::new(r.f(1.0), r.f(1.0), r.f(1.0)), 1.5, color);
+        }
+    };
+    let (mut fill_us, mut draw_us, mut gpu_us, mut allocs) =
+        (Vec::new(), Vec::new(), Vec::new(), 0);
+    for i in 0..WARM_UP + FRAMES {
+        let t = Instant::now();
+        fill3(&mut lines);
+        let filled = t.elapsed().as_secs_f64() * 1e6;
+        let a = kiln_alloc::stats();
+        let t = Instant::now();
+        let mut frame = FrameEncoder::new(gpu, Some(&mut timer));
+        {
+            let mut pass = frame.pass(target.target(), Some(LinearRgba::BLACK), "3d lines");
+            line_renderer.draw(&mut pass, &lines, &vp);
+        }
+        frame.submit();
+        let drawn = t.elapsed().as_secs_f64() * 1e6;
+        let d = kiln_alloc::stats().since(a);
+        gpu.wait_idle();
+        if i >= WARM_UP {
+            fill_us.push(filled);
+            draw_us.push(drawn);
+            allocs += d.heap_requests();
+            if let Some(g) = timer.last_frame_us() {
+                gpu_us.push(f64::from(g));
+            }
+        }
+    }
+    report(
+        "10,000 3D lines",
+        lines.len(),
+        &mut fill_us,
+        &mut draw_us,
+        &mut gpu_us,
+        allocs,
+    );
+}
+
+fn report(name: &str, n: usize, fill: &mut [f64], draw: &mut [f64], gpu: &mut [f64], allocs: u64) {
+    let (f50, _) = percentiles(fill);
+    let (d50, d99) = percentiles(draw);
+    let g = if gpu.is_empty() {
+        "    n/a".to_string()
+    } else {
+        format!("{:>7.1}", percentiles(gpu).0)
+    };
+    println!(
+        "  {name:<22} {n:>6} quads  fill {f50:>7.1} µs  draw p50 {d50:>7.1} µs  p99 {d99:>7.1} µs  gpu {g} µs  {:>5.1} allocs/frame",
+        allocs as f64 / FRAMES as f64
     );
 }
 

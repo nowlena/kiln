@@ -1,6 +1,6 @@
 [package]
 name = "kiln-math"
-description = "Small, Copy math types: vectors, matrices, quaternions, bounds, Color, a seeded RNG."
+description = "Small, Copy math types: vectors, matrices, quaternions, bounds, colour (8-bit sRGB and linear), a seeded RNG."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

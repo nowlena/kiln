@@ -1713,3 +1713,170 @@ column, and naga's own error prints the line with the mistake underlined.
 <https://perfetto.dev/docs/reference/synthetic-track-event>;
 <https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_calibrated_timestamps.html>;
 <https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-getclockcalibration>.
+
+---
+
+## D42. Phase 5's 2D renderer, 3D lines, hot reload and GPU timer, as built
+
+*2026-12-08, Phase 5 build.* Carries out D37–D41.
+
+**A frame is a `FrameEncoder`, and renderers draw into a `Pass`.** Phase
+4's `TriangleRenderer::draw` cleared, recorded and submitted by itself.
+Two passes (scene, overlay) and several renderers per frame need one
+submission, so:
+- `FrameEncoder::new(gpu, timer)` starts the frame; `frame.pass(target,
+  clear, name)` starts a render pass (clear to a `LinearRgba`, or `None`
+  to keep what is there); `frame.submit()` submits everything at once.
+- Each renderer's `draw(&mut pass, ...)` records into the pass. Uploads
+  go into a separate *upload* encoder, submitted ahead of the passes in
+  the same `queue.submit`, so every draw sees its data.
+- Every renderer keeps one reused buffer per kind of data (instances,
+  uniforms), filled front to back within a frame, so two draws from one
+  renderer in one frame don't overwrite each other. It grows to the next
+  power of two when needed. Uniforms use dynamic offsets (one bind group).
+- `Pass` and `FrameEncoder` wrap wgpu privately: no wgpu type is public
+  (D35).
+
+**Staging belts: one per frame being built, from a pool.** D37 said "one
+reused `StagingBelt`". The build first shared one belt across the `Gpu`
+behind a mutex. The GPU tests, which run in parallel on one `Gpu`, then
+failed with "staging buffer is still mapped": a belt serves **one command
+encoder at a time**. When two frames' uploads share a belt chunk, the
+first frame's submit recalls the chunk and maps it again while the second
+frame, not yet submitted, still copies from it. Now the `Gpu` keeps a pool;
+each `FrameEncoder` takes a belt and returns it on submit. A single render
+thread reuses the same belt every frame (no allocation); frames built on
+several threads at once each get their own. A test builds frames on four
+threads at once.
+
+**`Canvas` / `CanvasRenderer`** (D37, D39): `rect`, `rect_outline`,
+`line` (anti-aliased, any width), `text(pos, scale, color, str) -> end`,
+`Canvas::text_size`. Physical pixels, top-left, y down. Integer text
+scales keep glyphs crisp. `Canvas` is plain data (a `Vec` of 32-byte
+quads) with no GPU in it, so games build it without wgpu.
+
+**`Lines3d` / `LineRenderer`** (D37): `line`, `aabb`, `cube(&transform)`;
+widths in pixels. Clipped at the near plane in clip space. No depth test
+until Phase 10 adds a depth buffer.
+
+**Hot reload** (D40): `shader_file!("x.wgsl")` embeds the file and
+records where it was at build time. If that path is reachable (directly,
+or as `\\wsl.localhost\<WSL_DISTRO_NAME>\...` from a Windows `.exe`), one
+background thread polls every watched file every 250 ms. Renderers check
+an atomic counter at each `draw` (no lock, no allocation when nothing
+changed), then rebuild their pipeline inside wgpu error scopes. On error
+they keep the old pipeline and print the compiler's message with file,
+line and column. `KILN_SHADER_RELOAD=0` turns it off. The watcher's
+allocations go in a new `kiln-alloc` scope, **`Scope::Dev`** (development
+tools a shipped game doesn't run), so the zero-allocation rule for
+`Scope::Kiln` still holds.
+
+**GPU timer** (D41): `GpuTimer::new(gpu)`, passed to `FrameEncoder::new`.
+It times every pass (up to `MAX_TIMED_PASSES` = 16). `last_frame_us()`
+returns the latest frame's GPU time; zones go on the trace's "GPU" track.
+GPU ticks are mapped to trace ticks without D41's separate startup sync:
+the gap between the clocks is the smallest "first pass start minus
+submit" over the last 64 frames (a pass can't start before its submit).
+A rolling minimum follows drift (13 µs/s, D41) by itself.
+**A bug found by running the sandbox:** when the GPU fell more than three
+frames behind, the frame that found its slot still busy went untimed, but
+it also cleared that slot's pass count. When the old results arrived they
+were read as zero passes (an index underflow and a panic). Fixed: a busy
+slot is left alone. A test now submits bursts of frames without waiting;
+it fails without the fix on Windows. llvmpipe keeps up with the CPU, so
+it never hits the case on Linux.
+
+**Other changes:**
+- `kiln_platform::Frame` gains `scale_factor` (the window's DPI scale). The
+  sandbox sizes its overlay text by it.
+- The platform reports a "dev allocs per frame" counter.
+- `scripts/win-runner.sh` forwards `WSL_DISTRO_NAME` and
+  `KILN_SHADER_RELOAD`.
+- The zero-allocation test's "wgpu's allocations are steady" check was
+  `max - min <= 2`. With the GPU timer and three renderers, Windows showed
+  103 allocations every frame, plus one extra every 31 frames and a
+  one-off 107 at frame 30: wgpu's own housekeeping. The check now compares
+  the median of the run's first and second halves (growth means a leak)
+  and allows at most 5% of frames more than 2 off the median.
+- Tests: exact pixels for rects and text at scales 1 and 3; line
+  coverage across and at the ends; draw order across kinds; linear-space
+  alpha; several draws and passes in one frame, with a buffer growing
+  mid-frame; 3D projection and near-plane clipping; the timer;
+  multithreaded frames; every `.wgsl` in the workspace validated by naga
+  (a broken file fails with its line); the watcher picking up an edit; a
+  broken shader reported, not panicked.
+
+---
+
+## D43. Phase 5 measurements
+
+*2026-12-08.* Windows: native `.exe`, RTX 5070 Ti (driver 621.40 Vulkan,
+32.0.16.2140 DX12). Linux: WSL2, llvmpipe. `cargo bench -p kiln-render`,
+1920×1080 offscreen, p50 of 300 frames after 30 warm-up frames. "Fill" is
+the game's side (recording the `Canvas`, including the benchmark's random
+numbers). "Draw" is kiln's CPU side (upload, record, submit). "GPU" is the
+`GpuTimer`'s reading.
+
+| Load | Fill | Draw, Vulkan | Draw, DX12 | GPU, Vulkan | GPU, DX12 | GPU, llvmpipe |
+|---|---|---|---|---|---|---|
+| 10,000 rects 16×16 | 23 µs | 36–53 µs | 49–115 µs | 28.5 µs | 27.9 µs | 5.8 ms |
+| 10,000 lines ~28 px, 1 px wide | 46 µs | 36–44 µs | 50–115 µs | 13.0 µs | 12.6 µs | 4.8 ms |
+| 5,000 glyphs at 2× | 7–8 µs | 30–76 µs | 42–109 µs | 7.4 µs | 6.9 µs | 2.7 ms |
+| All three (25,000 quads) | 76 µs | 52–100 µs | 76–132 µs | **39.6 µs** | **39.1 µs** | 15.7 ms |
+| 10,000 3D lines, 1.5 px | 69 µs | 37–44 µs | 46–61 µs | 31.2 µs | 30.6 µs | 8.0 ms |
+| Phase 4: `TriangleRenderer`, 10,000 | | 33–35 µs | 41–49 µs | | | |
+
+wgpu allocations per frame: 85 (Vulkan), 78 (DX12), the same for every
+load. kiln: 0. The ranges are the p50s of five runs per API, three
+before the belt pool (D42) and two after. The pool changed nothing
+measurable.
+
+- **GPU time beats D37's estimate**: the full load takes 39 µs (research
+  measured 52 µs for a similar load), about 0.25% of a 60 Hz frame. DX12
+  and Vulkan agree on the GPU.
+- **CPU "draw" time varies between runs**, and a scene tends to stay at
+  one level for all its 300 frames. Vulkan runs 30–100 µs, DX12 41–132 µs:
+  bimodal, with levels near 50 and 110 µs. It doesn't follow the amount of
+  data. The CPU's cores are all the same kind (not P- and E-cores). Each
+  frame ends by sleeping until the GPU is done, as a real game does at
+  vsync, so the slower level may simply be a cold core. **Open question**
+  for a later phase. Vulkan, wgpu's default on Windows, is the steadier
+  API here.
+- **Fill costs 2–7 ns per primitive**, most of it the benchmark's random
+  numbers.
+
+**The sandbox** (Windows, Vulkan, 1280×720, release, 144 Hz monitor,
+3,000 frames): p50 frame 7.24 ms, p99 7.74 ms (vsync at 144 Hz). In the
+frame: building the scene 0.3 µs, the overlay 3.0 µs (a few hundred quads),
+recording triangles / 3D lines / canvas 6.6 / 0.7 / 1.3 µs, submit 97 µs.
+GPU: scene pass 16.5 µs, overlay pass 8.4 µs (averages over 2,997 frames,
+from the Perfetto export). Allocations per frame: kiln 0, wgpu 141–160
+(three renderers, two passes, timestamps), winit 0.
+
+**The GPU track** (checked with `trace_processor_shell` v59.1): 2,997 scene
+and 2,997 overlay passes in 3,000 frames (the last three never read back).
+Every pass starts after its frame's submit began, on average 54 µs later.
+
+**Hot reload on Windows** (the `.exe` watching WSL files): an edit to
+`canvas.wgsl` while the sandbox ran printed `kiln: reloaded canvas.wgsl`.
+A broken edit printed the compiler error (`canvas.wgsl:94:29 ... unknown
+identifier`) and the sandbox kept drawing with the old shader. Restoring
+the file reloaded it again. The frame that rebuilds a pipeline was the
+run's worst: 12.1 ms. Edit-to-screen is the polling period (≤ 250 ms) plus
+that frame.
+
+**Zero allocations, end to end** (`games/sandbox/tests/zero_alloc.rs`, 200
+frames): kiln 0 on llvmpipe, Vulkan and DX12; wgpu's typical count 103
+(llvmpipe), 103 (Vulkan), 92 (DX12).
+
+**Edit-to-run** (D28; rebuild the sandbox after a one-line edit, best of
+3; launch excluded):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.39 s | 0.37 s | 0.39 s | 0.37 s | 2 s |
+| Engine (`crates/render/src/canvas.rs`) | 0.57 s | 0.55 s | 0.55 s | 0.52 s | 5 s |
+| Shader (`*.wgsl`, no build) | ≤ 0.25 s + one frame | | ≤ 0.25 s + one frame | | |
+
+Unchanged from Phase 4: the new renderer code costs nothing measurable to
+rebuild.

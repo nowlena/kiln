@@ -57,6 +57,7 @@ const SEQUENCE: u64 = 1;
 // Track ids ("uuids") within the file.
 const PROCESS_TRACK: u64 = 1;
 const FRAMES_TRACK: u64 = 2;
+const GPU_TRACK: u64 = 3;
 const THREAD_TRACK_BASE: u64 = 0x1_0000;
 const COUNTER_TRACK_BASE: u64 = 0x2_0000;
 
@@ -124,6 +125,16 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
     bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
     packet(&mut out, &p);
 
+    if c.gpu_zones.len() > 0 {
+        p.clear();
+        m.clear();
+        uint(&mut m, field::UUID, GPU_TRACK);
+        uint(&mut m, field::PARENT_UUID, PROCESS_TRACK);
+        bytes(&mut m, field::DESC_NAME, b"GPU");
+        bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
+        packet(&mut out, &p);
+    }
+
     for (i, t) in c.threads.iter().enumerate() {
         p.clear();
         m.clear();
@@ -177,7 +188,8 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
     // Timeline: every zone becomes a begin and an end, every frame a slice on
     // the frames track, every counter sample a point; then sort by time.
     let zone_count: usize = c.threads.iter().map(|t| t.zones.len()).sum();
-    let mut marks: Vec<Mark> = Vec::with_capacity(zone_count * 2 + c.frames.len() * 2);
+    let mut marks: Vec<Mark> =
+        Vec::with_capacity(zone_count * 2 + c.frames.len() * 2 + c.gpu_zones.len() * 2);
     let mut calib = c.calib;
     for (i, t) in c.threads.iter().enumerate() {
         let track = THREAD_TRACK_BASE + i as u64;
@@ -214,6 +226,25 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
                 value: e.value,
             });
         }
+    }
+    for e in c.gpu_zones.iter() {
+        let name = u64::from(e.name());
+        marks.push(Mark {
+            ns: calib.ticks_to_ns(e.start),
+            order: 0x201,
+            kind: TYPE_SLICE_BEGIN,
+            track: GPU_TRACK,
+            name,
+            value: 0.0,
+        });
+        marks.push(Mark {
+            ns: calib.ticks_to_ns(e.end()),
+            order: 0x0FF,
+            kind: TYPE_SLICE_END,
+            track: GPU_TRACK,
+            name,
+            value: 0.0,
+        });
     }
     for f in c.frames.iter() {
         marks.push(Mark {

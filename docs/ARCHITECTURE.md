@@ -8,11 +8,11 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 
 | Layer | Crate | Job | Depends on | Outside crates |
 |---|---|---|---|---|
-| 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color, Rng | nothing | none |
+| 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
-| 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform: D34); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
+| 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
-| 1 | `kiln-render` | GPU renderer: device, surface, pipelines, draw commands; offscreen targets for tests (D21, D27, D35) | math, trace, alloc | `wgpu`, `bytemuck` |
+| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, shader hot reload, GPU timing; offscreen targets for tests (D21, D27, D35, D37–D42) | math, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
@@ -50,10 +50,13 @@ runtime    while accumulator >= 1/60 s:            zone "update"
                game.update(&mut ctx)                 (fixed step, deterministic)
                record input (if recording), clear pressed/released
 runtime    game.render(&mut ctx)                   zone "render"
-render         cull, then record draw commands     "render::encode"
-render         (batched: instancing, bundles, indirect; D21)
-debug      overlay + debug-draw queue → commands   zone "debug_overlay"
-render     submit the command buffer to the GPU    zone "render::submit"
+game           fill Canvas / Lines3d / triangles   (plain data, no GPU)
+render         FrameEncoder: one per frame         (D42)
+render           pass "scene": renderers record    "render::triangles", "render::lines3d", ...
+render           (batched: one instanced draw each; D21, D37)
+debug            pass "overlay": canvas over it    "render::canvas"
+render         submit uploads + passes at once     zone "render::submit"
+render         (GPU timestamps per pass, read back frames later: "GPU" track, D41)
 platform   present, then acquire the next buffer   zones "platform::present", "platform::acquire"
                                                    (the vsync wait happens here, between frames;
                                                    "platform::limit" if vsync stops pacing, D35)

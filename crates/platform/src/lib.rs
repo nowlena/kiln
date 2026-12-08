@@ -98,6 +98,10 @@ pub struct Frame<'a> {
     /// The screen buffer to draw into. `None` if none could be acquired
     /// (the window is hidden or the GPU timed out): update, but skip drawing.
     pub target: Option<Target<'a>>,
+    /// The window's DPI scale: 1.0 at 100%, 1.5 at 150% (Windows display
+    /// settings). Targets are in physical pixels; multiply sizes by this to
+    /// keep text and UI the same physical size on every screen (D37).
+    pub scale_factor: f32,
     /// Seconds since the previous frame started.
     pub dt: f32,
     /// Frame number, from 0.
@@ -308,10 +312,13 @@ impl App<'_> {
 
         // Normally already held: acquired right after the last present.
         let acquired = run.surface.acquire(&run.gpu);
+        #[allow(clippy::cast_possible_truncation, reason = "a DPI scale such as 1.5")]
+        let scale_factor = run.window.scale_factor() as f32;
         let mut frame = Frame {
             input: &self.input,
             gpu: &run.gpu,
             target: run.surface.target(),
+            scale_factor,
             dt,
             index: self.frame_index,
             allocs: self.last_allocs,
@@ -493,6 +500,7 @@ impl AllocCounters {
             "platform allocs per frame",
             d.scope(Scope::Platform).heap_requests()
         );
+        counter!("dev allocs per frame", d.scope(Scope::Dev).heap_requests());
         counter!("heap bytes per frame", d.total.bytes_allocated);
         #[allow(clippy::cast_precision_loss, reason = "a reading in MB")]
         let live_mb = d.total.live_bytes as f64 / 1e6;

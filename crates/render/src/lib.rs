@@ -4,65 +4,97 @@
 //! buffers and textures. Built on wgpu (Vulkan and DirectX 12; shaders in
 //! WGSL), decided in docs/DECISIONS.md D21 and D27.
 //!
-//! ## What is here (Phase 4)
+//! ## What is here
 //! - [`Gpu`]: the instance, adapter, device and queue. [`Gpu::headless`]
 //!   for tests and tools, [`Gpu::with_window`] for a game.
 //! - [`Surface`]: a window's screen buffers. Configure, resize, acquire the
 //!   next buffer *right after presenting* (D25), present.
 //! - [`Offscreen`]: a target with no window, whose pixels can be read back,
 //!   so tests render headless.
-//! - [`TriangleRenderer`]: one pipeline drawing any number of
-//!   [`Triangle`]s in a single instanced draw.
+//! - [`FrameEncoder`] and [`Pass`]: a frame's GPU work. Renderers record
+//!   into passes; the frame is submitted once.
+//! - [`Canvas`] and [`CanvasRenderer`] (Phase 5): rects, lines and text in
+//!   pixel coordinates, all in one instanced draw (D37). Text uses the
+//!   built-in Spleen 5×8 font (D39).
+//! - [`Lines3d`] and [`LineRenderer`] (Phase 5): world-space lines drawn
+//!   through a camera, a fixed number of pixels wide.
+//! - [`TriangleRenderer`]: Phase 4's instanced triangles.
+//! - [`GpuTimer`]: GPU time per pass, on the trace's "GPU" track (D41).
+//!
+//! Shaders are `.wgsl` files in `src/shaders/`, built in, and reloaded
+//! while the program runs when they change on disk (D40).
 //!
 //! A frame, headless:
 //!
 //! ```no_run
-//! use kiln_render::{Gpu, Offscreen, Triangle, TriangleRenderer};
+//! use kiln_math::{Color, LinearRgba, Vec2};
+//! use kiln_render::{Canvas, CanvasRenderer, FrameEncoder, Gpu, Offscreen};
 //! let gpu = Gpu::headless()?;
 //! let target = Offscreen::new(&gpu, 256, 256);
-//! let mut renderer = TriangleRenderer::new(&gpu, target.format(), 1000);
-//! let red = Triangle { size: 0.5, color: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
-//! renderer.draw(&gpu, target.target(), [0.0, 0.0, 0.0, 1.0], &[red]);
+//! let mut renderer = CanvasRenderer::new(&gpu, target.format(), 1000);
+//! let mut canvas = Canvas::new();
+//! canvas.rect(Vec2::new(8.0, 8.0), Vec2::new(64.0, 32.0), Color::RED);
+//! canvas.text(Vec2::new(8.0, 48.0), 2, Color::WHITE, "hello");
+//!
+//! let mut frame = FrameEncoder::new(&gpu, None);
+//! {
+//!     let mut pass = frame.pass(target.target(), Some(LinearRgba::BLACK), "2d");
+//!     renderer.draw(&mut pass, &canvas);
+//! }
+//! frame.submit();
 //! let mut pixels = Vec::new();
 //! target.read_pixels(&gpu, &mut pixels);
 //! # Ok::<(), kiln_render::RenderError>(())
 //! ```
 //!
 //! ## Still to come
-//! - 2D commands (Phase 5): batched rects, lines and text, for the overlay
-//!   and HUDs; shaders loaded from files and hot-reloaded
 //! - `Camera` (Phase 6): position, yaw, pitch, `view()`, `proj(aspect)`
-//! - Meshes, materials and instances behind handles; culling, sorting and
-//!   batched submission (Phase 10); lighting and shadows (Phase 16)
+//! - A depth buffer, meshes, materials and instances behind handles;
+//!   culling, sorting and batched submission (Phase 10); lighting and
+//!   shadows (Phase 16)
 //!
 //! ## Rules for this crate
 //! - **It never imports winit.** A window arrives as anything with raw
 //!   window handles, so the renderer also runs with no window at all (D27).
 //! - **No wgpu type appears in the public API.** Games, the overlay and the
-//!   runtime hold kiln types ([`Target`], [`TargetFormat`], ...); only this
-//!   crate talks to wgpu. That keeps the renderer replaceable and games
-//!   quick to compile (D28).
+//!   runtime hold kiln types ([`Target`], [`TargetFormat`], [`Pass`], ...);
+//!   only this crate talks to wgpu. That keeps the renderer replaceable and
+//!   games quick to compile (D28).
 //! - **Batch draws:** instancing, render bundles or indirect draws, never
 //!   one `draw` per object in a loop. A draw call costs about 0.15 µs of CPU
 //!   in wgpu (D21).
 //! - **GPU-side structs are separate `#[repr(C)]` types** turned into bytes
 //!   with `bytemuck`; kiln-math's types stay as they are (D14, D27).
 //! - **Lighting maths is linear `f32`**, converted to sRGB once, by the
-//!   target's `*Srgb` format (D14).
+//!   target's `*Srgb` format (D14). Colours arrive as sRGB bytes
+//!   (`Color`) and are decoded in the shaders (D38).
+//! - **Uploads go through a reused staging belt** (D37), into buffers
+//!   filled front to back each frame.
 //! - kiln's own code allocates nothing per frame; every call into wgpu runs
 //!   inside `kiln_alloc::Scope::Renderer`, whose allocations are counted
-//!   apart (D22, D34).
-//! - Zones: `render::encode` and `render::submit`; the platform wraps
-//!   acquire and present in its own.
+//!   apart (D22, D34). The shader watcher thread runs in `Scope::Dev`.
+//! - Zones: `render::canvas`, `render::lines3d`, `render::triangles` and
+//!   `render::submit`; the platform wraps acquire and present in its own.
 
+mod canvas;
+mod frame;
 mod gpu;
+mod lines3d;
 mod offscreen;
+mod shader;
+mod spleen;
 mod surface;
+mod timer;
 mod triangles;
+mod upload;
 
+pub use canvas::{Canvas, CanvasRenderer, GLYPH_ADVANCE, GLYPH_HEIGHT, LINE_HEIGHT};
+pub use frame::{FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};
+pub use lines3d::{LineRenderer, Lines3d};
 pub use offscreen::Offscreen;
 pub use surface::{Acquired, PresentMode, Surface, SurfaceSettings};
+pub use timer::{GpuTimer, MAX_TIMED_PASSES};
 pub use triangles::{Triangle, TriangleRenderer};
 
 use std::fmt;

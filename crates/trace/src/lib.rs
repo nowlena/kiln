@@ -144,6 +144,35 @@ pub fn flush_thread() {
     LOCAL.with_borrow_mut(local::Local::flush);
 }
 
+/// The current time on the trace's clock, in raw ticks (the CPU's
+/// time-stamp counter on x86-64; D9). Zones and frames are measured in
+/// these. Convert with [`ns_per_tick`].
+#[inline]
+#[must_use]
+pub fn now() -> u64 {
+    clock::ticks()
+}
+
+/// Nanoseconds per tick of the trace's clock, measured against the OS clock
+/// over the whole run so far (D10). Changes slightly as the measurement
+/// improves; doesn't allocate.
+#[must_use]
+pub fn ns_per_tick() -> f64 {
+    collector().calib.ns_per_tick()
+}
+
+/// Records a span of GPU work, from `start` to `end` in trace ticks (see
+/// [`now`]), on the "GPU" track of the Perfetto export (D41). The renderer
+/// calls this once per timed render pass, a frame or two after the pass ran,
+/// once the GPU's timestamps have been read back and converted to the CPU's
+/// clock.
+///
+/// Takes the collector's lock: meant for a handful of calls per frame. It
+/// allocates only the first time it sees a `name`.
+pub fn gpu_zone(name: &'static str, start: u64, end: u64) {
+    collector().gpu_zone(name, start, end);
+}
+
 /// Names the calling thread in exported traces (e.g. "main", "render 3").
 /// Without it, the thread's own name is used, or "thread N".
 pub fn set_thread_name(name: &str) {

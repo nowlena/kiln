@@ -1,7 +1,8 @@
 //! End-to-end: the sandbox's real frames (both threads, profiling,
 //! allocation counters, and GPU drawing into an offscreen target) make zero
 //! heap allocations of kiln's own once warmed up (docs/DECISIONS.md D19),
-//! and wgpu's own allocations stay steady (D22): no leak, no growth.
+//! and wgpu's own allocations stay steady (D22): no leak, no growth, only
+//! the odd blip.
 //!
 //! A change that makes frame code allocate fails `cargo test` here, with the
 //! frame and the counts.
@@ -41,16 +42,28 @@ fn main() {
     let mut counters = AllocCounters::new();
     let mut summary = AllocSummary::default();
     let mut warm_up = 0;
+    let mut last = kiln::alloc::ScopedStats::default();
+    // wgpu's allocations in each checked frame (an array: no allocation).
+    let mut renderer = [0u64; CHECKED as usize];
 
     for i in 0..AllocSummary::WARM_UP + CHECKED {
+        // The overlay prints the counts, as in the real loop.
+        sandbox.last_allocs = last;
         sandbox.update(&input, 1.0 / 60.0);
         if let (Some(g), Some(t)) = (&gpu, &target) {
-            sandbox.draw(g, t.target());
+            sandbox.draw(g, t.target(), 1.0);
             // Stands in for the vsync wait: the GPU finishes the frame.
             g.wait_idle();
         }
         let d = counters.end_frame();
+        last = d;
         summary.add(i, &d);
+        if let Some(slot) = i
+            .checked_sub(AllocSummary::WARM_UP)
+            .and_then(|j| renderer.get_mut(j as usize))
+        {
+            *slot = d.scope(Scope::Renderer).heap_requests();
+        }
         if i < AllocSummary::WARM_UP {
             warm_up += d.scope(Scope::Kiln).heap_requests();
             continue;
@@ -69,11 +82,25 @@ fn main() {
             high <= RENDERER_BUDGET,
             "wgpu made up to {high} allocations in a frame, over the budget of {RENDERER_BUDGET}"
         );
-        // Steady: the same few allocations every frame. A leak or a
-        // per-frame growth would widen this.
+        // Steady: no growth from the first half of the run to the second
+        // (a leak or a per-frame growth would show), and almost every frame
+        // makes the usual number. wgpu's housekeeping adds the odd blip:
+        // measured on Windows, one extra allocation every 31 frames and a
+        // one-off +4 around frame 30.
+        let mut sorted = renderer;
+        let (first, second) = sorted.split_at_mut(renderer.len() / 2);
+        first.sort_unstable();
+        second.sort_unstable();
+        let (m1, m2) = (first[first.len() / 2], second[second.len() / 2]);
         assert!(
-            high - low <= 2,
-            "wgpu's allocations per frame vary from {low} to {high}"
+            m2 <= m1,
+            "wgpu's typical allocations per frame grew from {m1} to {m2}"
+        );
+        let unusual = renderer.iter().filter(|&&n| n.abs_diff(m1) > 2).count();
+        assert!(
+            unusual * 20 <= renderer.len(),
+            "{unusual} of {CHECKED} frames made an unusual number of wgpu allocations \
+             (typical {m1}, range {low}-{high})"
         );
     }
     println!(

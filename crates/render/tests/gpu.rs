@@ -5,7 +5,11 @@
 //! on Windows). On a machine with none at all they print a note and pass,
 //! unless `KILN_REQUIRE_GPU=1` is set (CI sets it), when they fail.
 
-use kiln_render::{Gpu, Offscreen, Triangle, TriangleRenderer};
+use kiln_math::{Color, LinearRgba, Mat4, Vec2, Vec3};
+use kiln_render::{
+    Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Offscreen, Pass,
+    Triangle, TriangleRenderer,
+};
 use std::sync::OnceLock;
 
 /// One GPU shared by every test (opening one takes tens of milliseconds).
@@ -29,16 +33,40 @@ const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
 const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
+/// One frame into `target`: clears it to `clear`, lets `draw` record into
+/// the pass, submits, and returns the RGBA bytes.
+fn frame(
+    gpu: &Gpu,
+    target: &Offscreen,
+    clear: [f32; 4],
+    draw: impl FnOnce(&mut Pass<'_>),
+) -> Vec<u8> {
+    let mut f = FrameEncoder::new(gpu, None);
+    {
+        let mut pass = f.pass(target.target(), Some(LinearRgba::from(clear)), "test");
+        draw(&mut pass);
+    }
+    f.submit();
+    let mut pixels = Vec::new();
+    target.read_pixels(gpu, &mut pixels);
+    let (w, h) = target.size();
+    assert_eq!(pixels.len(), (w * h * 4) as usize);
+    pixels
+}
+
 /// Renders `triangles` over `clear` into a `w` × `h` target; returns the
 /// RGBA bytes.
 fn render(gpu: &Gpu, w: u32, h: u32, clear: [f32; 4], triangles: &[Triangle]) -> Vec<u8> {
     let target = Offscreen::new(gpu, w, h);
     let mut r = TriangleRenderer::new(gpu, target.format(), 4);
-    r.draw(gpu, target.target(), clear, triangles);
-    let mut pixels = Vec::new();
-    target.read_pixels(gpu, &mut pixels);
-    assert_eq!(pixels.len(), (w * h * 4) as usize);
-    pixels
+    frame(gpu, &target, clear, |pass| r.draw(pass, triangles))
+}
+
+/// Draws `canvas` over black into a `w` × `h` target.
+fn render_canvas(gpu: &Gpu, w: u32, h: u32, canvas: &Canvas) -> Vec<u8> {
+    let target = Offscreen::new(gpu, w, h);
+    let mut r = CanvasRenderer::new(gpu, target.format(), 16);
+    frame(gpu, &target, BLACK, |pass| r.draw(pass, canvas))
 }
 
 /// The pixel at column `x`, row `y` (row 0 is the top).
@@ -194,18 +222,17 @@ fn later_triangles_draw_on_top_and_the_buffer_grows() {
         color: BLUE,
         ..Default::default()
     };
-    r.draw(gpu, target.target(), BLACK, &[under, over, corner]);
+    let p = frame(gpu, &target, BLACK, |pass| {
+        r.draw(pass, &[under, over, corner])
+    });
     assert!(r.capacity() >= 3);
-    let mut p = Vec::new();
-    target.read_pixels(gpu, &mut p);
     assert_eq!(px(&p, 64, 32, 32), [0, 0, 255, 255], "blue over green");
     // `under`'s base is at y = -0.4 (row 44.8), `over`'s at -0.15 (36.8).
     assert_eq!(px(&p, 64, 32, 42), [0, 255, 0, 255], "green around it");
     assert_eq!(px(&p, 64, 6, 6), [0, 0, 255, 255], "the third triangle");
 
     // A second frame on the same renderer replaces the first.
-    r.draw(gpu, target.target(), BLACK, &[]);
-    target.read_pixels(gpu, &mut p);
+    let p = frame(gpu, &target, BLACK, |pass| r.draw(pass, &[]));
     assert!(p.chunks(4).all(|c| c == [0, 0, 0, 255]));
 }
 
@@ -237,4 +264,335 @@ fn ten_thousand_triangles_in_one_draw() {
             );
         }
     }
+}
+
+// ---- Phase 5: the 2D canvas, 3D lines, GPU timing.
+
+const WHITE_PX: [u8; 4] = [255, 255, 255, 255];
+const BLACK_PX: [u8; 4] = [0, 0, 0, 255];
+
+/// A rect with whole-pixel edges covers exactly its pixels, on every GPU
+/// (D37), and nothing else.
+#[test]
+fn a_rect_covers_exactly_its_pixels() {
+    let Some(gpu) = gpu() else { return };
+    let mut c = Canvas::new();
+    c.rect(Vec2::new(3.0, 5.0), Vec2::new(7.0, 4.0), Color::WHITE);
+    let p = render_canvas(gpu, 16, 16, &c);
+    for y in 0..16 {
+        for x in 0..16 {
+            let inside = (3..10).contains(&x) && (5..9).contains(&y);
+            let want = if inside { WHITE_PX } else { BLACK_PX };
+            assert_eq!(px(&p, 16, x, y), want, "({x}, {y})");
+        }
+    }
+}
+
+/// Text comes out pixel for pixel as the font's bitmap, at scale 1 and 3.
+#[test]
+fn text_matches_the_font_bitmap() {
+    let Some(gpu) = gpu() else { return };
+    // 'T' in Spleen 5x8: a five-pixel bar on row 1, then a stem in column 2.
+    let rows: [u8; 8] = [0x00, 0xF8, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00];
+    for scale in [1u32, 3] {
+        let mut c = Canvas::new();
+        let end = c.text(Vec2::new(2.0, 1.0), scale, Color::WHITE, "T");
+        assert_eq!(end.x, 2.0 + 6.0 * scale as f32);
+        let p = render_canvas(gpu, 24, 32, &c);
+        for y in 0..32u32 {
+            for x in 0..24u32 {
+                let (gx, gy) = (
+                    (x as i64 - 2).div_euclid(scale as i64),
+                    (y as i64 - 1).div_euclid(scale as i64),
+                );
+                let ink = (0..8).contains(&gx)
+                    && (0..8).contains(&gy)
+                    && gx < 6
+                    && rows[gy as usize] & (0x80 >> gx) != 0;
+                let want = if ink { WHITE_PX } else { BLACK_PX };
+                assert_eq!(px(&p, 24, x, y), want, "scale {scale}, ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// A 1-pixel line along a row of pixel centres covers that row fully and
+/// leaves the rows beside it untouched; its ends are softened.
+#[test]
+fn a_one_pixel_line_is_crisp_across_and_soft_at_the_ends() {
+    let Some(gpu) = gpu() else { return };
+    let mut c = Canvas::new();
+    c.line(
+        Vec2::new(4.0, 10.5),
+        Vec2::new(28.0, 10.5),
+        1.0,
+        Color::WHITE,
+    );
+    let p = render_canvas(gpu, 32, 20, &c);
+    for x in 5..27 {
+        assert_eq!(px(&p, 32, x, 10), WHITE_PX, "on the line at x = {x}");
+        assert_eq!(px(&p, 32, x, 9), BLACK_PX, "above, x = {x}");
+        assert_eq!(px(&p, 32, x, 11), BLACK_PX, "below, x = {x}");
+    }
+    // Pixel 4's centre (4.5) is half a pixel past the start: full; pixel 3's
+    // (3.5) is half a pixel before it: coverage 0.
+    assert_eq!(px(&p, 32, 3, 10), BLACK_PX);
+    // A diagonal line has partly covered pixels: anti-aliased.
+    let mut c = Canvas::new();
+    c.line(
+        Vec2::new(2.0, 2.0),
+        Vec2::new(30.0, 17.0),
+        1.5,
+        Color::WHITE,
+    );
+    let p = render_canvas(gpu, 32, 20, &c);
+    let partial = p.chunks(4).filter(|q| q[0] > 0 && q[0] < 255).count();
+    assert!(partial > 20, "only {partial} partly covered pixels");
+}
+
+/// Later primitives draw over earlier ones, whatever their kind: one draw
+/// keeps the order (D37).
+#[test]
+fn draw_order_is_kept_across_rects_lines_and_text() {
+    let Some(gpu) = gpu() else { return };
+    let mut c = Canvas::new();
+    c.rect(Vec2::new(0.0, 0.0), Vec2::new(16.0, 16.0), Color::RED);
+    c.line(Vec2::new(0.0, 8.5), Vec2::new(16.0, 8.5), 3.0, Color::GREEN);
+    c.rect(Vec2::new(6.0, 0.0), Vec2::new(4.0, 16.0), Color::BLUE);
+    let p = render_canvas(gpu, 16, 16, &c);
+    assert_eq!(px(&p, 16, 1, 1), [255, 0, 0, 255], "red underneath");
+    assert_eq!(px(&p, 16, 1, 8), [0, 255, 0, 255], "the line over the red");
+    assert_eq!(px(&p, 16, 7, 8), [0, 0, 255, 255], "blue over the line");
+}
+
+/// Straight alpha in, premultiplied blending: half-transparent white over
+/// black is linear 0.5, sRGB 188.
+#[test]
+fn alpha_blends_in_linear_space() {
+    let Some(gpu) = gpu() else { return };
+    let mut c = Canvas::new();
+    c.rect(
+        Vec2::ZERO,
+        Vec2::new(4.0, 4.0),
+        Color::WHITE.with_alpha(128),
+    );
+    let p = render_canvas(gpu, 4, 4, &c);
+    let q = px(&p, 4, 1, 1);
+    assert!((186..=189).contains(&q[0]), "{q:?}");
+    assert_eq!((q[0], q[1]), (q[1], q[2]));
+}
+
+/// Several draws and passes in one frame each keep their own data: uploads
+/// don't overwrite each other.
+#[test]
+fn several_draws_and_passes_in_one_frame() {
+    let Some(gpu) = gpu() else { return };
+    let target = Offscreen::new(gpu, 16, 16);
+    let mut r = CanvasRenderer::new(gpu, target.format(), 1);
+    let (mut a, mut b, mut d) = (Canvas::new(), Canvas::new(), Canvas::new());
+    a.rect(Vec2::new(0.0, 0.0), Vec2::new(4.0, 4.0), Color::RED);
+    b.rect(Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Color::GREEN);
+    // Many primitives: the instance buffer (room for 1) grows mid-frame.
+    for i in 0..100 {
+        d.rect(
+            Vec2::new(8.0, 8.0),
+            Vec2::new(1.0 + (i % 4) as f32, 4.0),
+            Color::BLUE,
+        );
+    }
+    let mut f = FrameEncoder::new(gpu, None);
+    {
+        let mut pass = f.pass(target.target(), Some(LinearRgba::BLACK), "first");
+        r.draw(&mut pass, &a);
+        r.draw(&mut pass, &b);
+    }
+    {
+        let mut pass = f.pass(target.target(), None, "second");
+        r.draw(&mut pass, &d);
+    }
+    f.submit();
+    let mut p = Vec::new();
+    target.read_pixels(gpu, &mut p);
+    assert_eq!(px(&p, 16, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 16, 5, 1), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 16, 9, 9), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 16, 13, 13), BLACK_PX);
+}
+
+/// A 3D line through the camera's view lands where the projection says;
+/// a line partly behind the camera is cut at the near plane instead of
+/// flipping across the screen; one wholly behind draws nothing.
+#[test]
+fn lines_3d_project_and_clip_at_the_near_plane() {
+    let Some(gpu) = gpu() else { return };
+    let target = Offscreen::new(gpu, 64, 64);
+    let mut r = LineRenderer::new(gpu, target.format(), 4);
+    let proj = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
+    let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let vp = proj * view;
+    let mut lines = Lines3d::new();
+    // Horizontal, through the middle of the view.
+    lines.line(
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        3.0,
+        Color::WHITE,
+    );
+    let p = frame(gpu, &target, BLACK, |pass| r.draw(pass, &lines, &vp));
+    // 90° field of view: at distance 5, x = ±1 is ±0.2 of the half-width.
+    assert_eq!(px(&p, 64, 32, 32)[0], 255, "the middle");
+    assert_eq!(px(&p, 64, 36, 32)[0], 255, "x = 0.6 → pixel 38");
+    assert_eq!(px(&p, 64, 32, 28)[0], 0, "above the line");
+    assert_eq!(px(&p, 64, 45, 32)[0], 0, "past its end");
+
+    // From behind the camera (z = 10) to in front of it (z = 0), off to the
+    // side: only the visible part draws, down the right half of the screen.
+    lines.clear();
+    lines.line(
+        Vec3::new(1.0, 0.0, 10.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        2.0,
+        Color::WHITE,
+    );
+    let p = frame(gpu, &target, BLACK, |pass| r.draw(pass, &lines, &vp));
+    let lit = |x0: u32, x1: u32| {
+        (x0..x1)
+            .map(|x| u32::from(px(&p, 64, x, 32)[0] > 0))
+            .sum::<u32>()
+    };
+    assert!(lit(0, 30) == 0, "nothing on the left: no wrap-around");
+    assert!(
+        lit(38, 64) > 10,
+        "the visible part, running off to the right"
+    );
+
+    // Entirely behind the camera: nothing.
+    lines.clear();
+    lines.line(
+        Vec3::new(-1.0, 0.0, 6.0),
+        Vec3::new(1.0, 0.0, 9.0),
+        2.0,
+        Color::WHITE,
+    );
+    let p = frame(gpu, &target, BLACK, |pass| r.draw(pass, &lines, &vp));
+    assert!(p.chunks(4).all(|q| q == BLACK_PX));
+}
+
+/// With a GpuTimer, frame times arrive a frame or two later, and nothing
+/// waits for them.
+#[test]
+fn the_gpu_timer_reports_frame_times() {
+    let Some(gpu) = gpu() else { return };
+    let mut timer = GpuTimer::new(gpu);
+    if !gpu.can_time_gpu() {
+        assert!(!timer.enabled());
+        return;
+    }
+    let target = Offscreen::new(gpu, 64, 64);
+    let mut r = CanvasRenderer::new(gpu, target.format(), 16);
+    let mut c = Canvas::new();
+    c.rect(Vec2::ZERO, Vec2::new(64.0, 64.0), Color::GREEN);
+    for _ in 0..6 {
+        let mut f = FrameEncoder::new(gpu, Some(&mut timer));
+        {
+            let mut pass = f.pass(target.target(), Some(LinearRgba::BLACK), "timed");
+            r.draw(&mut pass, &c);
+        }
+        f.submit();
+        gpu.wait_idle();
+    }
+    let us = timer.last_frame_us().expect("no GPU time after 6 frames");
+    assert!(us > 0.0 && us < 100_000.0, "{us} µs");
+
+    // Frames submitted faster than the GPU runs them: some go untimed, and
+    // results that arrive late are still read correctly.
+    for passes in [1, 2, 3, 0, 2].into_iter().cycle().take(60) {
+        let mut f = FrameEncoder::new(gpu, Some(&mut timer));
+        for _ in 0..passes {
+            let mut pass = f.pass(target.target(), Some(LinearRgba::BLACK), "burst");
+            r.draw(&mut pass, &c);
+        }
+        f.submit();
+    }
+    gpu.wait_idle();
+    let f = FrameEncoder::new(gpu, Some(&mut timer));
+    f.submit();
+    assert!(timer.last_frame_us().is_some());
+}
+
+// ---- Shaders (D40): no GPU needed.
+
+/// Every `.wgsl` file in the repository parses and validates, so a broken
+/// shader fails `cargo test` instead of the game. Walks the whole workspace,
+/// so games' shaders are checked too.
+#[test]
+fn every_shader_file_is_valid_wgsl() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() {
+                if name != "target" && name != ".git" && name != ".toolchains" {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "wgsl") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() >= 3, "found only {files:?}");
+    let mut failures = String::new();
+    for f in &files {
+        let source = std::fs::read_to_string(f).unwrap();
+        let name = f.display().to_string();
+        let module = match naga::front::wgsl::parse_str(&source) {
+            Ok(m) => m,
+            Err(e) => {
+                failures += &e.emit_to_string_with_path(&source, &name);
+                continue;
+            }
+        };
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        if let Err(e) = validator.validate(&module) {
+            failures += &e.emit_to_string_with_path(&source, &name);
+        }
+    }
+    assert!(failures.is_empty(), "{failures}");
+}
+
+/// Frames built on several threads at once each get their own staging
+/// belt, so their uploads never get mixed up or reused too early.
+#[test]
+fn frames_on_several_threads_at_once() {
+    let Some(gpu) = gpu() else { return };
+    std::thread::scope(|s| {
+        for t in 0..4u8 {
+            s.spawn(move || {
+                let target = Offscreen::new(gpu, 8, 8);
+                let mut r = CanvasRenderer::new(gpu, target.format(), 4);
+                let color = Color::rgb(60 * t, 255 - 60 * t, 7);
+                let mut c = Canvas::new();
+                for i in 0..40 {
+                    c.clear();
+                    // Enough primitives that frames on other threads share
+                    // belt chunks if they could.
+                    for _ in 0..50 + i {
+                        c.rect(Vec2::ZERO, Vec2::new(8.0, 8.0), color);
+                    }
+                    let p = frame(gpu, &target, BLACK, |pass| r.draw(pass, &c));
+                    assert_eq!(
+                        px(&p, 8, 4, 4),
+                        [60 * t, 255 - 60 * t, 7, 255],
+                        "thread {t}, frame {i}"
+                    );
+                }
+            });
+        }
+    });
 }

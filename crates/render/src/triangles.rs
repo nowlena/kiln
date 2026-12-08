@@ -1,8 +1,11 @@
 //! Instanced triangles: Phase 4's one pipeline, drawing thousands of
 //! triangles in a single draw call.
 
+use crate::TargetFormat;
+use crate::frame::Pass;
 use crate::gpu::Gpu;
-use crate::{Target, TargetFormat};
+use crate::shader::{self, ShaderFile, shader_file};
+use crate::upload::Stream;
 use kiln_alloc::Scope;
 use kiln_trace::zone;
 
@@ -37,43 +40,33 @@ struct Globals {
 /// Draws a list of [`Triangle`]s with one instanced draw call (D21: batch
 /// draws, never one draw per object).
 pub struct TriangleRenderer {
+    shader: ShaderFile,
     pipeline: wgpu::RenderPipeline,
     format: TargetFormat,
-    globals: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
     bind_group: wgpu::BindGroup,
-    /// The last `Globals` written, so unchanged ones aren't uploaded again.
-    last_globals: Option<Globals>,
-    instances: wgpu::Buffer,
-    /// How many triangles `instances` holds.
-    capacity: usize,
+    instances: Stream,
+    uniforms: Stream,
 }
 
 impl std::fmt::Debug for TriangleRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TriangleRenderer")
             .field("format", &self.format)
-            .field("capacity", &self.capacity)
+            .field("capacity", &self.capacity())
             .finish_non_exhaustive()
     }
 }
 
 impl TriangleRenderer {
     /// A renderer for targets of `format`, with room for `capacity`
-    /// triangles (it grows if a frame brings more).
+    /// triangles per frame (it grows if a frame brings more).
     #[must_use]
     pub fn new(gpu: &Gpu, format: TargetFormat, capacity: usize) -> TriangleRenderer {
+        let shader = shader_file!("triangles.wgsl");
         let _scope = kiln_alloc::enter(Scope::Renderer);
         let device = &gpu.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("triangles.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/triangles.wgsl").into()),
-        });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("triangle globals"),
-            size: size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("triangle globals"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -81,18 +74,10 @@ impl TriangleRenderer {
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: wgpu::BufferSize::new(size_of::<Globals>() as u64),
                 },
                 count: None,
-            }],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("triangle globals"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -100,11 +85,125 @@ impl TriangleRenderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline =
+            shader::initial(gpu, &shader, |m| pipeline(gpu, &pipeline_layout, m, format));
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let uniforms = Stream::new(
+            gpu,
+            "triangle globals",
+            wgpu::BufferUsages::UNIFORM,
+            align,
+            16 * align,
+        );
+        let instances = Stream::new(
+            gpu,
+            "triangle instances",
+            wgpu::BufferUsages::VERTEX,
+            4,
+            (capacity.max(1) * size_of::<Triangle>()) as u64,
+        );
+        let bind_group = bind_group(gpu, &layout, &uniforms.buffer);
+        TriangleRenderer {
+            shader,
+            pipeline,
+            format,
+            layout,
+            pipeline_layout,
+            bind_group,
+            instances,
+            uniforms,
+        }
+    }
+
+    /// How many triangles fit in a frame before the buffer has to grow.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        (self.instances.capacity() / size_of::<Triangle>() as u64) as usize
+    }
+
+    /// Records `triangles` into `pass`, later ones on top, in one draw
+    /// call.
+    ///
+    /// If there are more triangles than [`capacity`](Self::capacity), the
+    /// buffer grows to the next power of two: a one-off cost, so reserve
+    /// enough up front.
+    ///
+    /// # Panics
+    /// If the pass's target isn't the format this renderer was made for.
+    pub fn draw(&mut self, pass: &mut Pass<'_>, triangles: &[Triangle]) {
+        zone!("render::triangles");
+        pass.check_format(self.format, "TriangleRenderer");
+        let gpu = pass.gpu;
+        shader::reload(gpu, &mut self.shader, &mut self.pipeline, |m| {
+            pipeline(gpu, &self.pipeline_layout, m, self.format)
+        });
+        if triangles.is_empty() {
+            return;
+        }
+        let _scope = kiln_alloc::enter(Scope::Renderer);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "window sizes are far below 2^24"
+        )]
+        let globals = Globals {
+            scale: [pass.height as f32 / pass.width as f32, 1.0],
+            pad: [0.0; 2],
+        };
+        let u = self.uniforms.push(
+            pass,
+            bytemuck::bytes_of(&globals),
+            size_of::<Globals>() as u64,
+        );
+        let i = self
+            .instances
+            .push(pass, bytemuck::cast_slice(triangles), 0);
+        if u.grew {
+            self.bind_group = bind_group(gpu, &self.layout, &self.uniforms.buffer);
+        }
+        let bytes = size_of_val(triangles) as u64;
+        #[allow(clippy::cast_possible_truncation, reason = "uniform offsets are small")]
+        let offset = u.offset as u32;
+        #[allow(clippy::cast_possible_truncation, reason = "checked by the GPU limits")]
+        let count = triangles.len() as u32;
+        let rp = pass.rp();
+        rp.set_pipeline(&self.pipeline);
+        rp.set_bind_group(0, &self.bind_group, &[offset]);
+        rp.set_vertex_buffer(0, self.instances.buffer.slice(i.offset..i.offset + bytes));
+        rp.draw(0..3, 0..count);
+    }
+}
+
+fn bind_group(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("triangle globals"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: uniforms,
+                offset: 0,
+                size: wgpu::BufferSize::new(size_of::<Globals>() as u64),
+            }),
+        }],
+    })
+}
+
+fn pipeline(
+    gpu: &Gpu,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: TargetFormat,
+) -> wgpu::RenderPipeline {
+    gpu.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("triangles"),
-            layout: Some(&pipeline_layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
-                module: &module,
+                module,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
@@ -118,7 +217,7 @@ impl TriangleRenderer {
                 })],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &module,
+                module,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -132,112 +231,5 @@ impl TriangleRenderer {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        });
-        let capacity = capacity.max(1);
-        TriangleRenderer {
-            pipeline,
-            format,
-            globals,
-            bind_group,
-            last_globals: None,
-            instances: instance_buffer(gpu, capacity),
-            capacity,
-        }
-    }
-
-    /// How many triangles fit before the buffer has to grow.
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Clears `target` to `clear` (linear RGBA) and draws `triangles` over
-    /// it, later ones on top, in one draw call. Records and submits the GPU
-    /// work; it doesn't wait for the GPU.
-    ///
-    /// If there are more triangles than [`capacity`](Self::capacity), the
-    /// buffer grows to the next power of two: a one-off cost, so reserve
-    /// enough up front.
-    ///
-    /// # Panics
-    /// If `target` isn't the format this renderer was made for.
-    pub fn draw(&mut self, gpu: &Gpu, target: Target<'_>, clear: [f32; 4], triangles: &[Triangle]) {
-        assert_eq!(
-            target.format, self.format,
-            "this TriangleRenderer was made for another target format"
-        );
-        let _scope = kiln_alloc::enter(Scope::Renderer);
-        let command_buffer = {
-            zone!("render::encode");
-            if triangles.len() > self.capacity {
-                self.capacity = triangles.len().next_power_of_two();
-                self.instances = instance_buffer(gpu, self.capacity);
-            }
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "window sizes are far below 2^24"
-            )]
-            let globals = Globals {
-                scale: [target.height as f32 / target.width as f32, 1.0],
-                pad: [0.0; 2],
-            };
-            if self.last_globals != Some(globals) {
-                gpu.queue
-                    .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-                self.last_globals = Some(globals);
-            }
-            if !triangles.is_empty() {
-                gpu.queue
-                    .write_buffer(&self.instances, 0, bytemuck::cast_slice(triangles));
-            }
-            let mut encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("triangles"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: f64::from(clear[0]),
-                                g: f64::from(clear[1]),
-                                b: f64::from(clear[2]),
-                                a: f64::from(clear[3]),
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                if !triangles.is_empty() {
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.instances.slice(..));
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        reason = "checked by the GPU limits"
-                    )]
-                    pass.draw(0..3, 0..triangles.len() as u32);
-                }
-            }
-            encoder.finish()
-        };
-        zone!("render::submit");
-        gpu.queue.submit([command_buffer]);
-    }
-}
-
-fn instance_buffer(gpu: &Gpu, capacity: usize) -> wgpu::Buffer {
-    gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("triangle instances"),
-        size: (capacity * size_of::<Triangle>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+        })
 }

@@ -226,13 +226,17 @@ pub enum Scope {
     /// Inside the windowing library (winit), while it handles OS events
     /// between kiln's callbacks. Set by `kiln-platform`.
     Platform = 2,
+    /// Development tools that a shipped game doesn't run, such as the
+    /// thread that watches shader files for hot reload (D40).
+    Dev = 3,
 }
 
 impl Scope {
     /// How many scopes there are.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 4;
     /// Every scope, in order.
-    pub const ALL: [Scope; Scope::COUNT] = [Scope::Kiln, Scope::Renderer, Scope::Platform];
+    pub const ALL: [Scope; Scope::COUNT] =
+        [Scope::Kiln, Scope::Renderer, Scope::Platform, Scope::Dev];
 
     /// A short lower-case name, for reports and trace counters.
     #[must_use]
@@ -241,6 +245,7 @@ impl Scope {
             Scope::Kiln => "kiln",
             Scope::Renderer => "renderer",
             Scope::Platform => "platform",
+            Scope::Dev => "dev",
         }
     }
 
@@ -248,6 +253,7 @@ impl Scope {
         match i {
             1 => Scope::Renderer,
             2 => Scope::Platform,
+            3 => Scope::Dev,
             _ => Scope::Kiln,
         }
     }

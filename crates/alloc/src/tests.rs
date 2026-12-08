@@ -295,6 +295,8 @@ fn scopes_nest_and_restore() {
             {
                 let _k = enter(Scope::Kiln);
                 black_box(Box::new(3u64));
+                let _d = enter(Scope::Dev);
+                black_box(Box::new(5u64));
             }
             assert_eq!(current_scope(), Scope::Renderer);
         }
@@ -303,7 +305,7 @@ fn scopes_nest_and_restore() {
     }
     assert_eq!(current_scope(), Scope::Kiln);
     let d = scoped_since(before);
-    assert_eq!(d.map(|s| s.allocs), [1, 1, 2]);
+    assert_eq!(d.map(|s| s.allocs), [1, 1, 2, 1]);
 }
 
 #[test]
@@ -360,7 +362,7 @@ fn random_scoped_operations_match_the_model() {
             let size = 1 + rng.below(512) as usize;
             match rng.below(5) {
                 0 if guards.len() < 16 => {
-                    let s = Scope::ALL[rng.below(3) as usize];
+                    let s = Scope::ALL[rng.below(Scope::COUNT as u32) as usize];
                     // `guards` has room for 16: pushing doesn't allocate.
                     guards.push((enter(s), s));
                 }

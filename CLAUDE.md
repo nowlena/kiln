@@ -59,7 +59,7 @@ cargo clippy --workspace --all-targets          # also run with --all-features
 cargo bench -p kiln-math
 cargo bench -p kiln-trace --features enabled
 cargo bench -p kiln-alloc                       # --features backtraces for capture cost
-cargo bench -p kiln-render                      # draw submission; needs a GPU (llvmpipe is fine)
+cargo bench -p kiln-render                      # draws + Phase 5 loads (CPU, GPU, allocs); needs a GPU
 cargo win -p sandbox --profile fast             # everyday run: the window on Windows, on the RTX
 cargo win -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
 cargo win -p sandbox --release --features backtraces   # + "who allocated?" report
@@ -68,8 +68,9 @@ cargo bench --target x86_64-pc-windows-gnullvm -p kiln-render   # benchmarks on 
 cargo run -p sandbox --profile fast             # in WSL2 (WSLg, Vulkan on llvmpipe): a quick look only
 ```
 
-The sandbox reads `KILN_FRAMES=n` (close after n frames) and
-`KILN_UNCAPPED=1` (no vsync); wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`.
+The sandbox reads `KILN_FRAMES=n` (close after n frames; at 144 Hz, 900
+frames is only 6 s) and `KILN_UNCAPPED=1` (no vsync); `KILN_SHADER_RELOAD=0`
+stops the shader watcher; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`.
 **Running the sandbox opens a window on the user's desktop:** always set
 `KILN_FRAMES` when running it yourself, and don't run it repeatedly
 without reason. The GPU tests skip without a GPU unless
@@ -98,7 +99,7 @@ only while the user is at the machine.
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D41)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D43)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -106,8 +107,9 @@ only while the user is at the machine.
 ## Status and next step
 
 **Done:** Phase 1 `kiln-math`, Phase 2 `kiln-trace`, Phase 3 `kiln-alloc`
-(D15–D20), **Phase 4 `kiln-platform` + `kiln-render`** (research D21–D27,
-build D33–D36). ROADMAP.md is the source of truth.
+(D15–D20), Phase 4 `kiln-platform` + `kiln-render` (research D21–D27,
+build D33–D36), **Phase 5 2D, text, 3D lines, shader reload, GPU timing**
+(research D37–D41, build D42–D43). ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -191,16 +193,32 @@ D35's vsync theory.
   per-frame correction (a pass can't start before its submit); drift
   measured 13 µs/s.
 
-**Next session: the Phase 5 build** (ROADMAP.md Phase 5 steps 1–7), then
-finish it properly (tests incl. an exact-pixel headless test and the
-shader test, benches for 10k rects / 10k lines / 5k glyphs on Windows
-with both APIs, docs, edit-to-run per D36's method, sandbox demo: a
-spinning wireframe cube with text over it). Starting points:
-- `TriangleRenderer` (crates/render/src/triangles.rs) is the pattern to
-  generalize; its "view units" become pixels.
-- `crates/render/benches/draws.rs` has the timing harness to extend.
-- Check the `StagingBelt` against the zero-allocation test: only
-  `Scope::Kiln` must stay at 0 (D34).
+Phase 5 notes worth knowing (D42, D43):
+- A frame is `FrameEncoder::new(gpu, Some(&mut timer))`, then
+  `frame.pass(target, clear, name)` per pass, renderers'
+  `draw(&mut pass, ...)`, then `frame.submit()`. New renderers follow
+  `CanvasRenderer`: a `Stream` per kind of data (`upload.rs`), dynamic
+  uniform offsets, `shader_file!` + `shader::reload` at each draw.
+- A `StagingBelt` serves one encoder at a time: the `Gpu` lends one per
+  `FrameEncoder` from a pool. Never share one across frames.
+- Shaders live in `crates/render/src/shaders/`; a test validates every
+  `.wgsl` in the workspace with naga. The watcher thread allocates in
+  `Scope::Dev`.
+- Spleen's glyph rows start with a blank row above capitals (`T`'s bar is
+  row 1).
+- The zero-alloc test checks wgpu's allocations by median, first half
+  against second: wgpu adds the odd blip (+1 every 31 frames on Windows).
+- GPU-timer bugs show only on the RTX (llvmpipe keeps up with the CPU):
+  run `cargo wtest` for anything timing- or readback-related.
+- Open question (D43): kiln's CPU submit time varies between runs by up to
+  2× (about 50 or 110 µs), probably a sleeping core after each GPU wait.
+
+**Next session: Phase 6 research** (ROADMAP.md Phase 6): `dyn Game` cost
+against rebuild time, the fixed-timestep settings and interpolation, a
+gamepad crate (`gilrs`?) and where it lives, the failure policy for lost
+surfaces and devices and minimized windows, raw mouse motion and cursor
+capture on Windows and WSLg. Record D44+ before building. The Phase 6
+sandbox (fly through a grid of cubes) can reuse `Lines3d::cube`.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

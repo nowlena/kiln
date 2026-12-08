@@ -9,8 +9,9 @@
 
 Kiln is a **3D engine that renders on the GPU** through wgpu, a safe Rust
 library over Vulkan, DirectX 12 and Metal. Phases 1–3 built the foundations
-(maths, profiling, allocation counting), and Phase 4 opened a window and
-drove the GPU. The phases after it build the renderer, the game loop and the
+(maths, profiling, allocation counting), Phase 4 opened a window and drove
+the GPU, and Phase 5 added 2D drawing, text, 3D lines and live shader
+reloading. The phases after it build the renderer, the game loop and the
 tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
@@ -277,54 +278,59 @@ Research and evidence: `docs/DECISIONS.md`, D21–D27 (research) and D33–D36
 
 ---
 
-## Phase 5: `kiln-render` 2D: quads, lines, text, shaders from files
+## Phase 5: `kiln-render` 2D: quads, lines, text, shaders from files (done)
 
-A 3D engine still needs 2D drawing: the debug overlay, text and HUDs are
-2D, drawn on top of the scene. This phase also sets the pattern every later
-renderer feature follows: the game records **commands**, the renderer
-batches them into a few GPU draws.
+2D drawing, text, 3D debug lines, shaders that reload while the game runs,
+and the GPU's own timings. Research and evidence: `docs/DECISIONS.md`,
+D37–D41 (research) and D42–D43 (the build and its measurements).
 
 **Engine ideas:**
 - **Batching.** A thousand rectangles are one buffer upload and one
   instanced draw, not a thousand draws (D21). Like building one DOM
   fragment and inserting it once, instead of touching the page per item.
-- **Shaders are data.** WGSL files load at runtime and reload when they
-  change on disk, so tuning a shader needs no Rust build (D28).
+- **Shaders are data.** WGSL files reload when they change on disk, so
+  tuning a shader needs no Rust build (D28).
 - **GPU time is separate from CPU time.** Zones time the CPU; GPU timestamp
   queries time the GPU's own work.
 
-**Research (done, D37–D41):**
-- Lines are quads, not the GPU's line primitive. Rects, lines and glyphs
-  share **one 32-byte instance, one pipeline, one draw**, so draw order is
-  kept. Upload through `StagingBelt`. Physical pixels, top-left origin
-  (D37).
-- `Color` gains alpha (sRGB bytes, what the 2D calls take); `LinearRgba`
-  joins it, with exact table-based conversions, no `powf` (D38).
-- Text: Spleen 5×8 (BSD-2-Clause) as a `const` array and an R8 atlas
-  (D39).
-- Shaders: `.wgsl` files embedded with `include_str!`; in development a
-  background thread polls them (file watchers can't see WSL edits from a
-  Windows program); errors keep the old pipeline; naga checks every
-  shader in `cargo test` (D40).
-- GPU timestamps per pass, a ring of 3 readbacks, never waiting: shown as
-  counters and a "GPU" track in the Perfetto export (D41).
+**Built:**
+- **Frames and passes** (D42): `FrameEncoder` collects a frame's GPU work
+  and submits it once. Renderers draw into a `Pass`: one target, cleared
+  or kept. Uploads go through a pooled staging belt, one per frame being
+  built.
+- **`Canvas` + `CanvasRenderer`** (D37): rects, outlines, anti-aliased
+  lines and text in physical pixels, every primitive one 32-byte instance,
+  all in one draw that keeps their order. Straight alpha in, blended
+  premultiplied in linear space.
+- **Text** (D39): the Spleen 5×8 font (BSD-2-Clause, `THIRD-PARTY.md`) as
+  a 128×64 atlas, ASCII 32–126, integer scales.
+- **Colour** (D38): `Color` is `0xAARRGGBB` sRGB with alpha; `LinearRgba`
+  for lighting maths; exact conversions by table, no `powf`.
+- **`Lines3d` + `LineRenderer`** (D37): world-space lines, boxes and cubes,
+  a fixed pixel width at any distance, clipped at the near plane.
+- **Shaders as files with hot reload** (D40): `src/shaders/*.wgsl`, built
+  in, polled every 250 ms by one background thread (also from a Windows
+  `.exe` watching WSL files). A broken edit prints the error and keeps the
+  old shader. `cargo test` validates every `.wgsl` in the workspace.
+- **`GpuTimer`** (D41): GPU time per pass, read back without waiting, as
+  a counter and a "GPU" track in the Perfetto export.
+- `Scope::Dev` in `kiln-alloc` for development tools; `Frame::scale_factor`
+  in `kiln-platform`.
+- **Sandbox:** a spinning wireframe cube (two cubes and the axes) over the
+  Phase 4 triangles, with an overlay: frame time, GPU time, allocations by
+  scope, draw counts and a frame-time graph.
 
-**Steps:**
-1. A 2D command list: `rect`, `line`, `text`, with colour and alpha, in
-   pixel coordinates, in reused buffers.
-2. One instanced pipeline for every 2D primitive (D37). Premultiplied
-   alpha blending; anti-aliased line edges.
-3. The Spleen 5×8 font as a small texture atlas (D39).
-4. Shader files, hot reload, and a test that compiles every shader.
-5. 3D lines through a camera matrix: a spinning wireframe cube.
-6. GPU timestamps as trace counters or a GPU track.
-7. Zones in every public function; allocation scope per D22.
+**Measured (D43):**
+- 10,000 rects + 10,000 lines + 5,000 glyphs: **39 µs of GPU** time, kiln's
+  CPU side 52–132 µs. Any of them alone: 7–29 µs GPU.
+- Sandbox at 144 Hz: GPU 16.5 µs for the scene, 8.4 µs for the overlay;
+  kiln 0 allocations per frame.
+- A shader edit shows on screen within 250 ms plus one frame (12 ms).
+- Edit-to-run 0.37–0.57 s (budgets 2 s and 5 s).
 
-**Measure it:** 10,000 rects, 10,000 lines and 5,000 glyphs per frame:
-CPU encode time, GPU time, allocations. Edit-to-run time (D28).
-
-**Done when:** a cube spins on screen with text over it, a shader edit
-shows up without restarting, and a headless test reads back exact pixels.
+**Open question:** kiln's CPU time to submit varies between runs by up to
+2× (about 50 or 110 µs), probably a sleeping core after each GPU wait.
+Worth a look when the frame budget gets tight.
 
 ---
 

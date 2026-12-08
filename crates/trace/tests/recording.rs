@@ -115,18 +115,34 @@ fn record_read_back_and_export() {
     assert!(stats.worst_ms >= stats.p99_ms && stats.p99_ms >= stats.p50_ms);
     assert_eq!(stats.dropped_zones, 0);
 
+    // --- GPU work, as the renderer reports it: spans in trace ticks.
+    let rate = kiln_trace::ns_per_tick();
+    assert!(rate > 0.0 && rate < 100.0, "ns per tick {rate}");
+    let t = kiln_trace::now();
+    let us = (1_000.0 / rate) as u64;
+    kiln_trace::gpu_zone("gpu scene", t, t + 50 * us);
+    kiln_trace::gpu_zone("gpu overlay", t + 50 * us, t + 60 * us);
+
     // --- Export, then decode the protobuf and check its contents.
     let mut bytes = Vec::new();
     kiln_trace::write_perfetto(&mut bytes).unwrap();
     let summary = decode(&bytes);
     assert_eq!(summary.slice_begins, summary.slice_ends);
-    // 4 zones (outer, inner, main work, work), 50 more "work", 23 frames.
-    assert_eq!(summary.slice_begins, 4 + 50 + 23);
+    // 4 zones (outer, inner, main work, work), 50 more "work", 23 frames,
+    // 2 GPU zones.
+    assert_eq!(summary.slice_begins, 4 + 50 + 23 + 2);
     assert_eq!(summary.counters, 1);
     for n in ["outer", "inner", "work", "main work", "things"] {
         assert!(summary.strings.iter().any(|s| s == n), "missing name {n}");
     }
-    for n in ["main", "worker", "frames"] {
+    for n in [
+        "main",
+        "worker",
+        "frames",
+        "GPU",
+        "gpu scene",
+        "gpu overlay",
+    ] {
         assert!(summary.strings.iter().any(|s| s == n), "missing track {n}");
     }
     assert!(summary.timestamps_sorted);

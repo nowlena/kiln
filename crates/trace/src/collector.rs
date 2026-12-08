@@ -18,6 +18,8 @@ pub(crate) const THREAD_ZONE_HISTORY: usize = 1 << 18;
 pub(crate) const THREAD_COUNTER_HISTORY: usize = 1 << 14;
 /// Frames kept (about 17 seconds at 60 FPS).
 pub(crate) const FRAME_HISTORY: usize = 1024;
+/// GPU zones kept: 16 passes per frame for the whole frame history.
+pub(crate) const GPU_ZONE_HISTORY: usize = 1 << 14;
 /// Frame statistics look at this many recent frames.
 pub(crate) const STATS_WINDOW: usize = 512;
 
@@ -59,6 +61,8 @@ pub(crate) struct Collector {
     /// Registered threads; thread id `n` is at index `n - 1`.
     pub threads: Vec<ThreadData>,
     pub frames: Ring<FrameRecord>,
+    /// Spans of GPU work, already in CPU ticks, on the "GPU" track.
+    pub gpu_zones: Ring<ZoneEvent>,
     /// Tick count at which the current frame started.
     pub frame_start: u64,
     pub calib: Calibration,
@@ -83,6 +87,7 @@ impl Collector {
             names,
             threads: Vec::with_capacity(64),
             frames: Ring::new(FRAME_HISTORY),
+            gpu_zones: Ring::new(GPU_ZONE_HISTORY),
             frame_start: ticks(),
             calib: Calibration::start(),
             scratch: Vec::with_capacity(STATS_WINDOW),
@@ -169,6 +174,13 @@ impl Collector {
         local.zones.clear();
         local.counters.clear();
         local.dropped = 0;
+    }
+
+    /// Records a span of GPU work. Allocates only the first time a name is
+    /// seen (interning it).
+    pub(crate) fn gpu_zone(&mut self, name: &'static str, start: u64, end: u64) {
+        let name = self.intern(name);
+        self.gpu_zones.push(ZoneEvent::new(start, end, name, 0));
     }
 
     /// Closes the current frame at tick `now`.
