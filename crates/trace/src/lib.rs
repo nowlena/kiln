@@ -135,6 +135,11 @@ pub fn end_frame() {
 /// Hands this thread's recorded zones to the collector. Worker threads call
 /// it at the end of their work each frame. (The main thread doesn't need to:
 /// [`end_frame`] does it.)
+///
+/// A thread also flushes when it exits, but don't rely on that to land zones
+/// in a particular frame: `std::thread::scope` returns once its threads'
+/// closures have returned, which can be before a thread has finished
+/// exiting. Call this at the end of the closure, or `join` the thread.
 pub fn flush_thread() {
     LOCAL.with_borrow_mut(local::Local::flush);
 }

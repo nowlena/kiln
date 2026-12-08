@@ -102,6 +102,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "std's f64 trig is the reference the test measures against"
+    )]
     fn accuracy_within_2_ulp() {
         let mut x = -10_000.0f32;
         let mut worst = 0.0f64;

@@ -1,0 +1,10 @@
+# Pins the compiler, so everyone (and CI) builds kiln with the same one.
+# rustup reads this file and installs the version automatically.
+#
+# Why pin: kiln-alloc relies on details of the standard library that were
+# checked for this version (docs/DECISIONS.md D15), and the benchmarks in
+# DECISIONS were measured with it. To upgrade: change the version, run the
+# tests and benches, and note any change in DECISIONS (D29).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

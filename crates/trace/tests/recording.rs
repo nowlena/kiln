@@ -35,12 +35,15 @@ fn record_read_back_and_export() {
     let names: Vec<(&str, u8)> = zones.iter().map(|z| (z.name, z.depth)).collect();
     assert_eq!(names, [("outer", 0), ("inner", 1)]);
     let (outer, inner) = (zones[0], zones[1]);
+    // The spins are timed by the OS clock and the zones by the calibrated
+    // tick counter, which agree to about 0.01%, so "at least 1 ms" needs a
+    // margin: without one this failed 17 runs in 30 on Windows (D23).
     assert!(
-        outer.dur_ns >= 3_000_000 && outer.dur_ns < 50_000_000,
+        outer.dur_ns >= 2_970_000 && outer.dur_ns < 50_000_000,
         "outer {} ns",
         outer.dur_ns
     );
-    assert!(inner.dur_ns >= 1_000_000 && inner.dur_ns < outer.dur_ns);
+    assert!(inner.dur_ns >= 990_000 && inner.dur_ns < outer.dur_ns);
     assert!(inner.start_ns >= outer.start_ns);
     assert!(inner.start_ns + inner.dur_ns <= outer.start_ns + outer.dur_ns);
 
@@ -56,14 +59,21 @@ fn record_read_back_and_export() {
 
     // --- Frame 2: a worker thread records too.
     std::thread::scope(|s| {
-        s.spawn(|| {
+        let worker = s.spawn(|| {
             kiln_trace::set_thread_name("worker");
             zone!("work");
             spin(Duration::from_millis(1));
         });
         // The worker flushes when it exits; main does some work meanwhile.
-        zone!("main work");
-        spin(Duration::from_millis(1));
+        {
+            zone!("main work");
+            spin(Duration::from_millis(1));
+        }
+        // Join by hand: a scope only waits for its threads' closures to
+        // return, not for the threads to finish exiting, and the exit is
+        // what flushes. Left to the scope, the worker's zone landed in the
+        // next frame about one run in eight.
+        worker.join().unwrap();
     });
     kiln_trace::end_frame();
     kiln_trace::last_frame_zones(&mut zones);
@@ -76,10 +86,14 @@ fn record_read_back_and_export() {
     // timeline row) instead of piling up.
     for _ in 0..50 {
         std::thread::scope(|s| {
+            // Joined by hand for the same reason: the slot is only free
+            // for the next thread once this one has fully exited.
             s.spawn(|| {
                 kiln_trace::set_thread_name("worker");
                 zone!("work");
-            });
+            })
+            .join()
+            .unwrap();
         });
     }
     kiln_trace::end_frame();

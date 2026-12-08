@@ -4,7 +4,8 @@
 # Useful commands (run from this folder):
 #   cargo build                  build everything (debug)
 #   cargo run -p sandbox         run the sandbox game
-#   cargo run -p sandbox --release   run it fast (ALWAYS measure in release)
+#   cargo run -p sandbox --profile fast   run it fast, rebuilt in under a second
+#   cargo run -p sandbox --release   slowest to build, fastest code (ALWAYS measure here)
 #   cargo test --workspace       run every crate's tests
 #   cargo clippy --workspace     lint for bugs and slow code
 #   cargo doc --open             browse the docs, including each crate's plan
@@ -66,8 +67,12 @@ disallowed_methods = "warn"
 
 # Debug builds of Rust are very slow (often 10-50x). This keeps your own code
 # quick to compile but lightly optimized, and fully optimizes dependencies.
+# Debug info is trimmed to file:line (enough for panics, backtraces and
+# profilers): the linked program is 3x smaller and rebuilds ~30% quicker than
+# with full debug info (docs/DECISIONS.md D28).
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
@@ -76,6 +81,16 @@ opt-level = 3
 lto = "thin"                 # optimize across crate boundaries
 codegen-units = 1            # slower compile, faster code
 debug = "line-tables-only"   # profilers can still show file:line
+
+# `cargo run -p sandbox --profile fast`: the everyday "run it at full speed"
+# build. Fully optimized, but without the cross-crate pass (LTO) that makes
+# `release` take seconds per edit: 0.2-0.3 s to rebuild against 6-8 s (D28).
+# Use `release` for benchmarks and for builds you give to someone else.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # `cargo build --profile profiling`: release speed plus full debug info,
 # for use with samply / perf.

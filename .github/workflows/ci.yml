@@ -1,0 +1,52 @@
+# Runs on GitHub's machines after every push: the same checks as
+# CLAUDE.md's "Commands", on Linux and on Windows, with warnings as errors.
+# The compiler version comes from rust-toolchain.toml (docs/DECISIONS.md D29).
+#
+# GPU tests are not run here: GitHub's machines have no GPU. From Phase 4 the
+# headless render test runs on Linux through llvmpipe (a CPU Vulkan driver).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Format
+        run: cargo fmt --all --check
+      # `-D warnings` is passed to clippy, not set in RUSTFLAGS: a RUSTFLAGS
+      # variable would replace the flags in .cargo/config.toml.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+      - name: Tests (all features)
+        run: cargo test --workspace --all-features
+      - name: Docs
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # GitHub's Windows machines build with Microsoft's compiler (MSVC), not the
+  # llvm-mingw cross-build used on the development machine (D23). The tests
+  # are the same; this also covers mimalloc built by MSVC, which D26 left
+  # unmeasured.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Tests (all features)
+        run: cargo test --workspace --all-features

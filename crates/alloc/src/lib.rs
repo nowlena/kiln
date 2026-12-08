@@ -25,8 +25,8 @@
 //! counters.
 //!
 //! ## How it works
-//! - **Base allocator:** mimalloc v3, about 2× faster than glibc's at loading
-//!   assets (docs/DECISIONS.md D16). Turn the `mimalloc` feature off to wrap
+//! - **Base allocator:** mimalloc v2, about 2× faster than glibc's at loading
+//!   assets and the fastest on Windows (docs/DECISIONS.md D16, D26). Turn the `mimalloc` feature off to wrap
 //!   the system allocator instead.
 //! - **Per-thread counters** (D15). Each thread claims one of 256 slots on its
 //!   first allocation and is the only writer of that slot, so counting costs
