@@ -5,8 +5,18 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lib]
+# `cargo bench` would otherwise also run the unit tests in bench mode.
+bench = false
+
 [dependencies]
 
 
 [lints]
 workspace = true
+
+# `cargo bench -p kiln-math`. A plain program (no test framework), timed by
+# hand, so no extra dependencies.
+[[bench]]
+name = "math"
+harness = false

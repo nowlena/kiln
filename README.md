@@ -1,8 +1,11 @@
 # kiln
 
-A 3D game engine built from the ground up in Rust, as a learning project.
+A 3D game engine built from the ground up in Rust.
 It renders in software: every pixel is computed on the CPU by code written
 here, with no GPU API in between.
+
+**Status:** Phase 1 of 15 done (`kiln-math`). See [docs/ROADMAP.md](docs/ROADMAP.md).
+
 Goals:
 
 - **Fast and lean:** no allocations per frame, data laid out for the cache,
@@ -12,17 +15,27 @@ Goals:
   record/replay, all built in.
 - **Clean crates:** each engine system is a small library that depends only
   on the layers below it.
+- **Decided by evidence:** every phase starts with research and benchmarks,
+  recorded in [docs/DECISIONS.md](docs/DECISIONS.md).
+- **Deterministic:** same inputs, same results, bit for bit, on every
+  platform, so replays and tests are exact.
 
 ## Start here
 
 1. Install a C toolchain (Rust uses it to link programs):
    `sudo apt install build-essential`
-2. `cargo run -p sandbox`: should print a hello message
-3. Read the docs in this order:
+2. `cargo test --workspace`: every test should pass
+3. `cargo bench -p kiln-math`: speed of the math layer on your machine
+4. `cargo run -p sandbox`: should print a hello message
+
+Builds target the machine's own CPU (`.cargo/config.toml`, decision D2).
+
+The docs:
 
 | Doc | What's in it |
 |---|---|
-| [docs/ROADMAP.md](docs/ROADMAP.md) | The step-by-step plan, Phase 0 to Phase 10+ |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | The plan, Phase 0 to Phase 15 and beyond, and what's done |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Every design decision with its measurements and sources |
 | [docs/RUST_PRIMER.md](docs/RUST_PRIMER.md) | Rust for web developers, plus the borrow-checker fights games hit |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | The crate map, the frame lifecycle, who owns what, build caching |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Rules for fast, low-memory Rust and the tools to check them |

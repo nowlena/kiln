@@ -1,34 +1,55 @@
-//! # kiln-math (Phase 1, your first crate)
+//! # kiln-math
 //!
-//! Small math types used everywhere. Every type here is tiny and `Copy`, so
-//! passing one around is as cheap as passing a number.
+//! Small, fast, `Copy` math types for a 3D engine, and the conventions the
+//! whole engine follows. No dependencies, no `unsafe`, no heap allocation.
 //!
-//! ## Conventions (decide once, never mix)
-//! - Right-handed, +Y up, the camera looks down -Z, +X is right
-//! - Column vectors: `m * v`; `a * b` applies `b` first, then `a`
-//! - `Mat4` is column-major: `Mat4 { cols: [Vec4; 4] }`
-//! - Depth after the perspective divide runs 0 (near) to 1 (far)
+//! ## Conventions (decided once, never mixed)
+//! - **Right-handed, +Y up, the camera looks down -Z**, +X is right.
+//! - **Column vectors:** `m * v` transforms `v`; `a * b` applies `b` first,
+//!   then `a`. A vertex goes to the screen as `proj * view * model * v`.
+//! - **Column-major storage:** [`Mat4`] is four column [`Vec4`]s. Column 3
+//!   holds the translation.
+//! - **Reversed depth, infinite far plane:** see
+//!   [`Mat4::perspective_infinite_reverse_rh`]. Depth is 1 at the near plane,
+//!   approaching 0 far away; larger is closer.
+//! - **Angles are radians.**
+//! - **Deterministic:** [`sin`], [`cos`], [`sin_cos`] and [`tan`] give the
+//!   same bits on every platform. `f32::sin` etc. do not, and are banned by
+//!   the workspace's `clippy.toml`.
 //!
-//! ## What goes here
-//! - `Vec2`, `Vec3`, `Vec4` with `+ - *` operators (the `std::ops` traits),
-//!   `dot`, `cross` (Vec3), `length`, `normalized`
-//! - `Mat4`: identity, translation, scale, rotations, `look_at` (view),
-//!   `perspective` (projection), `Mat4 * Mat4`, `Mat4 * Vec4`
-//! - `Quat` (Phase 11): rotations without gimbal lock
-//! - `Aabb` (min/max box) with `overlaps(other)`, the basic 3D collision test
-//! - `Color(u32)`: one packed `0x00RRGGBB` pixel, the format the window uses
-//! - `Rng`: a seeded random number generator you write yourself, so a game
-//!   replays identically from the same seed (see Phase 8)
-//! - `lerp`, `clamp` helpers
+//! The API follows the naming of `glam`, the most widely used Rust game math
+//! library, so it feels familiar.
 //!
 //! ## Performance rules for this crate
-//! - `#[derive(Clone, Copy, Debug, PartialEq, Default)]` on every type
-//! - `#[inline]` on small functions, so other crates can inline them
-//! - No heap allocation, ever. No dependencies.
-//! - Size assertions: `Vec3` 12 bytes, `Vec4` 16, `Mat4` 64.
-//! - Plain `f32` arithmetic only: no SIMD intrinsics, no `mul_add`, no
-//!   alignment attributes. The compiler auto-vectorizes for this CPU (see
-//!   `.cargo/config.toml` and docs/PERFORMANCE.md §3, where this was measured).
-//! - Float tests compare with a tolerance, never `==`.
+//! Settled by benchmarks, recorded in docs/DECISIONS.md:
+//! - Plain `f32` arithmetic. No SIMD intrinsics, no `mul_add`, no alignment
+//!   tricks: the compiler vectorizes plain code for the target CPU and beat
+//!   hand-written SIMD.
+//! - Every type is `Copy`. Size assertions keep `Vec3` at 12 bytes, `Vec4` and
+//!   `Quat` at 16, `Mat4` at 64.
+//! - Small functions are `#[inline]` so other crates can inline them.
 //!
-//! Start with `docs/ROADMAP.md`, Phase 1.
+//! Benchmarks: `cargo bench -p kiln-math`.
+
+#[macro_use]
+mod macros;
+
+mod aabb;
+mod color;
+mod mat4;
+mod quat;
+mod rng;
+mod scalar;
+mod vec2;
+mod vec3;
+mod vec4;
+
+pub use aabb::Aabb;
+pub use color::Color;
+pub use mat4::Mat4;
+pub use quat::Quat;
+pub use rng::{Rng, hash64};
+pub use scalar::{cos, lerp, sin, sin_cos, tan};
+pub use vec2::Vec2;
+pub use vec3::Vec3;
+pub use vec4::Vec4;

@@ -39,6 +39,8 @@ kiln = { path = "crates/kiln" }
 # `unsafe` is denied everywhere. The one crate that needs it (kiln-alloc)
 # allows it explicitly, so unsafe code stays fenced in one place.
 unsafe_code = "deny"
+# Every public item gets a doc comment, so `cargo doc` is a complete manual.
+missing_docs = "warn"
 
 [workspace.lints.cargo]
 # The crate stubs declare their dependencies before any code uses them, which
@@ -59,6 +61,8 @@ large_types_passed_by_value = "warn"
 large_stack_arrays = "warn"
 # Bans HashMap/HashSet (listed in clippy.toml). See docs/PERFORMANCE.md rule 4.
 disallowed_types = "warn"
+# Bans std's sin/cos/tan (listed in clippy.toml): not deterministic across platforms.
+disallowed_methods = "warn"
 
 # Debug builds of Rust are very slow (often 10-50x). This keeps your own code
 # quick to compile but lightly optimized, and fully optimizes dependencies.

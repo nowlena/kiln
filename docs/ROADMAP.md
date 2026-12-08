@@ -9,9 +9,16 @@ games. Moving to the GPU later is an option (see "Beyond"). It would replace
 `kiln-render` and part of `kiln-platform`, and leave the rest of the engine
 alone.
 
-The engine is built bottom-up, one crate at a time. Each phase teaches a set
-of Rust concepts and engine concepts together, and ends with something you
-can run or test.
+The engine is built bottom-up, one crate at a time, and each phase ends with
+something you can run or test.
+
+**How it's built (since Phase 1):** Claude writes the code and you direct:
+you decide what to build, try what each phase produces, and steer. **Every
+phase starts with research:** current best practice for that phase, and
+benchmarks on this machine for any choice that affects speed. Each decision
+and its evidence goes into `docs/DECISIONS.md` before the code is written.
+The "Rust you'll learn" lines remain as a reading guide if you ever want to
+follow along in the code.
 
 Every phase has the same parts:
 - **Rust you'll learn:** with chapters of *The Rust Programming Language*
@@ -31,8 +38,8 @@ walk through a concept. Pasting the whole error message helps the most.
 
 | Phase | What | You get |
 |---|---|---|
-| 0 | Rust basics | Can read and write Rust |
-| 1 | `kiln-math` | Vectors, matrices, the camera math |
+| 0 | Rust basics | Optional now: Claude writes the code |
+| 1 | `kiln-math` | Vectors, matrices, the camera math. **Done** |
 | 2 | `kiln-trace` | Zones, frame stats, Perfetto timelines |
 | 3 | `kiln-alloc` | Allocation counting |
 | 4 | `kiln-platform` | A window with pixels |
@@ -80,117 +87,49 @@ and between `&T` and `&mut T`, and you know what `?` does.
 
 ---
 
-## Phase 1: `kiln-math` (1–2 weeks)
+## Phase 1: `kiln-math` (done)
 
-Your first crate. Pure logic, no window. Everything can be unit tested.
-It is bigger than it would be for a 2D engine: 3D needs vectors, matrices and
-a projection. Take your time, because every later phase stands on it.
+Vectors, matrices, rotations, bounding boxes, colours, random numbers and
+portable trigonometry: the base layer of the whole engine. Research and
+evidence for every choice: `docs/DECISIONS.md`, entries D2–D8.
 
-**Rust you'll learn:** structs, `impl` blocks, `#[derive]`, the `Copy` trait,
-operator overloading with `std::ops::{Add, Sub, Mul, Neg}` (Book ch. 5, ch. 20
-"Advanced Traits"), associated constants (`Mat4::IDENTITY`), unit tests
-(ch. 11), `pub` and modules (ch. 7).
+**Built:**
+- `Vec2`, `Vec3` (12 bytes), `Vec4`: operators, `dot`, `cross`, `length`,
+  `normalize`, `normalize_or_zero`, `lerp`, `min`/`max`, `abs_diff_eq`
+- `Mat4`: translation, scale, rotations, `from_quat`,
+  `from_scale_rotation_translation`, `look_at_rh`/`look_to_rh` (view),
+  `perspective_infinite_reverse_rh` (projection), `inverse`, `determinant`,
+  `transpose`, `transform_point3`/`transform_vector3`/`project_point3`
+- `Quat`: axis-angle, composition, rotating vectors, `inverse`, `nlerp`
+  (brought forward from Phase 11)
+- `Aabb`: `overlaps`, `contains_point`, `closest_point`, `union`,
+  `from_points`
+- `Color(u32)`, packed `0x00RRGGBB`
+- `Rng` (SplitMix64): `next_u32`/`u64`/`f32`, unbiased `below`,
+  `range_i32`/`range_f32`, `chance`, independent `stream`s, plus `hash64`
+- `sin`, `cos`, `sin_cos`, `tan`: bit-identical on every platform, faster
+  than `std` in loops
 
-**Engine ideas:**
-- A **vector** is a direction plus a length, or a point. `dot` says how much
-  two directions agree (it is the basis of lighting). `cross` gives a
-  direction perpendicular to two others (it is the basis of surface normals).
-- A **4x4 matrix** packs a move, a rotation and a scale into one value.
-  Multiplying matrices chains transforms: `proj * view * model` turns a
-  point on a model into a point on screen, in one multiply per vertex.
-- **Why 4D for 3D?** The 4th component, `w`, lets one matrix also do moves
-  (with `w = 1` a vector is a point that gets moved; with `w = 0` it is a
-  direction that doesn't). Later, the projection matrix stores depth in `w`,
-  and dividing by `w` makes far things smaller. That is perspective.
+**Conventions** (written at the top of `crates/math/src/lib.rs`):
+- **Right-handed, +Y up, the camera looks down -Z**, +X is right.
+- **Column vectors:** `m * v`; `a * b` applies `b` first, then `a`.
+- **Column-major `Mat4`:** `Mat4 { cols: [Vec4; 4] }`; column 3 is the
+  translation.
+- **Reversed depth with an infinite far plane:** after the perspective
+  divide, depth is `near / distance`: 1 at the near plane, approaching 0
+  far away. Larger means closer, so the depth buffer is cleared to 0. There
+  is no far plane to clip against.
+- **Radians** everywhere. API names follow the `glam` library.
 
-**Decide the conventions once and write them at the top of `lib.rs`.** Mixing
-conventions is the classic source of 3D bugs. This project uses the same ones
-as OpenGL and most tutorials:
-- **Right-handed, +Y up, the camera looks down -Z.** +X is right.
-- **Column vectors:** a transform is applied as `m * v`, and `a * b` means
-  "apply `b` first, then `a`".
-- **Column-major storage:** `Mat4 { cols: [Vec4; 4] }`. Then `m * v` is just
-  `c0 * v.x + c1 * v.y + c2 * v.z + c3 * v.w`, four scaled columns added up.
-- **Depth range 0..1:** after the perspective divide, the near plane is at
-  depth 0 and the far plane at 1 (the Vulkan/Direct3D convention, simplest
-  for a depth buffer you write yourself).
-
-**Decided by measurement** (benchmarks in `docs/PERFORMANCE.md` §3):
-- `Vec3` is three plain `f32`s, 12 bytes. No 16-byte padded variant: it was
-  no faster.
-- No hand-written SIMD and no `unsafe` in `kiln-math`. Write plain, simple
-  arithmetic. `.cargo/config.toml` already makes the compiler target this
-  CPU, and its auto-vectorized code beat hand-written SSE.
-- No `#[repr(align(16))]` or other layout tricks unless a benchmark says so.
-- Write `a * b + c`, not `f32::mul_add`.
-
-**Steps:**
-1. Make `crates/math/src/vec3.rs` with
-   ```rust
-   #[derive(Clone, Copy, Debug, PartialEq, Default)]
-   pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
-   ```
-   and declare it in `lib.rs` with `mod vec3; pub use vec3::Vec3;`.
-   Implement `Add`, `Sub`, `Neg`, `Mul<f32>`, plus `dot()`, `cross()`,
-   `length()`, `normalized()`. Mark small functions `#[inline]`.
-2. Do the same for `Vec2` (for 2D drawing and screen positions) and `Vec4`
-   (`x, y, z, w`, with `from_point(Vec3)` setting `w = 1` and
-   `from_dir(Vec3)` setting `w = 0`).
-3. **Float tests need a tolerance.** `0.1 + 0.2 != 0.3` in floating point,
-   so write a test helper `assert_close(a, b)` that checks
-   `(a - b).abs() < 1e-5` per component, and use it for everything below.
-4. `Mat4 { pub cols: [Vec4; 4] }` with:
-   - `IDENTITY`, `translation(Vec3)`, `scale(Vec3)`, `rotation_x/y/z(radians)`
-   - `Mul<Vec4>` and `Mul<Mat4>`
-   - `transform_point(Vec3) -> Vec3` (uses `w = 1`) and
-     `transform_dir(Vec3) -> Vec3` (uses `w = 0`)
-   - Tests: rotating `(1, 0, 0)` by 90° around Y must give `(0, 0, -1)`
-     (right-handed). `translation(t) * translation(-t)` must be `IDENTITY`.
-     Moving a direction must not change it.
-5. `Mat4::look_at(eye, target, up)`: the **view matrix**. It moves the whole
-   world so the camera sits at the origin looking down -Z. Test: a point
-   straight ahead of the camera ends up at `(0, 0, -distance)`.
-6. `Mat4::perspective(fov_y, aspect, near, far)`: the **projection matrix**.
-   With `f = 1 / tan(fov_y / 2)`, for this project's conventions it is
-   (written as rows, to read it more easily):
-   ```text
-   [ f/aspect  0   0                  0                   ]
-   [ 0         f   0                  0                   ]
-   [ 0         0   far/(near-far)     near*far/(near-far) ]
-   [ 0         0   -1                 0                   ]
-   ```
-   Tests: a point at `z = -near` must give depth `z/w = 0`, and a point at
-   `z = -far` depth `1`. Work through why on paper (Scratchapixel's
-   perspective chapter helps). This matrix is the heart of 3D.
-7. `Aabb { min: Vec3, max: Vec3 }` (axis-aligned bounding box) with
-   `overlaps(other)`: the 3D version of the classic 2D rectangle collision
-   test.
-8. `Color(pub u32)` with `const fn rgb(r: u8, g: u8, b: u8) -> Color`
-   packing `0x00RRGGBB`, plus a few constants (`Color::BLACK`, `WHITE`, ...).
-9. `Rng`: a xorshift64 or PCG32 generator (each about 10 lines; look them up),
-   seeded explicitly, with `next_u32()`, `next_f32()` (0..1) and `range()`.
-   Never seed it from the clock inside the engine: same seed, same game.
-10. `cargo test -p kiln-math`.
-
-**Measure it:**
-- Size assertions: `Vec3` is 12 bytes, `Vec4` 16, `Mat4` 64. For example
-  `const _: () = assert!(std::mem::size_of::<Mat4>() == 64);`.
-- Write your first benchmark in the sandbox: transform 1,000,000 points by
-  one `Mat4` in release, with `std::hint::black_box` around the inputs so the
-  compiler can't skip the work. Expect around 1 ns per point.
-- Rerun the point-transform benchmark with struct-of-arrays input (three
-  `Vec<f32>`: all the x's, all the y's, all the z's) and compare. Then build
-  once with `RUSTFLAGS="-C target-cpu=x86-64"` (the generic default) to see
-  what `.cargo/config.toml` is doing for you.
-- Then redo the caching experiment from `docs/PERFORMANCE.md` section 4 with
-  your own `Mat4`: memoize the transform in a `HashMap` and see it get
-  *slower*. This is a throwaway experiment in the sandbox, to see for
-  yourself why the engine never does it (golden rule 4). Delete it
-  afterwards: no `HashMap` goes into per-frame engine code.
-
-**Done when:** tests pass, clippy is clean (`cargo clippy -p kiln-math`), you
-can say in words what `proj * view * model * v` does, and you know why
-`Vec3` is `Copy` but a `Vec<Vec3>` isn't.
+**Checked by:**
+- `cargo test -p kiln-math`: 40 tests. Unit tests, randomized property tests
+  (5,000+ random cases each: inverses round-trip, rotations keep lengths,
+  view matrices keep distances, ...), the official SplitMix64 reference
+  sequence, and a golden hash pinning the exact bits of `sin_cos`. All of
+  them pass under all three CPU targets, in debug and release.
+- `cargo bench -p kiln-math`: timings of every hot operation (see D7).
+- `cargo clippy`: bans `std`'s `sin`/`cos`/`tan`/`sin_cos` and `HashMap`,
+  and requires docs on every public item.
 
 ---
 
@@ -576,7 +515,8 @@ that hold fractions), `i32`/`i64` overflow, struct-of-arrays, more slices.
 
 **Steps:**
 1. `DepthBuffer`: a `Vec<f32>` the size of the framebuffer, allocated once,
-   cleared to `1.0` (the far plane) each frame.
+   cleared to `0.0` (infinitely far) each frame. Depth is reversed (Phase 1):
+   a pixel passes the test when its depth is **greater** than the stored one.
 2. `fill_triangle(v0, v1, v2, color)` with screen-space positions plus depth:
    - compute the bounding box, clipped to the screen **once**
    - for each pixel in the box: evaluate the three edge functions; if all
@@ -634,26 +574,28 @@ it stops being worth it.
 
 **Engine ideas:**
 - **Clip space** is the space right after the projection matrix and *before*
-  dividing by `w`. A point is visible when `-w <= x <= w`, `-w <= y <= w` and
-  `0 <= z <= w`. Those six inequalities are the six planes of the **view
-  frustum**, a pyramid with its top cut off.
+  dividing by `w`. With kiln's reversed, infinite projection, a point is
+  visible when `-w <= x <= w`, `-w <= y <= w` and `z <= w` (in front of the
+  near plane). Those five inequalities are the five planes of the **view
+  frustum**, a pyramid with its tip cut off. There is no far plane: it is at
+  infinity.
 - **Clipping** a triangle against a plane cuts it into a polygon of up to 4
-  corners. Clipped against all six planes it can grow to 9. The algorithm is
+  corners. Clipped against all five planes it can grow to 8. The algorithm is
   Sutherland–Hodgman: walk the edges, keep inside points, add a new point
   where an edge crosses the plane. Then split the polygon into triangles
   (a "fan" from the first corner).
 - **Frustum culling:** before touching a mesh's triangles, test its
-  **bounding sphere** against the six frustum planes. If it's fully outside
+  **bounding sphere** against the five frustum planes. If it's fully outside
   any one plane, skip the whole mesh.
 
 **Steps:**
 1. In `draw_mesh`, after transforming to clip space: if all three corners
    are inside all planes, rasterize as before (the common case, keep it fast).
    Otherwise clip.
-2. `clip_triangle(tri) -> ([ClipVert; 9], usize)`: Sutherland–Hodgman in clip
+2. `clip_triangle(tri) -> ([ClipVert; 8], usize)`: Sutherland–Hodgman in clip
    space, using a fixed array and a count, so it never allocates. Start with
-   only the near plane (`z >= 0`), the one you can't do without. Then add
-   the other five: they stop huge off-screen triangles overflowing your
+   only the near plane (`z <= w`), the one you can't do without. Then add
+   the four side planes: they stop huge off-screen triangles overflowing the
    fixed-point maths.
 3. Bounding spheres: compute each mesh's centre and radius once, when it is
    created (precomputed, never per frame).
@@ -692,9 +634,8 @@ name it `kiln-assets` in its `Cargo.toml`), parsing text with `str::lines`,
   of the "gimbal lock" that yaw/pitch/roll angles suffer from.
 
 **Steps:**
-1. Add `Quat` to `kiln-math`: `from_axis_angle`, `Mul`, `rotate(Vec3)`,
-   `to_mat4()`, `normalized()`. Test: rotating by `q` then by `q.inverse()`
-   gives back the original vector.
+1. `Quat` already exists (built early, in Phase 1). Add `slerp` here if
+   animation needs exact constant-speed blending (`nlerp` is usually enough).
 2. `kiln-assets`: an OBJ parser for the lines `v` (position) and `f` (face),
    splitting faces with more than 3 corners into triangles. Ignore other lines
    for now. Return `Result<Mesh, ObjError>` with the line number on errors.

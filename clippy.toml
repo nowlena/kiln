@@ -10,3 +10,15 @@ disallowed-types = [
     { path = "std::collections::HashMap", reason = "no hash lookups in kiln: use a Vec indexed by a handle (docs/PERFORMANCE.md rule 4)" },
     { path = "std::collections::HashSet", reason = "no hash lookups in kiln: use a bitset or a Vec indexed by a handle (docs/PERFORMANCE.md rule 4)" },
 ]
+
+# std's transcendental functions call the platform's math library, whose
+# results differ in the last bit between Linux, Windows, macOS and the web.
+# That breaks replays and lockstep networking across machines. kiln-math has
+# bit-identical versions (see crates/math/src/scalar.rs). Add more functions
+# here as kiln-math gains replacements for them.
+disallowed-methods = [
+    { path = "f32::sin", reason = "not bit-identical across platforms: use kiln_math::sin" },
+    { path = "f32::cos", reason = "not bit-identical across platforms: use kiln_math::cos" },
+    { path = "f32::tan", reason = "not bit-identical across platforms: use kiln_math::tan" },
+    { path = "f32::sin_cos", reason = "not bit-identical across platforms: use kiln_math::sin_cos" },
+]
