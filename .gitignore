@@ -2,3 +2,6 @@
 
 # Trace exports
 *.pftrace
+
+# Links to toolchains kept outside the repository (scripts/setup-windows.sh)
+/.toolchains

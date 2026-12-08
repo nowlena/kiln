@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# The seeded RNG for the randomized tests.
+kiln-math.workspace = true
 
 [lints]
 workspace = true

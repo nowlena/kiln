@@ -1,0 +1,297 @@
+//! The GPU: instance, adapter, device and queue.
+
+use crate::RenderError;
+use crate::surface::{Surface, SurfaceSettings};
+use kiln_alloc::Scope;
+use std::fmt;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake};
+use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
+
+/// What kind of GPU an adapter is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceType {
+    /// A graphics card.
+    Discrete,
+    /// A GPU built into the CPU.
+    Integrated,
+    /// A software renderer running on the CPU (llvmpipe, WARP).
+    Cpu,
+    /// A GPU shared through a virtual machine.
+    Virtual,
+    /// The driver didn't say.
+    Other,
+}
+
+/// Which GPU kiln is running on, for logs and the overlay.
+#[derive(Clone, Debug)]
+pub struct GpuInfo {
+    /// The adapter's name, e.g. "NVIDIA GeForce RTX 5070 Ti".
+    pub name: String,
+    /// The graphics API underneath: "Vulkan", "DX12", "Metal" or "GL".
+    pub backend: &'static str,
+    /// What kind of GPU it is.
+    pub device_type: DeviceType,
+    /// The driver's own description, often its version.
+    pub driver: String,
+}
+
+impl fmt::Display for GpuInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}, {:?}", self.name, self.backend, self.device_type)?;
+        if !self.driver.is_empty() {
+            write!(f, ", driver {}", self.driver)?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// The GPU: everything needed to create GPU objects and submit work.
+///
+/// Create one per program, with [`Gpu::headless`] (tests, tools) or
+/// [`Gpu::with_window`] (a game). Everything else in this crate borrows it.
+///
+/// The graphics API and GPU are chosen by wgpu, preferring a fast GPU. To
+/// override, set environment variables before starting:
+/// - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`, `metal`);
+/// - `WGPU_ADAPTER_NAME=nvidia`: the first GPU whose name contains this;
+/// - `WGPU_POWER_PREF=low`: prefer the power-saving GPU.
+pub struct Gpu {
+    pub(crate) instance: wgpu::Instance,
+    pub(crate) adapter: wgpu::Adapter,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    info: GpuInfo,
+}
+
+impl fmt::Debug for Gpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gpu")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gpu {
+    /// Opens a GPU with no window, for offscreen rendering (tests, tools,
+    /// benchmarks).
+    ///
+    /// If no hardware GPU is found it accepts a software one (llvmpipe on
+    /// Linux, WARP on Windows), so tests run on machines without a GPU.
+    ///
+    /// # Errors
+    /// [`RenderError::NoGpu`] if there is no usable GPU at all, or
+    /// [`RenderError::Device`] if it can't be opened.
+    pub fn headless() -> Result<Gpu, RenderError> {
+        let _scope = kiln_alloc::enter(Scope::Renderer);
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = match choose_adapter(&instance, None) {
+            Ok(a) => a,
+            // No hardware GPU: try the software fallback.
+            Err(_) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .map_err(|e| RenderError::NoGpu(e.to_string()))?,
+        };
+        Gpu::open(instance, adapter)
+    }
+
+    /// Opens the GPU that can show pictures in `window`, and the window's
+    /// [`Surface`].
+    ///
+    /// `window` is anything that can hand over the OS's window and display
+    /// handles (winit's `Arc<Window>` can). The surface keeps a clone, so
+    /// it can recreate itself if the OS takes it away. `width` and `height`
+    /// are the window's inner size in physical pixels.
+    ///
+    /// # Errors
+    /// If no GPU can draw to this window, or the device or surface can't be
+    /// created.
+    pub fn with_window<W>(
+        window: W,
+        width: u32,
+        height: u32,
+        settings: SurfaceSettings,
+    ) -> Result<(Gpu, Surface), RenderError>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Clone + fmt::Debug + Send + Sync + 'static,
+    {
+        let _scope = kiln_alloc::enter(Scope::Renderer);
+        // OpenGL needs to know the display (X11 or Wayland) up front.
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())),
+        );
+        let make_surface = Box::new(move |instance: &wgpu::Instance| {
+            instance
+                .create_surface(window.clone())
+                .map_err(|e| RenderError::Surface(e.to_string()))
+        });
+        let raw = make_surface(&instance)?;
+        let adapter = choose_adapter(&instance, Some(&raw))?;
+        let gpu = Gpu::open(instance, adapter)?;
+        let surface = Surface::new(&gpu, raw, make_surface, width, height, settings)?;
+        Ok((gpu, surface))
+    }
+
+    fn open(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Gpu, RenderError> {
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("kiln"),
+            // Everything the GPU can do: later phases need more than the
+            // defaults (storage buffers, bigger textures).
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .map_err(|e| RenderError::Device(e.to_string()))?;
+        let info = info_of(&adapter.get_info());
+        Ok(Gpu {
+            instance,
+            adapter,
+            device,
+            queue,
+            info,
+        })
+    }
+
+    /// Which GPU this is.
+    #[must_use]
+    pub fn info(&self) -> &GpuInfo {
+        &self.info
+    }
+
+    /// Waits until the GPU has finished all submitted work.
+    pub fn wait_idle(&self) {
+        let _scope = kiln_alloc::enter(Scope::Renderer);
+        // An error here means the device is lost; there is nothing left to
+        // wait for.
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+/// `WGPU_ADAPTER_NAME` if set, otherwise wgpu's choice, preferring a fast
+/// GPU unless `WGPU_POWER_PREF` says otherwise.
+fn choose_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, RenderError> {
+    if let Ok(wanted) = std::env::var("WGPU_ADAPTER_NAME") {
+        let wanted = wanted.to_lowercase();
+        let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let mut names = Vec::new();
+        for adapter in adapters {
+            let info = adapter.get_info();
+            if surface.is_some_and(|s| !adapter.is_surface_supported(s)) {
+                continue;
+            }
+            if info.name.to_lowercase().contains(&wanted) {
+                return Ok(adapter);
+            }
+            names.push(info.name);
+        }
+        return Err(RenderError::NoGpu(format!(
+            "WGPU_ADAPTER_NAME={wanted} matches none of: {}",
+            names.join(", ")
+        )));
+    }
+    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference:
+            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
+        compatible_surface: surface,
+        ..Default::default()
+    }))
+    .map_err(|e| RenderError::NoGpu(e.to_string()))
+}
+
+fn info_of(i: &wgpu::AdapterInfo) -> GpuInfo {
+    GpuInfo {
+        name: i.name.clone(),
+        backend: match i.backend {
+            wgpu::Backend::Vulkan => "Vulkan",
+            wgpu::Backend::Dx12 => "DX12",
+            wgpu::Backend::Metal => "Metal",
+            wgpu::Backend::Gl => "GL",
+            wgpu::Backend::BrowserWebGpu => "WebGPU",
+            wgpu::Backend::Noop => "none",
+        },
+        device_type: match i.device_type {
+            wgpu::DeviceType::DiscreteGpu => DeviceType::Discrete,
+            wgpu::DeviceType::IntegratedGpu => DeviceType::Integrated,
+            wgpu::DeviceType::Cpu => DeviceType::Cpu,
+            wgpu::DeviceType::VirtualGpu => DeviceType::Virtual,
+            wgpu::DeviceType::Other => DeviceType::Other,
+        },
+        driver: if i.driver_info.is_empty() {
+            i.driver.clone()
+        } else {
+            i.driver_info.clone()
+        },
+    }
+}
+
+/// Runs a future to completion on this thread, sleeping while it waits.
+///
+/// wgpu's setup calls are `async` (they must be on the web). On desktop
+/// they finish immediately, so a full async runtime would be dead weight:
+/// this is the whole of one, in safe code.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    /// Wakes the waiting thread.
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_on_runs_ready_futures() {
+        assert_eq!(block_on(async { 7 }), 7);
+    }
+
+    /// A future that is woken from another thread.
+    #[test]
+    fn block_on_waits_for_a_wake() {
+        use std::sync::Mutex;
+        struct Later(Arc<Mutex<(bool, Option<std::task::Waker>)>>);
+        impl Future for Later {
+            type Output = u32;
+            fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+                let mut s = self.0.lock().unwrap();
+                if s.0 {
+                    Poll::Ready(42)
+                } else {
+                    s.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+        let state = Arc::new(Mutex::new((false, None::<std::task::Waker>)));
+        let s2 = state.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut s = s2.lock().unwrap();
+            s.0 = true;
+            if let Some(w) = s.1.take() {
+                w.wake();
+            }
+        });
+        assert_eq!(block_on(Later(state)), 42);
+        t.join().unwrap();
+    }
+}

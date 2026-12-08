@@ -119,6 +119,13 @@ fn main() {
     #[cfg(feature = "mimalloc")]
     row("  mimalloc", best(N, || pairs(&mi, N)));
     row("  CountingAlloc", best(N, || pairs(&counting, N)));
+    row(
+        "  CountingAlloc, inside Scope::Renderer",
+        best(N, || {
+            let _s = kiln_alloc::enter(kiln_alloc::Scope::Renderer);
+            pairs(&counting, N);
+        }),
+    );
 
     println!("64-byte alloc + free pair, 8 threads (slowest thread):");
     row("  system (glibc)", pairs_8_threads(&System, N));
@@ -135,10 +142,18 @@ fn main() {
     println!("reading the counts:");
     const READS: usize = 100_000;
     row(
-        "  stats() (all 256 slots)",
+        "  stats() (256 slots x 3 scopes)",
         best(READS, || {
             for _ in 0..READS {
                 black_box(kiln_alloc::stats());
+            }
+        }),
+    );
+    row(
+        "  scope_stats(Scope::Renderer) (256 slots)",
+        best(READS, || {
+            for _ in 0..READS {
+                black_box(kiln_alloc::scope_stats(kiln_alloc::Scope::Renderer));
             }
         }),
     );
@@ -147,6 +162,16 @@ fn main() {
         best(READS, || {
             for _ in 0..READS {
                 black_box(kiln_alloc::thread_stats());
+            }
+        }),
+    );
+
+    println!("scopes:");
+    row(
+        "  enter(Scope::Renderer) + drop the guard",
+        best(N, || {
+            for _ in 0..N {
+                black_box(kiln_alloc::enter(black_box(kiln_alloc::Scope::Renderer)));
             }
         }),
     );

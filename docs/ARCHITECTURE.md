@@ -10,13 +10,13 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 |---|---|---|---|---|
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
-| 0 | `kiln-alloc` | Counts every heap allocation; optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
+| 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform: D34); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
-| 1 | `kiln-render` | GPU renderer: device, surface, pipelines, draw commands; offscreen targets for tests (D21, D27) | math, trace | `wgpu`, `bytemuck` |
+| 1 | `kiln-render` | GPU renderer: device, surface, pipelines, draw commands; offscreen targets for tests (D21, D27, D35) | math, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
-| 2 | `kiln-platform` | Window, OS events, the paced frame loop (D24, D25) | input, render, trace | `winit` |
+| 2 | `kiln-platform` | Window, OS events, the paced frame loop (D24, D25, D35) | input, render, trace, alloc | `winit` |
 | 2 | `kiln-debug` | Overlay, flame chart, debug draw | math, render, trace | none |
 | 3 | `kiln-runtime` | Main loop, fixed timestep, `Game` trait | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
@@ -55,8 +55,9 @@ render         (batched: instancing, bundles, indirect; D21)
 debug      overlay + debug-draw queue → commands   zone "debug_overlay"
 render     submit the command buffer to the GPU    zone "render::submit"
 platform   present, then acquire the next buffer   zones "platform::present", "platform::acquire"
-                                                   (the vsync wait happens here, between frames)
-runtime    push alloc counts as counters; trace.end_frame()
+                                                   (the vsync wait happens here, between frames;
+                                                   "platform::limit" if vsync stops pacing, D35)
+platform   push alloc counts as counters; trace.end_frame()   (AllocCounters; the runtime from Phase 6)
 ```
 
 Simulation (`update`) and drawing (`render`) are separate. The simulation
@@ -78,7 +79,7 @@ engine design more than anything else, so it is decided up front:
 | Debug-draw queue | `runtime` | `&mut` during update and render |
 | The game's own state | the game (`impl Game`) | nothing |
 | Tracer | thread-local global | `zone!()` from anywhere |
-| Allocation counts | global allocator | `kiln_alloc::stats()` |
+| Allocation counts | global allocator | `kiln_alloc::stats()`, `scoped_stats()`; wgpu and winit calls run inside `kiln_alloc::enter(Scope::...)` (D34) |
 
 Things are handed down as borrows inside small context structs (`UpdateCtx`,
 `RenderCtx`) for the length of one call. Nothing keeps a long-lived pointer

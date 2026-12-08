@@ -13,8 +13,13 @@
 //! Slot 0 is the overflow slot, shared by threads that found no free slot
 //! (more than 255 alive at once) and by a thread's last allocations while it
 //! shuts down. It is updated with atomic adds: slower, still correct.
+//!
+//! **Scopes** (D22, D34): each scope has its own 256 slots, in one flat table.
+//! The thread's current scope lives in the spare high bits of the same
+//! thread-local as its slot index, and that combined value is the index into
+//! the table: a scope costs no extra thread-local read and no decoding.
 
-use crate::AllocStats;
+use crate::{AllocStats, Scope, ScopedStats};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use core::sync::atomic::{AtomicBool, AtomicU64};
 use std::cell::Cell;
@@ -26,6 +31,10 @@ pub(crate) const SLOT_COUNT: usize = 256;
 const UNCLAIMED: u16 = u16::MAX;
 /// The thread uses the shared overflow slot.
 pub(crate) const OVERFLOW: u16 = 0;
+/// The thread-local `SLOT` holds the slot index in its low 8 bits and the
+/// current [`Scope`] above them.
+const INDEX_MASK: u16 = 0xFF;
+const SCOPE_SHIFT: u32 = 8;
 
 /// One thread's counters. Aligned to a cache line so two threads' slots
 /// never share one (sharing would make their writes slow each other down).
@@ -67,7 +76,19 @@ impl Slot {
     }
 }
 
-pub(crate) static SLOTS: [Slot; SLOT_COUNT] = [const { Slot::new() }; SLOT_COUNT];
+/// Every scope's counters in one flat table: `SLOTS[scope * 256 + slot]`.
+/// That is exactly the value the thread-local `SLOT` holds (scope in the high
+/// bits, slot in the low 8), so finding the counters needs no decoding. Only
+/// the first 256 entries' `owned` flags are used: they say who owns slot `i`
+/// in every scope.
+pub(crate) static SLOTS: [Slot; SLOT_COUNT * Scope::COUNT] =
+    [const { Slot::new() }; SLOT_COUNT * Scope::COUNT];
+
+/// The part of [`SLOTS`] that counts `scope`.
+fn table(scope: Scope) -> &'static [Slot] {
+    let start = scope as usize * SLOT_COUNT;
+    &SLOTS[start..start + SLOT_COUNT]
+}
 
 /// Highest live-bytes total seen by [`stats`].
 static PEAK: AtomicU64 = AtomicU64::new(0);
@@ -86,8 +107,9 @@ impl Drop for SlotRelease {
     fn drop(&mut self) {
         // Anything this thread frees from now on (other thread-locals'
         // destructors still run) goes to the overflow slot.
-        let i = SLOT.try_with(|s| s.replace(OVERFLOW)).unwrap_or(OVERFLOW);
-        if i != OVERFLOW && i != UNCLAIMED {
+        let v = SLOT.try_with(|s| s.replace(OVERFLOW)).unwrap_or(OVERFLOW);
+        let i = v & INDEX_MASK;
+        if v != UNCLAIMED && i != OVERFLOW {
             // Release: the next owner's claim (Acquire) sees our counts.
             SLOTS[usize::from(i)].owned.store(false, Release);
         }
@@ -106,16 +128,28 @@ fn add(counter: &AtomicU64, n: u64, shared: bool) {
     }
 }
 
-/// Runs `f` on this thread's slot, claiming one first if needed.
+/// Runs `f` on this thread's slot in its current scope's table, claiming a
+/// slot first if needed. `f` also learns whether the slot is shared and
+/// whether the scope is [`Scope::Kiln`].
 #[inline(always)]
-fn with_slot(f: impl FnOnce(&Slot, bool)) {
-    let i = current_slot();
-    f(&SLOTS[usize::from(i)], i == OVERFLOW);
+fn with_slot(f: impl FnOnce(&Slot, bool, bool)) {
+    let v = current();
+    f(
+        &SLOTS[usize::from(v)],
+        v & INDEX_MASK == OVERFLOW,
+        v >> SCOPE_SHIFT == 0,
+    );
 }
 
 /// This thread's slot index, claiming one on first use.
 #[inline(always)]
 pub(crate) fn current_slot() -> u16 {
+    current() & INDEX_MASK
+}
+
+/// This thread's slot index and scope bits, claiming a slot on first use.
+#[inline(always)]
+fn current() -> u16 {
     match SLOT.try_with(Cell::get) {
         Ok(UNCLAIMED) => claim(),
         Ok(i) => i,
@@ -132,7 +166,7 @@ fn claim() -> u16 {
     if SLOT.try_with(|s| s.set(OVERFLOW)).is_err() {
         return OVERFLOW;
     }
-    for (i, slot) in SLOTS.iter().enumerate().skip(1) {
+    for (i, slot) in SLOTS[..SLOT_COUNT].iter().enumerate().skip(1) {
         // Acquire: see the counts the slot's previous owner left.
         if slot
             .owned
@@ -158,17 +192,20 @@ fn claim() -> u16 {
 
 #[inline(always)]
 pub(crate) fn count_alloc(size: usize) {
-    with_slot(|s, shared| {
+    with_slot(|s, shared, _kiln| {
         add(&s.allocs, 1, shared);
         add(&s.bytes_allocated, size as u64, shared);
+        // "Who allocated?" looks for kiln's own allocations only.
+        #[cfg(feature = "backtraces")]
+        if _kiln {
+            crate::backtraces::on_alloc(size);
+        }
     });
-    #[cfg(feature = "backtraces")]
-    crate::backtraces::on_alloc(size);
 }
 
 #[inline(always)]
 pub(crate) fn count_free(size: usize) {
-    with_slot(|s, shared| {
+    with_slot(|s, shared, _kiln| {
         add(&s.frees, 1, shared);
         add(&s.bytes_freed, size as u64, shared);
     });
@@ -176,38 +213,88 @@ pub(crate) fn count_free(size: usize) {
 
 #[inline(always)]
 pub(crate) fn count_realloc(old: usize, new: usize) {
-    with_slot(|s, shared| {
+    with_slot(|s, shared, _kiln| {
         add(&s.reallocs, 1, shared);
         if new >= old {
             add(&s.bytes_allocated, (new - old) as u64, shared);
         } else {
             add(&s.bytes_freed, (old - new) as u64, shared);
         }
+        #[cfg(feature = "backtraces")]
+        if _kiln {
+            crate::backtraces::on_alloc(new);
+        }
     });
-    #[cfg(feature = "backtraces")]
-    crate::backtraces::on_alloc(new);
 }
 
-/// Sum of every slot, plus live and peak bytes.
-pub(crate) fn stats() -> AllocStats {
+/// Switches this thread to `scope`; returns the scope it was in.
+pub(crate) fn set_scope(scope: Scope) -> Scope {
+    let v = current();
+    let _ = SLOT.try_with(|s| s.set((v & INDEX_MASK) | ((scope as u16) << SCOPE_SHIFT)));
+    Scope::from_index(usize::from(v >> SCOPE_SHIFT))
+}
+
+/// Adds the counts of `slots` to `t`.
+fn sum_into(t: &mut AllocStats, slots: &[Slot]) {
+    for s in slots {
+        add_counts(t, s.snapshot());
+    }
+}
+
+fn add_counts(t: &mut AllocStats, s: AllocStats) {
+    t.allocs += s.allocs;
+    t.frees += s.frees;
+    t.reallocs += s.reallocs;
+    t.bytes_allocated += s.bytes_allocated;
+    t.bytes_freed += s.bytes_freed;
+}
+
+/// Every scope's sums in one pass, plus the total with live and peak bytes.
+pub(crate) fn scoped_stats() -> ScopedStats {
+    let mut scopes = [AllocStats::default(); Scope::COUNT];
+    for (scope, sums) in scopes.iter_mut().enumerate() {
+        sum_into(sums, &SLOTS[scope * SLOT_COUNT..(scope + 1) * SLOT_COUNT]);
+    }
     let mut t = AllocStats::default();
-    for s in &SLOTS {
-        let s = s.snapshot();
-        t.allocs += s.allocs;
-        t.frees += s.frees;
-        t.reallocs += s.reallocs;
-        t.bytes_allocated += s.bytes_allocated;
-        t.bytes_freed += s.bytes_freed;
+    for s in scopes {
+        add_counts(&mut t, s);
     }
     // The slots aren't read all at the same instant, so a block allocated on
     // one thread and freed on another can briefly look freed before it was
     // allocated. Saturate rather than wrap around.
     t.live_bytes = t.bytes_allocated.saturating_sub(t.bytes_freed);
     t.peak_live_bytes = PEAK.fetch_max(t.live_bytes, Relaxed).max(t.live_bytes);
+    ScopedStats { total: t, scopes }
+}
+
+/// One scope's counts, all threads. Live and peak bytes are 0.
+pub(crate) fn scope_stats(scope: Scope) -> AllocStats {
+    let mut t = AllocStats::default();
+    sum_into(&mut t, table(scope));
     t
 }
 
-/// The calling thread's slot (claiming one if needed).
+/// The scope the calling thread is in (without claiming a slot).
+pub(crate) fn scope() -> Scope {
+    match SLOT.try_with(Cell::get) {
+        Ok(v) if v != UNCLAIMED => Scope::from_index(usize::from(v >> SCOPE_SHIFT)),
+        _ => Scope::Kiln,
+    }
+}
+
+/// The calling thread's counts in one scope. For exact tests: other threads
+/// can't disturb them.
+#[cfg(test)]
+pub(crate) fn thread_scope_stats(scope: Scope) -> AllocStats {
+    table(scope)[usize::from(current_slot())].snapshot()
+}
+
+/// The calling thread's slot (claiming one if needed), all scopes.
 pub(crate) fn thread_stats() -> AllocStats {
-    SLOTS[usize::from(current_slot())].snapshot()
+    let i = usize::from(current_slot());
+    let mut t = AllocStats::default();
+    for scope in Scope::ALL {
+        add_counts(&mut t, table(scope)[i].snapshot());
+    }
+    t
 }

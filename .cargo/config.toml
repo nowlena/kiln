@@ -13,3 +13,27 @@
 #
 # Note: a RUSTFLAGS environment variable replaces this setting entirely.
 rustflags = ["-C", "target-cpu=native"]
+
+# Native Windows builds from WSL2 (docs/DECISIONS.md D23, D33). Run
+# scripts/setup-windows.sh once first: it installs the Rust target and
+# llvm-mingw, and links llvm-mingw at .toolchains/llvm-mingw.
+#
+#   cargo win -p sandbox        build, then open it on Windows
+#   cargo wtest --workspace     the whole test suite, run on Windows
+#
+# Paths with a slash are relative to this repository's root.
+[target.x86_64-pc-windows-gnullvm]
+linker = ".toolchains/llvm-mingw/bin/x86_64-w64-mingw32-clang"
+# Starts the .exe on Windows through WSL interop.
+runner = "scripts/win-runner.sh"
+
+[env]
+# mimalloc is C: the `cc` crate builds it for Windows with llvm-mingw's clang.
+# These names only apply when building for that target.
+CC_x86_64_pc_windows_gnullvm = { value = ".toolchains/llvm-mingw/bin/x86_64-w64-mingw32-clang", relative = true }
+AR_x86_64_pc_windows_gnullvm = { value = ".toolchains/llvm-mingw/bin/llvm-ar", relative = true }
+
+[alias]
+win = "run --target x86_64-pc-windows-gnullvm"
+wtest = "test --target x86_64-pc-windows-gnullvm"
+wbuild = "build --target x86_64-pc-windows-gnullvm"

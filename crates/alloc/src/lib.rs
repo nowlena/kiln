@@ -41,6 +41,30 @@
 //!   on every allocation (that would need a shared atomic, 40× slower). A
 //!   spike that comes and goes within one frame is missed.
 //!
+//! ## Scopes: whose allocations are they?
+//! wgpu and winit allocate a few dozen times every frame for their own
+//! bookkeeping (D22), and kiln can't change that. So calls into them run
+//! inside a [`Scope`]:
+//!
+//! ```
+//! # #[global_allocator]
+//! # static GLOBAL: kiln_alloc::CountingAlloc = kiln_alloc::CountingAlloc;
+//! use kiln_alloc::Scope;
+//! let before = kiln_alloc::scope_stats(Scope::Renderer);
+//! {
+//!     let _scope = kiln_alloc::enter(Scope::Renderer);
+//!     let bookkeeping: Vec<u8> = Vec::with_capacity(64); // stands in for a wgpu call
+//! #   drop(bookkeeping);
+//! }
+//! assert_eq!(kiln_alloc::scope_stats(Scope::Renderer).since(before).allocs, 1);
+//! ```
+//!
+//! Each scope is counted apart, so the zero-allocation rule can hold for
+//! kiln's own code ([`Scope::Kiln`]) while the libraries' counts are still
+//! watched for leaks and growth. [`stats`] still counts everything.
+//! Switching scope is two thread-local writes; while counting, choosing the
+//! scope's counters adds one branch (D34).
+//!
 //! ## "Who allocated?"
 //! With the `backtraces` feature, [`backtraces`] records the call stack of
 //! every allocation while armed, and prints a report naming the code
@@ -189,14 +213,135 @@ impl AllocStats {
     }
 }
 
-/// Allocation counts for the whole process. Doesn't allocate. Takes about
-/// 0.1 µs (it adds up every thread's counters), so it is cheap enough to
-/// call every frame.
+/// Whose allocations these are: kiln's own code, or a library kiln calls.
+/// Every thread starts in [`Scope::Kiln`]; [`enter`] switches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Scope {
+    /// kiln's own code and the game's: everything not inside another scope.
+    /// This is the count that must be zero per frame (D19, D22).
+    Kiln = 0,
+    /// Inside calls to the GPU library (wgpu), made by `kiln-render`.
+    Renderer = 1,
+    /// Inside the windowing library (winit), while it handles OS events
+    /// between kiln's callbacks. Set by `kiln-platform`.
+    Platform = 2,
+}
+
+impl Scope {
+    /// How many scopes there are.
+    pub const COUNT: usize = 3;
+    /// Every scope, in order.
+    pub const ALL: [Scope; Scope::COUNT] = [Scope::Kiln, Scope::Renderer, Scope::Platform];
+
+    /// A short lower-case name, for reports and trace counters.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Scope::Kiln => "kiln",
+            Scope::Renderer => "renderer",
+            Scope::Platform => "platform",
+        }
+    }
+
+    pub(crate) fn from_index(i: usize) -> Scope {
+        match i {
+            1 => Scope::Renderer,
+            2 => Scope::Platform,
+            _ => Scope::Kiln,
+        }
+    }
+}
+
+/// Puts the calling thread in `scope` until the returned guard is dropped,
+/// then back in whatever scope it was in before (so scopes nest).
+///
+/// Costs a few nanoseconds and never allocates. The guard can't be sent to
+/// another thread: a scope belongs to the thread that entered it.
+#[must_use = "the scope ends when the guard is dropped"]
+pub fn enter(scope: Scope) -> ScopeGuard {
+    ScopeGuard {
+        previous: slots::set_scope(scope),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Returned by [`enter`]: ends the scope when dropped.
+#[derive(Debug)]
+pub struct ScopeGuard {
+    previous: Scope,
+    /// A raw pointer is neither `Send` nor `Sync`, so neither is the guard.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        slots::set_scope(self.previous);
+    }
+}
+
+/// The scope the calling thread is in.
+#[must_use]
+pub fn current_scope() -> Scope {
+    slots::scope()
+}
+
+/// Allocation counts made inside `scope`, on every thread, since the program
+/// started. Doesn't allocate; about as cheap as [`stats`]. `live_bytes` and
+/// `peak_live_bytes` are 0: a block allocated in one scope may be freed in
+/// another.
+///
+/// The scopes add up to [`stats`]: kiln's own count is
+/// `scope_stats(Scope::Kiln)`.
+#[must_use]
+pub fn scope_stats(scope: Scope) -> AllocStats {
+    slots::scope_stats(scope)
+}
+
+/// Allocation counts for the whole process, every scope included. Doesn't
+/// allocate. Takes about 0.45 µs (it adds up every thread's counters in every
+/// scope), so it is cheap enough to call every frame.
 ///
 /// All zeros if [`CountingAlloc`] isn't the global allocator.
 #[must_use]
 pub fn stats() -> AllocStats {
-    slots::stats()
+    slots::scoped_stats().total
+}
+
+/// The whole process's counts and each scope's, from one pass over the
+/// counters: the same cost as [`stats`]. What the frame loop reads once per
+/// frame.
+#[must_use]
+pub fn scoped_stats() -> ScopedStats {
+    slots::scoped_stats()
+}
+
+/// Returned by [`scoped_stats`]: the totals and each [`Scope`]'s share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopedStats {
+    /// Every scope together, as [`stats`] returns it.
+    pub total: AllocStats,
+    /// Each scope's counts, indexed by `Scope as usize`. `live_bytes` and
+    /// `peak_live_bytes` are 0 in these.
+    pub scopes: [AllocStats; Scope::COUNT],
+}
+
+impl ScopedStats {
+    /// One scope's counts.
+    #[must_use]
+    pub fn scope(&self, scope: Scope) -> AllocStats {
+        self.scopes[scope as usize]
+    }
+
+    /// What happened between `earlier` and `self`, as [`AllocStats::since`]
+    /// does it, for the total and every scope.
+    #[must_use]
+    pub fn since(&self, earlier: &ScopedStats) -> ScopedStats {
+        ScopedStats {
+            total: self.total.since(earlier.total),
+            scopes: std::array::from_fn(|i| self.scopes[i].since(earlier.scopes[i])),
+        }
+    }
 }
 
 /// Allocation counts for the calling thread only, unaffected by what other

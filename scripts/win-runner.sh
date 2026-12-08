@@ -1,0 +1,16 @@
+#!/bin/sh
+# Cargo's runner for the x86_64-pc-windows-gnullvm target (.cargo/config.toml).
+# `cargo run` and `cargo test` call it with the .exe and its arguments; it
+# starts the program on Windows through WSL interop (docs/DECISIONS.md D23).
+#
+# Windows programs don't see WSL's environment variables unless WSLENV lists
+# them, so this passes on the ones kiln and its libraries read.
+for name in RUST_BACKTRACE RUST_LOG RUST_TEST_THREADS RUST_MIN_STACK \
+    WGPU_BACKEND WGPU_ADAPTER_NAME WGPU_POWER_PREF WGPU_DEBUG WGPU_VALIDATION \
+    KILN_REQUIRE_GPU KILN_UNCAPPED KILN_FRAMES; do
+    if [ -n "$(printenv "$name")" ]; then
+        WSLENV="${WSLENV:+$WSLENV:}$name"
+    fi
+done
+export WSLENV
+exec "$@"

@@ -1167,3 +1167,240 @@ and a QOI parser inside the engine and loaded source files at startup.
 - **To research in the assets phase:** the baked format's layout and
   versioning, which libraries, compressed-texture formats (BC7 on desktop),
   and bake times.
+
+---
+
+## D33. Windows builds from WSL2: a setup script, a cargo runner, short aliases
+
+*2026-12-08, Phase 4 build.* Carries out D23.
+
+**What exists:**
+- `scripts/setup-windows.sh` (run once):
+  - adds `x86_64-pc-windows-gnullvm` to the pinned toolchain;
+  - downloads **llvm-mingw 20261202**, checks its SHA-256 (pinned in the
+    script, from the GitHub release's digest), and unpacks it **outside the
+    repository**, in `~/.local/share/kiln/`;
+  - links it into the repository as `.toolchains/llvm-mingw` (git ignores
+    `.toolchains/`).
+- `.cargo/config.toml` points the target's linker at that link, and sets
+  `CC_`/`AR_x86_64_pc_windows_gnullvm` (mimalloc is C) through `[env]` with
+  `relative = true`. Cargo resolves both relative to the repository root, so
+  they work from any subfolder. Nothing changes for Linux or for CI.
+- `scripts/win-runner.sh` is the target's cargo `runner`: it starts the
+  `.exe` through WSL interop and passes on the environment variables kiln
+  and wgpu read (Windows programs only see those `WSLENV` lists).
+- Aliases: `cargo win` (run), `cargo wtest` (test), `cargo wbuild`.
+
+**Checked:**
+- The whole suite, all features, passes natively on Windows:
+  `cargo wtest --workspace --all-features`. Doctests run there too.
+- The headless GPU tests pass on the RTX 5070 Ti under both DX12 and
+  Vulkan, with the same exact pixels as on Linux's llvmpipe.
+
+**Why a link and not a path in the config:** cargo's config can't expand
+`~` or environment variables in a linker path, and the toolchain (84 MB
+download, 600 MB unpacked) doesn't belong in the repository.
+
+---
+
+## D34. Allocation scopes: wgpu's and winit's allocations counted apart
+
+*2026-12-08, Phase 4 build.* Carries out D22.
+
+**Design:**
+- `kiln_alloc::Scope` is `Kiln` (the default: kiln's code and the game's),
+  `Renderer` or `Platform`. `kiln_alloc::enter(scope)` returns a guard that
+  restores the previous scope when dropped, so scopes nest. A scope belongs
+  to its thread (the guard isn't `Send`).
+- Each scope has its own 256 per-thread counter slots (D15), all in **one
+  flat table**. The thread-local that already held the thread's slot index
+  now also holds the scope in its spare high bits, and `scope << 8 | slot`
+  *is* the index into the table, so the counting path needs no extra
+  thread-local read and no decoding.
+- `stats()` still counts everything. `scoped_stats()` returns the total and
+  each scope's share from one pass; `scope_stats(scope)` reads one.
+- `kiln-render` wraps every call into wgpu in `Scope::Renderer`.
+- `kiln-platform` puts the whole winit event loop in `Scope::Platform` and
+  switches back to `Kiln` at the top of each of its callbacks, so winit's
+  own work between callbacks is counted as platform. Window events are
+  matched by reference, so winit's event memory is freed after the callback
+  ends, in winit's scope.
+- "Who allocated?" (D18) records kiln's own allocations only.
+
+**Evidence:** `cargo bench -p kiln-alloc`, Linux, ns per operation:
+
+| Operation | Before scopes | First try: separate tables, decoded | **Flat table** |
+|---|---|---|---|
+| 64-byte alloc + free pair, counted | 4.45–4.56 | 4.84–4.85 | **4.55** |
+| Same, inside `Scope::Renderer` | | 5.34–5.36 | **4.53–4.55** |
+| `enter` + drop the guard | | 4.7 | **4.7** |
+| `stats()` | 157 (256 slots) | 369 | 453 (768 slots) |
+| `scope_stats(Renderer)` | | 136 | 147 |
+| `thread_stats()` | 0.76 | 1.46 | 1.40 |
+
+D22's target was under 0.5 ns per allocation: the flat table's cost is
+within the noise of the measurement. Reading every count once per frame
+(`scoped_stats`) costs 0.45 µs.
+
+**Per frame, after warm-up** (allocations plus reallocations):
+
+| Where | kiln | renderer (wgpu) | platform (winit) |
+|---|---|---|---|
+| Sandbox window, Windows, Vulkan, RTX | **0** | 96–101 | 0–3 |
+| Sandbox window, WSL2, Vulkan (llvmpipe) | **0** | 96–98 | 5–6 |
+| Sandbox window, WSL2, GL on the RTX | **0** | 92 | |
+| Offscreen (`zero_alloc` test), Vulkan | **0** | 57, every frame | |
+| Offscreen, DX12 | **0** | 50, every frame | |
+
+**Found on the way: a std channel allocates the first time a thread
+blocks on it.** The sandbox's first Windows run reported one kiln
+allocation in one frame. std's channels give each thread a small "context"
+(an `Arc`) the first time it *blocks* (`std/src/sync/mpmc/context.rs`).
+The main thread first blocks on the worker's reply whenever the worker
+happens to be slow, which can be any frame. Fix: block once at startup
+(`recv_timeout` of 1 ms on the empty channel). Rule: **any thread that
+will wait on a channel during frames should wait on one once during
+setup.** Phase 9's job system should avoid std channels in the frame loop.
+
+---
+
+## D35. Phase 4's renderer and frame loop, as built
+
+*2026-12-08, Phase 4 build.* Carries out D21, D24, D25 and D27.
+
+**`kiln-render`:**
+- `Gpu::headless()` (falls back to a software adapter: llvmpipe, WARP) and
+  `Gpu::with_window(window, w, h, settings)`. The window is any type with
+  raw window and display handles. `kiln-render` never names winit.
+- **No wgpu type is public.** Draws go into a `Target<'_>` (a window's held
+  buffer, or an `Offscreen`), and pipelines are built for a `TargetFormat`.
+  Both wrap wgpu values privately.
+- `TriangleRenderer` draws any number of `Triangle`s (32-byte `#[repr(C)]`
+  + `bytemuck` instances) in **one** instanced draw, and grows its buffer
+  to the next power of two when a frame brings more.
+- **Coordinates:** "view units", y from -1 (bottom) to 1 (top), x from
+  `-aspect` to `aspect`, so shapes keep their proportions in any window.
+  Phase 5's 2D renderer will decide about pixels.
+- **Colours** are linear `[f32; 4]`; every target is `*Srgb`, so the GPU
+  encodes them. Phase 5 adds a linear colour type to kiln-math (D14).
+- The adapter honours `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` (kiln's own
+  lookup, which returns an error instead of panicking like wgpu's helper)
+  and `WGPU_POWER_PREF`, defaulting to the high-performance GPU. On Windows
+  wgpu chooses **Vulkan** by default; DX12 with `WGPU_BACKEND=dx12`.
+- The device requests **all the adapter's limits** (`adapter.limits()`):
+  later phases need more than wgpu's defaults, and kiln targets desktops.
+- wgpu's setup calls are `async`. kiln runs them with a 15-line `block_on`
+  (in safe code, via `std::task::Wake`) instead of adding `pollster`.
+- `Surface` handles every acquire result: suboptimal or outdated buffers
+  reconfigure and retry; a lost surface is recreated from a stored clone
+  of the window; a timeout, an occluded window or a zero size skips the
+  frame (`Acquired::Skipped`) without panicking.
+
+**`kiln-platform`:**
+- `run(config, &mut dyn FrameHandler) -> Result<RunInfo, PlatformError>`.
+  winit's types stay inside. `FrameHandler` gets `start(gpu, format)` once,
+  then `frame(&mut Frame)` with the input, the GPU, the target, `dt`, the
+  frame number and the previous frame's allocations by scope.
+- The order is D25's: frame, present, **acquire the next buffer**, then
+  allocation counters and `trace::end_frame()`. Escape quits (a setting).
+  Keys come from physical key codes, so they don't depend on the keyboard
+  layout. Losing focus releases every key.
+- `AllocCounters` turns each frame's `scoped_stats` into trace counters
+  ("heap allocs per frame" is kiln's, and must be 0; "renderer…",
+  "platform…") and ends the trace frame. The headless test uses it too.
+- Minimized (zero size) or skipped frames wait in 16 ms steps instead of
+  spinning.
+
+**The vsync fallback limiter.** On Windows the sandbox sometimes ran at
+**1,000 fps in `Fifo`**: `platform::acquire` took 8–15 µs instead of
+14 ms. That happened on both DX12 and Vulkan, in `fast` and `release`, and
+even with the window forced on top. Earlier runs on the same code, while the
+user was at the machine, paced at 16.67 ms (60 Hz) and once at 6.98 ms
+(144 Hz). The window's monitor reported ~139–144 Hz while WMI listed the
+RTX driving a 59 Hz 4K display. The likely cause is a second monitor that
+was asleep or off: with no vblank, the driver doesn't wait. Not confirmed.
+Whatever the cause, a vsynced loop that stops being paced must not burn a
+CPU core and the GPU. So, in vsync mode only:
+- a frame that ends (after the acquire) in under half a refresh is
+  "unpaced";
+- after 3 unpaced frames in a row, the loop sleeps out the rest of the
+  refresh (zone `platform::limit`, counter "vsync fallback limiter");
+- the first frame vsync paces again switches it off.
+- The refresh comes from winit's monitor (re-read when the window moves),
+  falling back to 60 Hz.
+
+Measured in the unpaced state: frames went from 1.0 ms to **7.2 ms**
+(the monitor's 139 Hz), with the limiter active in 297 of 300 frames.
+When vsync paces, the limiter never triggers: a paced frame always lasts
+close to a refresh. `std::thread::sleep` uses a high-resolution timer on
+Windows (Rust 1.75+), accurate enough for a hidden window. Unit and
+randomized tests cover the decision (`pace` in kiln-platform).
+
+**Not done (deliberately):**
+- `focus_window()` on open: Windows blocks a program started in the
+  background from taking focus, so it did nothing here.
+- Device-lost recovery and the policy for runtime errors: Phase 6, as
+  ARCHITECTURE.md says.
+
+---
+
+## D36. Phase 4 measurements
+
+*2026-12-08.* Windows numbers are native `.exe`s on the RTX 5070 Ti
+(driver 621.40 Vulkan / 32.0.16.2140 DX12); Linux numbers are WSL2 with
+llvmpipe.
+
+**Draw submission** (`cargo bench -p kiln-render`, D21's test rewritten:
+10,000 triangles, 1920×1080 offscreen, CPU time to record and submit, p50
+of 300 frames, two runs on Windows):
+
+| Way of drawing | Windows Vulkan | Windows DX12 | Linux llvmpipe | D21 (research) |
+|---|---|---|---|---|
+| One draw per triangle | 1,147–1,162 µs (0.115 µs/draw) | 1,823–1,887 µs (0.185) | 1,292 µs | 1.12–1.31 ms / 1.76–1.87 ms |
+| Render bundle | 291 µs | 252–262 µs | 636 µs | 0.29 / 0.25 ms |
+| One instanced draw (raw wgpu) | 14.5 µs | 18.5 µs | 38 µs | 14 / 18 µs |
+| **kiln `TriangleRenderer::draw`** (instanced, + 320 KB upload) | **30–32 µs** | **43 µs** | 50 µs | |
+| wgpu allocations per frame (per-draw / bundle / instanced / kiln) | 80 / 39 / 43 / 57 | 73 / 32 / 36 / 50 | 80 / 39 / 43 / 57 | |
+
+The research numbers hold. kiln's renderer adds the per-frame upload of
+every instance (`queue.write_buffer`) to the raw instanced draw: about
+16–25 µs for 10,000 triangles.
+
+**The sandbox at vsync** (Windows, Vulkan, 1280×720, 4,096 triangles,
+fake work on, 600 frames, `fast`): p50 frame **16.67 ms** (60.0 fps), p99
+17.35–19.3 ms. In the frame: update 0.85 ms, render 0.13 ms (encode 56 µs,
+submit 57 µs), present 67 µs, then **`platform::acquire` waits 14.0 ms**:
+the vsync wait falls between frames, as D25 designed. Input age (frame
+start to present) is about 1.1 ms, almost all of it the fake work.
+
+**Uncapped** (`KILN_UNCAPPED=1`, `Immediate`): about 1,100 fps.
+
+**`fast` against `release`** (uncapped p50 frame, two runs each): `fast`
+0.903 and 0.922 ms, `release` 0.887 and 0.953 ms: **no measurable
+difference** in this program. The heavy work (a sort, wgpu) is in
+dependencies, which both profiles optimize fully. Keep `fast` for
+everyday runs; record numbers from `release`.
+
+**Edit-to-run** (D28: rebuild the sandbox after a one-line edit, best of
+3; launch excluded):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.39 s | 0.37 s | 0.39 s | 0.41 s | 2 s |
+| Engine (`crates/render/src/triangles.rs`) | 0.56 s | 0.54 s | 0.50 s | 0.54 s | 5 s |
+
+The Windows cross-link (llvm-mingw's lld), which D28 left unmeasured,
+costs no more than Linux's.
+
+**WSL2:**
+- Vulkan through WSLg (Wayland, llvmpipe): runs and is paced at 60 Hz
+  (p50 16.2 ms); 0 kiln allocations.
+- OpenGL on the RTX (`GALLIUM_DRIVER=d3d12
+  MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA WGPU_BACKEND=gl`): fails on
+  Wayland (wgpu can't create the EGL surface, as D23 found); **runs under
+  X11** (`WAYLAND_DISPLAY` unset) once `libxkbcommon-x11-0` and
+  `libxcb-xkb1` are installed, at 2.5 ms per frame with no vsync (RDP, as
+  D23 found).
+
+**Startup:** the first frame lasts 0.5–0.8 s, from opening the window and
+the GPU to the first present (`worst` in the sandbox's frame stats).

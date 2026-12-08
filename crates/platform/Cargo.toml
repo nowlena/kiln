@@ -8,7 +8,11 @@ publish.workspace = true
 [dependencies]
 kiln-input.workspace = true
 kiln-trace.workspace = true
-# Phase 4 adds: winit 0.30 (docs/DECISIONS.md D24).
+kiln-render.workspace = true
+# Frame allocation counters; winit's own allocations are counted apart (D22, D34).
+kiln-alloc.workspace = true
+# The window and OS events (docs/DECISIONS.md D24).
+winit = "0.30.13"
 
 [lints]
 workspace = true

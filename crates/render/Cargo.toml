@@ -8,6 +8,30 @@ publish.workspace = true
 [dependencies]
 kiln-math.workspace = true
 kiln-trace.workspace = true
+# Calls into wgpu run in kiln-alloc's renderer scope (D22, D34).
+kiln-alloc.workspace = true
+# The GPU API (docs/DECISIONS.md D21): Vulkan and DirectX 12 (plus Metal on
+# Apple, and OpenGL ES for WSL2 and old machines). WGSL shaders.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal", "gles"] }
+# Turns `#[repr(C)]` GPU structs into bytes, checked at compile time (D27).
+bytemuck = { version = "1.25", features = ["derive"] }
+
+[dev-dependencies]
+# The benchmark compares kiln against raw wgpu calls.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal", "gles"] }
+
+[lib]
+bench = false
+
+# Headless GPU tests: render offscreen and read the pixels back. One test
+# program for the crate, so wgpu is linked once (D28).
+[[test]]
+name = "gpu"
+
+# `cargo bench -p kiln-render`: CPU cost of submitting draws (D21's table).
+[[bench]]
+name = "draws"
+harness = false
 
 [lints]
 workspace = true

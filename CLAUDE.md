@@ -59,10 +59,21 @@ cargo clippy --workspace --all-targets          # also run with --all-features
 cargo bench -p kiln-math
 cargo bench -p kiln-trace --features enabled
 cargo bench -p kiln-alloc                       # --features backtraces for capture cost
-cargo run -p sandbox --profile fast             # everyday run: optimized, rebuilds in <1 s (D28)
-cargo run -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
-cargo run -p sandbox --release --features backtraces   # + "who allocated?" report
+cargo bench -p kiln-render                      # draw submission; needs a GPU (llvmpipe is fine)
+cargo win -p sandbox --profile fast             # everyday run: the window on Windows, on the RTX
+cargo win -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
+cargo win -p sandbox --release --features backtraces   # + "who allocated?" report
+cargo wtest --workspace --all-features          # the whole suite, run natively on Windows
+cargo bench --target x86_64-pc-windows-gnullvm -p kiln-render   # benchmarks on Windows
+cargo run -p sandbox --profile fast             # in WSL2 (WSLg, Vulkan on llvmpipe): a quick look only
 ```
+
+The sandbox reads `KILN_FRAMES=n` (close after n frames) and
+`KILN_UNCAPPED=1` (no vsync); wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`.
+**Running the sandbox opens a window on the user's desktop:** always set
+`KILN_FRAMES` when running it yourself, and don't run it repeatedly
+without reason. The GPU tests skip without a GPU unless
+`KILN_REQUIRE_GPU=1` (CI sets it).
 
 To check a Perfetto export for real, download `trace_processor_shell` from
 the `linux-amd64.zip` asset of the latest release at
@@ -70,29 +81,24 @@ the `linux-amd64.zip` asset of the latest release at
 scratchpad, then run SQL against the trace (`select ... from slice`). An
 earlier session's scratchpad copy won't exist any more.
 
-**Windows builds (until Phase 4 adds a setup script and `.cargo` config):**
-the research setup, none of it in the repo yet:
-1. `rustup target add x86_64-pc-windows-gnullvm`.
-2. Download llvm-mingw (release 20261202, the
-   `llvm-mingw-<ver>-ucrt-ubuntu-22.04-x86_64.tar.xz` asset from
-   <https://github.com/mstorsjo/llvm-mingw/releases>; no `gh` CLI here, use
-   the GitHub API with curl) and extract it.
-3. Build with these set: `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=<llvm-mingw>/bin/x86_64-w64-mingw32-clang`,
-   `CC_x86_64_pc_windows_gnullvm=<same clang>`, `AR_x86_64_pc_windows_gnullvm=<llvm-mingw>/bin/llvm-ar`
-   (mimalloc is C), and `CARGO_TARGET_DIR` in the scratchpad.
-4. Run the `.exe` directly from WSL (interop). Pass environment variables
-   with `WSLENV=NAME`, and strip `\\r` from the output.
-5. In this cargo version, test executables land under
-   `target/<triple>/debug/build/<crate>/<hash>/out/`, not `deps/`.
+**Windows builds** (D33): run `scripts/setup-windows.sh` once per machine
+(it adds the Rust target, downloads the pinned llvm-mingw to
+`~/.local/share/kiln/` and links it at `.toolchains/llvm-mingw`). Then
+`cargo win`/`wtest`/`wbuild` (aliases in `.cargo/config.toml`) build for
+`x86_64-pc-windows-gnullvm` and run through `scripts/win-runner.sh`, which
+starts the `.exe` via WSL interop and forwards the environment variables
+listed in it (add new ones there). Test executables land under
+`target/<triple>/debug/build/<crate>/<hash>/out/`, not `deps/`.
 
-The Phase 4 benchmark programs (wgpu/ash draws, windowed present, allocator)
-were scratch code and are gone; DECISIONS D21–D26 describe each one well
-enough to rewrite.
+**Vsync on Windows can stop pacing** (D35): if a run shows `Fifo` but ~1 ms
+frames, the display the window opened on is probably asleep. The fallback
+limiter then caps frames at the monitor's refresh. Record vsync numbers
+only while the user is at the machine.
 
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D32)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D36)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -100,14 +106,25 @@ enough to rewrite.
 ## Status and next step
 
 **Done:** Phase 1 `kiln-math`, Phase 2 `kiln-trace`, Phase 3 `kiln-alloc`
-(D15–D20), **Phase 4 research (D21–D27)**. ROADMAP.md is the source of truth.
+(D15–D20), **Phase 4 `kiln-platform` + `kiln-render`** (research D21–D27,
+build D33–D36). ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
   programs (libtest's own threads allocate). Unit tests use
   `kiln_alloc::thread_stats()` instead.
 - `games/sandbox` is a library (the frame loop) plus `main.rs`, so
-  `tests/zero_alloc.rs` runs the real loop. Keep frame code in `lib.rs`.
+  `tests/zero_alloc.rs` runs the real frames (headless, drawing offscreen).
+  Keep frame code in `lib.rs`.
+
+Phase 4 notes worth knowing:
+- Every call into wgpu goes inside `kiln_alloc::enter(Scope::Renderer)`;
+  winit's work is `Scope::Platform`. Only `Scope::Kiln` must be 0 per frame
+  (D34).
+- A thread that will block on a std channel during frames must block on one
+  once at setup: the first block allocates (D34).
+- No wgpu or winit type in any public signature; `Target`/`TargetFormat`
+  wrap wgpu values privately (D35).
 
 **Phase 4 research decided** (details and numbers in DECISIONS):
 - D21: **wgpu 31** (Vulkan + DX12, WGSL). Raw Vulkan (ash) submits draws
@@ -142,11 +159,11 @@ Phase 3 notes worth knowing:
   physics (13), audio (14), first game (15), lighting (16), animation (17),
   UI (18). Each is an outline; its own research settles the details.
 
-**Next: Phase 4 build** (ROADMAP.md Phase 4 steps). Step 1 is done. Next
-is the Windows cross-build setup (llvm-mingw lives outside the repo; the
-research used release 20261202). Phase 4 must also measure what D28 left
-open: the Windows cross-link's edit-to-run time, and `fast` against
-`release` runtime speed.
+**Next: Phase 5 research** (`kiln-render` 2D: batched quads, lines,
+text, hot-reloaded shaders, a wireframe cube; ROADMAP.md Phase 5). Open
+items from Phase 4: resizing has no automated test yet (the user should
+drag the window's edge once), and the D35 limiter's cause (a sleeping
+second monitor?) is unconfirmed.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

@@ -1,21 +1,30 @@
 //! Sandbox: a scratch program for trying each engine piece as it is built.
 //!
-//! Right now (Phase 3) it:
+//! Right now (Phase 4) it:
 //! 1. shows which everyday Rust lines allocate and which don't;
-//! 2. runs 300 frames of fake game work on two threads (see `lib.rs`),
-//!    counting heap allocations per frame: frame 0 sets things up, every
-//!    later frame should make zero;
-//! 3. prints frame statistics and exports a Perfetto trace, where the
-//!    allocation counts appear as graphs next to the zones.
+//! 2. opens a window and runs frames until you press Escape: fake game work
+//!    on two threads (see `lib.rs`), a drifting background and a few
+//!    thousand spinning triangles (Up / Down: twice as many / half);
+//! 3. prints the GPU, the frame timings and the allocations per frame by
+//!    scope (kiln's own must be 0), and exports a Perfetto trace.
 //!
-//! Open `sandbox.pftrace` at <https://ui.perfetto.dev>.
+//! Run it on Windows with `cargo win -p sandbox --profile fast` (or
+//! `--release` for numbers you record). Open `sandbox.pftrace` at
+//! <https://ui.perfetto.dev>.
+//!
+//! Environment variables:
+//! - `KILN_UNCAPPED=1`: no vsync, as many frames as the GPU can draw;
+//! - `KILN_FRAMES=600`: close by itself after that many frames;
+//! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!
 //! With `--features backtraces`, it also prints which call stacks allocated
-//! during the frames.
+//! during the frames (kiln's own allocations only).
 
 use kiln::alloc::{AllocStats, CountingAlloc};
+use kiln::platform::WindowConfig;
+use kiln::render::{PresentMode, SurfaceSettings};
 use kiln::trace;
-use sandbox::Sandbox;
+use sandbox::{AllocSummary, Sandbox, Windowed};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
@@ -24,37 +33,55 @@ use std::hint::black_box;
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-const FRAMES: usize = 300;
-
-fn main() -> std::io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     trace::set_thread_name("main");
     habits();
 
-    let mut sandbox = Sandbox::new();
-    // Room for every frame's counts, allocated before the loop.
-    let mut per_frame: Vec<AllocStats> = Vec::with_capacity(FRAMES);
+    let uncapped = std::env::var_os("KILN_UNCAPPED").is_some();
+    let config = WindowConfig {
+        title: "kiln sandbox (Up/Down: more/fewer triangles, Esc: quit)".into(),
+        surface: SurfaceSettings {
+            present_mode: if uncapped {
+                PresentMode::Uncapped
+            } else {
+                PresentMode::Vsync
+            },
+            ..SurfaceSettings::default()
+        },
+        ..WindowConfig::default()
+    };
+    let mut app = Windowed {
+        sandbox: Sandbox::new(),
+        allocs: AllocSummary::default(),
+    };
+    app.sandbox.max_frames = std::env::var("KILN_FRAMES")
+        .ok()
+        .and_then(|s| s.parse().ok());
     #[cfg(feature = "backtraces")]
     kiln::alloc::backtraces::arm();
-    for _ in 0..FRAMES {
-        per_frame.push(sandbox.frame());
-    }
+    let info = kiln::platform::run(config, &mut app)?;
     #[cfg(feature = "backtraces")]
     kiln::alloc::backtraces::disarm();
 
+    println!("\nkiln sandbox: {} frames", info.frames);
+    println!("  GPU         {}", info.gpu);
+    println!("  surface     {}, {}", info.format, info.present_mode);
     println!(
-        "\nkiln sandbox: {FRAMES} frames (heap: {} under kiln-alloc)",
+        "  triangles   {} at the end (one instanced draw)",
+        app.sandbox.triangle_count()
+    );
+    let a = app.allocs;
+    println!(
+        "  heap allocations per frame, after {} warm-up frames (heap: {} under kiln-alloc):",
+        AllocSummary::WARM_UP,
         kiln::alloc::BASE_NAME
     );
-    let first = per_frame[0];
-    let rest = &per_frame[1..];
-    let worst = rest.iter().map(|d| d.heap_requests()).max().unwrap_or(0);
-    let bytes: u64 = rest.iter().map(|d| d.bytes_allocated).sum();
+    println!("    kiln       worst {}", a.kiln_worst);
     println!(
-        "  heap allocations  frame 0 (setup): {} ({} bytes)   frames 1-{}: worst {worst}, {bytes} bytes in total",
-        first.heap_requests(),
-        first.bytes_allocated,
-        FRAMES - 1
+        "    renderer   {}-{}  (wgpu, D22)",
+        a.renderer.0, a.renderer.1
     );
+    println!("    platform   {}-{}  (winit)", a.platform.0, a.platform.1);
     let now = kiln::alloc::stats();
     println!(
         "  live heap {:.1} MB   peak {:.1} MB",
