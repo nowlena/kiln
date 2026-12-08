@@ -34,6 +34,23 @@ pub(crate) struct ThreadData {
     pub zones: Ring<ZoneEvent>,
     pub counters: Ring<CounterEvent>,
     pub dropped: u64,
+    /// The per-thread recording buffers of the thread that last used this
+    /// slot, kept when it exited so the next thread to take the slot reuses
+    /// them instead of allocating its own (docs/DECISIONS.md D19).
+    pub spare_zones: Vec<ZoneEvent>,
+    /// As `spare_zones`, for counters.
+    pub spare_counters: Vec<CounterEvent>,
+}
+
+/// What [`Collector::register_thread`] hands a new thread.
+pub(crate) struct Registration {
+    /// The thread's id (starting at 1).
+    pub id: u16,
+    /// Recording buffers left by a previous thread in this slot: empty, and
+    /// with no capacity if there was none.
+    pub zones: Vec<ZoneEvent>,
+    /// As `zones`, for counters.
+    pub counters: Vec<CounterEvent>,
 }
 
 pub(crate) struct Collector {
@@ -84,13 +101,15 @@ impl Collector {
         (self.names.len() - 1) as u16
     }
 
-    /// Registers a thread and returns its id (starting at 1).
+    /// Registers a thread and returns its id (starting at 1), with any
+    /// recording buffers a previous thread left in the slot.
     ///
     /// A slot left by a thread that exited is reused when the new thread has
     /// the same name (or both are unnamed). So a game that starts a fresh
     /// "worker" thread every frame keeps one history and one timeline row,
-    /// instead of allocating 4 MB per thread forever.
-    pub(crate) fn register_thread(&mut self, name: Option<&str>) -> u16 {
+    /// instead of allocating 4 MB per thread forever, and reuses the dead
+    /// thread's 1 MB recording buffers too.
+    pub(crate) fn register_thread(&mut self, name: Option<&str>) -> Registration {
         let reusable = self.threads.iter().position(|t| {
             !t.alive
                 && match name {
@@ -99,8 +118,13 @@ impl Collector {
                 }
         });
         if let Some(i) = reusable {
-            self.threads[i].alive = true;
-            return (i + 1) as u16;
+            let t = &mut self.threads[i];
+            t.alive = true;
+            return Registration {
+                id: (i + 1) as u16,
+                zones: std::mem::take(&mut t.spare_zones),
+                counters: std::mem::take(&mut t.spare_counters),
+            };
         }
         let id = self.threads.len() + 1;
         self.threads.push(ThreadData {
@@ -110,8 +134,14 @@ impl Collector {
             zones: Ring::new(THREAD_ZONE_HISTORY),
             counters: Ring::new(THREAD_COUNTER_HISTORY),
             dropped: 0,
+            spare_zones: Vec::new(),
+            spare_counters: Vec::new(),
         });
-        id as u16
+        Registration {
+            id: id as u16,
+            zones: Vec::new(),
+            counters: Vec::new(),
+        }
     }
 
     /// Renames a registered thread.
@@ -121,9 +151,13 @@ impl Collector {
         t.unnamed = false;
     }
 
-    /// Marks a thread as exited, freeing its slot for reuse.
-    pub(crate) fn thread_exited(&mut self, id: u16) {
-        self.threads[usize::from(id) - 1].alive = false;
+    /// Marks a thread as exited, freeing its slot (and its recording
+    /// buffers, which `local` has just flushed) for reuse.
+    pub(crate) fn thread_exited(&mut self, local: &mut Local) {
+        let t = &mut self.threads[usize::from(local.thread) - 1];
+        t.alive = false;
+        t.spare_zones = std::mem::take(&mut local.zones);
+        t.spare_counters = std::mem::take(&mut local.counters);
     }
 
     /// Moves a thread's batch of recorded events into history.

@@ -31,9 +31,9 @@ something they can run at the end of each phase.
 - No `f32::sin/cos/tan/sin_cos` (clippy `disallowed_methods`): use
   `kiln_math::{sin, cos, sin_cos, tan}`, which are bit-identical on every
   platform (D6).
-- `unsafe` is denied. The only exceptions: `kiln-alloc` (Phase 3) and the
-  single `rdtsc` line in `crates/trace/src/clock.rs` (D9). Each needs a
-  `// SAFETY:` comment.
+- `unsafe` is denied. The only exceptions: `kiln-alloc` (the allocator)
+  and the single `rdtsc` line in `crates/trace/src/clock.rs` (D9). Each
+  needs a `// SAFETY:` comment.
 - `missing_docs` is on: document every public item.
 - Plain `f32` maths in hot code: no SIMD intrinsics, no `mul_add`, no
   alignment tricks; `.cargo/config.toml` sets `target-cpu=native` (D2, D3).
@@ -45,11 +45,14 @@ something they can run at the end of each phase.
 ## Commands
 
 ```
-cargo test --workspace                          # everything (50 tests)
-cargo clippy --workspace --all-targets
+cargo test --workspace                          # everything (64 tests)
+cargo test --workspace --all-features           # + the backtraces test
+cargo clippy --workspace --all-targets          # also run with --all-features
 cargo bench -p kiln-math
 cargo bench -p kiln-trace --features enabled
+cargo bench -p kiln-alloc                       # --features backtraces for capture cost
 cargo run -p sandbox --release                  # writes sandbox.pftrace
+cargo run -p sandbox --release --features backtraces   # + "who allocated?" report
 ```
 
 To check a Perfetto export for real, download `trace_processor_shell` from
@@ -61,31 +64,40 @@ earlier session's scratchpad copy won't exist any more.
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D14)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D20)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
 
 ## Status and next step
 
-**Done:** Phase 1 `kiln-math` and Phase 2 `kiln-trace`. ROADMAP.md is the
-source of truth.
+**Done:** Phase 1 `kiln-math`, Phase 2 `kiln-trace`, Phase 3 `kiln-alloc`
+(D15–D20). ROADMAP.md is the source of truth.
 
-**Phase 3 research is done** (`docs/DECISIONS.md` D15–D19). **Next: build
-Phase 3** to those decisions:
-- `kiln-alloc`: `CountingAlloc` over mimalloc v3 (`mimalloc` feature, on by
-  default; off = `System`; the user approved this C dependency).
-  Per-thread counter slots (256, recycled at thread exit, slot 0 = atomic
-  overflow), `stats()` snapshot, sampled peak (D15–D17). Forward `realloc`
-  and `alloc_zeroed`.
-- Optional `backtraces` feature: `backtrace::trace_unsynchronized` into a
-  fixed table when armed, names resolved at report time (D18).
-- `kiln-trace`: recycle a dead thread's buffers through its collector slot.
-- Sandbox: persistent worker (`sync_channel` pair, `flush_thread()` after
-  each job), alloc counts fed to `counter!` each frame. An end-to-end test
-  asserts 0 allocations per frame in steady state (D19).
-- Update `docs/ARCHITECTURE.md`: `kiln-alloc` now has outside crates
-  (`mimalloc`, optional `backtrace`).
+Phase 3 notes worth knowing:
+- Tests that count process-wide allocations must be `harness = false`
+  programs (libtest's own threads allocate). Unit tests use
+  `kiln_alloc::thread_stats()` instead.
+- `games/sandbox` is a library (the frame loop) plus `main.rs`, so
+  `tests/zero_alloc.rs` runs the real loop. Keep frame code in `lib.rs`.
+
+**Next: Phase 4 research** (renderer and windowing, see below and D14).
+Research and benchmark first, record D21+, then build. The Phase 4 section
+of ROADMAP.md was written for the CPU-pixels path before D14; rewrite it
+once the renderer is chosen. Questions the research should settle:
+- **Renderer:** `wgpu` vs raw Vulkan (`ash`) vs `softbuffer`. Weigh frame
+  and present cost, dependency weight and clean build time (kiln has only
+  mimalloc and backtrace so far), API stability, and the D14 constraints
+  (`repr(C)` GPU structs, linear-light maths, an `*Srgb` surface).
+- **Where GPU work runs:** WSL2 (OpenGL over D3D12 only; Vulkan falls back
+  to llvmpipe on the CPU) vs native Windows builds (cross-compiling from
+  WSL, or building on Windows). Measure what each actually reaches.
+- **Windowing:** the current `winit` version and its event-loop model;
+  present modes and frame pacing (vsync, latency).
+- **Allocator on Windows:** re-measure mimalloc against the Windows system
+  allocator once native builds exist (D16 left this open).
+- Keep the zero-allocations-per-frame test passing once the window loop
+  exists (D19).
 
 **Pending decisions:**
 - Phase 4 picks the renderer: `softbuffer` CPU pixels, `wgpu`, or raw Vulkan

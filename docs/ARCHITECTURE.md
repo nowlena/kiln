@@ -10,7 +10,7 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 |---|---|---|---|---|
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
-| 0 | `kiln-alloc` | Counts every heap allocation | nothing | none |
+| 0 | `kiln-alloc` | Counts every heap allocation; optional "who allocated?" stacks | nothing | `mimalloc` (default feature), `backtrace` (optional) |
 | 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
 | 1 | `kiln-render` | CPU rasterizer: 2D shapes and text, 3D triangles, depth buffer, camera, clipping | math, trace | none |
 | 1 | `kiln-assets` (Phase 11) | Load-time parsing: OBJ models, QOI images, precomputed normals and bounds | math | none |
@@ -129,14 +129,16 @@ code you change most often (the game) sits at the top. It is the same idea
 as a JavaScript monorepo where changing a shared `utils` package rebuilds
 everything that imports it.
 
-Outside crates (winit, softbuffer) compile once and are then cached until you
+Outside crates (winit, softbuffer, mimalloc) compile once and are then cached until you
 change their version, or until `cargo clean`.
 
 Ways to keep the edit-compile loop fast:
 - **`cargo check`** type-checks without building a program. It is much faster
   than `cargo build`. Your editor (rust-analyzer) runs it on every save.
 - **Few dependencies.** Most slow Rust builds come from big dependency trees.
-  This project allows only winit and softbuffer.
+  Each outside crate needs a measured reason, recorded in
+  `docs/DECISIONS.md`: so far mimalloc (D16) and, behind an off-by-default
+  feature, backtrace (D18). Phase 4 decides the windowing and GPU ones.
 - **Linking** reruns on every build of the final program. Rust on x86-64
   Linux already uses the fast LLD linker by default.
 - **Later idea (Phase 10+):** hot-reload the game crate as a dynamic library,

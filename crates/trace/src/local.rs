@@ -42,17 +42,27 @@ thread_local! {
 }
 
 impl Local {
-    /// First use on this thread: allocate the buffers and register the
-    /// thread. Happens once per thread.
+    /// First use on this thread: register the thread and get its buffers,
+    /// either left by an exited thread in the same slot or newly allocated.
+    /// Happens once per thread.
     #[cold]
     pub(crate) fn init(&mut self, name: Option<&str>) {
         if self.thread != 0 {
             return;
         }
-        self.zones.reserve_exact(LOCAL_ZONE_CAPACITY);
-        self.counters.reserve_exact(LOCAL_COUNTER_CAPACITY);
         let current = std::thread::current();
-        self.thread = collector().register_thread(name.or(current.name()));
+        let reg = collector().register_thread(name.or(current.name()));
+        self.thread = reg.id;
+        // Allocate outside the collector's lock, and only if no buffers were
+        // handed down.
+        self.zones = reg.zones;
+        self.counters = reg.counters;
+        self.zones.clear();
+        self.counters.clear();
+        self.zones
+            .reserve_exact(LOCAL_ZONE_CAPACITY.saturating_sub(self.zones.capacity()));
+        self.counters
+            .reserve_exact(LOCAL_COUNTER_CAPACITY.saturating_sub(self.counters.capacity()));
     }
 
     #[inline(always)]
@@ -97,12 +107,12 @@ impl Local {
 
 impl Drop for Local {
     /// A thread that exits keeps its last batch: flush it on the way out,
-    /// and free its slot for the next thread.
+    /// and free its slot and buffers for the next thread.
     fn drop(&mut self) {
         if self.thread != 0 {
             let mut c = collector();
             c.absorb(self);
-            c.thread_exited(self.thread);
+            c.thread_exited(self);
         }
     }
 }

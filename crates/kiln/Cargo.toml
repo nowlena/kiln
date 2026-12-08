@@ -16,10 +16,15 @@ kiln-debug.workspace = true
 kiln-runtime.workspace = true
 
 [features]
-default = ["trace"]
+default = ["trace", "mimalloc"]
 # Profiling zones on. A game removes them by depending on
 # `kiln = { workspace = true, default-features = false }`.
 trace = ["kiln-trace/enabled"]
+# kiln-alloc counts over mimalloc (docs/DECISIONS.md D16). Off: over the
+# system allocator.
+mimalloc = ["kiln-alloc/mimalloc"]
+# kiln::alloc::backtraces: "who allocated?" call stacks (D18).
+alloc-backtraces = ["kiln-alloc/backtraces"]
 
 [lints]
 workspace = true

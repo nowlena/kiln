@@ -1,71 +1,68 @@
 //! Sandbox: a scratch program for trying each engine piece as it is built.
 //!
-//! Right now (Phase 2) it runs 300 frames of fake game work on two threads,
-//! profiles them with kiln-trace, prints frame statistics and exports a
-//! Perfetto trace. Open `sandbox.pftrace` at <https://ui.perfetto.dev>.
+//! Right now (Phase 3) it:
+//! 1. shows which everyday Rust lines allocate and which don't;
+//! 2. runs 300 frames of fake game work on two threads (see `lib.rs`),
+//!    counting heap allocations per frame: frame 0 sets things up, every
+//!    later frame should make zero;
+//! 3. prints frame statistics and exports a Perfetto trace, where the
+//!    allocation counts appear as graphs next to the zones.
+//!
+//! Open `sandbox.pftrace` at <https://ui.perfetto.dev>.
+//!
+//! With `--features backtraces`, it also prints which call stacks allocated
+//! during the frames.
 
-use kiln::math::{Mat4, Rng, Vec3, Vec4};
-use kiln::trace::{self, counter, zone};
+use kiln::alloc::{AllocStats, CountingAlloc};
+use kiln::trace;
+use sandbox::Sandbox;
+use std::fmt::Write as _;
 use std::hint::black_box;
 
-const FRAMES: u32 = 300;
+// Every heap allocation in this program goes through kiln's counting
+// allocator. This line belongs in the binary, never in a library.
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+const FRAMES: usize = 300;
 
 fn main() -> std::io::Result<()> {
     trace::set_thread_name("main");
+    habits();
 
-    // Everything allocated up front, reused every frame.
-    let mut rng = Rng::new(0x5EED);
-    let data: Vec<u32> = (0..100_000).map(|_| rng.next_u32()).collect();
-    let mut sorted = data.clone();
-    let points: Vec<Vec3> = (0..20_000)
-        .map(|_| {
-            Vec3::new(
-                rng.range_f32(-10.0, 10.0),
-                rng.range_f32(-10.0, 10.0),
-                rng.range_f32(-10.0, 10.0),
-            )
-        })
-        .collect();
-    let mut clip = vec![Vec4::ZERO; points.len()];
-    let proj = Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1);
-    let view = Mat4::look_at_rh(Vec3::new(0.0, 5.0, 30.0), Vec3::ZERO, Vec3::Y);
-
-    for frame in 0..FRAMES {
-        {
-            zone!("frame");
-            std::thread::scope(|s| {
-                // A worker thread sums the data while the main thread sorts it.
-                s.spawn(|| {
-                    trace::set_thread_name("worker");
-                    zone!("physics (sum)");
-                    black_box(data.iter().map(|&x| u64::from(x)).sum::<u64>());
-                });
-                zone!("update");
-                {
-                    zone!("ai (sort)");
-                    sorted.copy_from_slice(&data);
-                    sorted.sort_unstable();
-                }
-            });
-            {
-                zone!("render");
-                let model = Mat4::from_rotation_y(frame as f32 * 0.02);
-                let mvp = proj * view * model;
-                {
-                    zone!("render::transform");
-                    for (c, p) in clip.iter_mut().zip(&points) {
-                        *c = mvp.mul_vec4(p.extend(1.0));
-                    }
-                }
-                let visible = clip.iter().filter(|c| c.w > 0.1).count();
-                counter!("visible points", visible);
-            }
-        }
-        trace::end_frame();
+    let mut sandbox = Sandbox::new();
+    // Room for every frame's counts, allocated before the loop.
+    let mut per_frame: Vec<AllocStats> = Vec::with_capacity(FRAMES);
+    #[cfg(feature = "backtraces")]
+    kiln::alloc::backtraces::arm();
+    for _ in 0..FRAMES {
+        per_frame.push(sandbox.frame());
     }
+    #[cfg(feature = "backtraces")]
+    kiln::alloc::backtraces::disarm();
+
+    println!(
+        "\nkiln sandbox: {FRAMES} frames (heap: {} under kiln-alloc)",
+        kiln::alloc::BASE_NAME
+    );
+    let first = per_frame[0];
+    let rest = &per_frame[1..];
+    let worst = rest.iter().map(|d| d.heap_requests()).max().unwrap_or(0);
+    let bytes: u64 = rest.iter().map(|d| d.bytes_allocated).sum();
+    println!(
+        "  heap allocations  frame 0 (setup): {} ({} bytes)   frames 1-{}: worst {worst}, {bytes} bytes in total",
+        first.heap_requests(),
+        first.bytes_allocated,
+        FRAMES - 1
+    );
+    let now = kiln::alloc::stats();
+    println!(
+        "  live heap {:.1} MB   peak {:.1} MB",
+        now.live_bytes as f64 / 1e6,
+        now.peak_live_bytes as f64 / 1e6
+    );
 
     let s = trace::frame_stats();
-    println!("kiln sandbox: {FRAMES} frames profiled");
     println!(
         "  frame time  p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms   (dropped zones: {})",
         s.p50_ms, s.p99_ms, s.worst_ms, s.dropped_zones
@@ -83,7 +80,83 @@ fn main() -> std::io::Result<()> {
             indent = usize::from(z.depth) * 2
         );
     }
+
+    #[cfg(feature = "backtraces")]
+    print!(
+        "\nWho allocated during the frames:\n{}",
+        kiln::alloc::backtraces::report()
+    );
+
     trace::export_perfetto("sandbox.pftrace")?;
     println!("  wrote sandbox.pftrace: open it at https://ui.perfetto.dev");
     Ok(())
+}
+
+/// Heap allocations and frees the calling thread makes while running `f`.
+fn count(f: impl FnOnce()) -> AllocStats {
+    let before = kiln::alloc::thread_stats();
+    f();
+    kiln::alloc::thread_stats().since(before)
+}
+
+/// Prints which everyday lines allocate: the habit Phase 3 is about.
+fn habits() {
+    const N: u32 = 1000;
+    println!("Allocation habits ({N} loop iterations each):");
+    let show = |what: &str, d: AllocStats| {
+        println!(
+            "  {what:<48} {:>5} allocations  {:>8} bytes",
+            d.heap_requests(),
+            d.bytes_allocated
+        );
+    };
+
+    show(
+        "a new Vec each time: (0..100).collect()",
+        count(|| {
+            for _ in 0..N {
+                let v: Vec<i32> = (0..100).collect();
+                black_box(v);
+            }
+        }),
+    );
+    let mut v: Vec<i32> = Vec::with_capacity(100);
+    show(
+        "one Vec, reused: v.clear(); v.extend(0..100)",
+        count(|| {
+            for _ in 0..N {
+                v.clear();
+                v.extend(0..100);
+                black_box(&v);
+            }
+        }),
+    );
+    show(
+        "format!(\"score: {n}\")",
+        count(|| {
+            for n in 0..N {
+                black_box(format!("score: {n}"));
+            }
+        }),
+    );
+    let mut s = String::with_capacity(32);
+    show(
+        "one String, reused: s.clear(); write!(s, ...)",
+        count(|| {
+            for n in 0..N {
+                s.clear();
+                let _ = write!(s, "score: {n}");
+                black_box(&s);
+            }
+        }),
+    );
+    let mut grown: Vec<u64> = Vec::new();
+    show(
+        "push onto an empty Vec (grows as it goes)",
+        count(|| {
+            for n in 0..N {
+                grown.push(u64::from(n));
+            }
+        }),
+    );
 }

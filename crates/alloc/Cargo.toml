@@ -6,7 +6,27 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The base allocator (docs/DECISIONS.md D16). A C library, built by `cc`.
+mimalloc = { version = "0.1.52", optional = true, default-features = false }
+# Raw call-stack capture for "who allocated?" (D18).
+backtrace = { version = "0.3.77", optional = true }
 
+[dev-dependencies]
+kiln-math.workspace = true
+
+[features]
+default = ["mimalloc"]
+# Wrap mimalloc v3 (on by default). Off: wrap the system allocator instead.
+mimalloc = ["dep:mimalloc"]
+# Record the call stack of every allocation while armed (D18). Off by default.
+backtraces = ["dep:backtrace"]
+
+[lib]
+bench = false
+
+[[bench]]
+name = "alloc"
+harness = false
 
 [lints]
 workspace = true

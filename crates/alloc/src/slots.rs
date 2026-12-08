@@ -1,0 +1,213 @@
+//! Per-thread counter slots: the hot path (docs/DECISIONS.md D15).
+//!
+//! A static table of 256 slots, each on its own 64-byte cache line. A thread
+//! claims a free slot on its first allocation and remembers its index in a
+//! thread-local. Only the owner writes a slot, with a plain load and store
+//! (no locked instruction), so counting costs well under a nanosecond and
+//! never makes cores fight over a cache line. Readers add up every slot.
+//!
+//! When a thread exits, a thread-local with a destructor hands its slot
+//! back. The counts stay: the next owner carries on from them, so the sums
+//! only grow and the difference between two snapshots is always exact.
+//!
+//! Slot 0 is the overflow slot, shared by threads that found no free slot
+//! (more than 255 alive at once) and by a thread's last allocations while it
+//! shuts down. It is updated with atomic adds: slower, still correct.
+
+use crate::AllocStats;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicBool, AtomicU64};
+use std::cell::Cell;
+
+/// Number of slots, including the overflow slot 0.
+pub(crate) const SLOT_COUNT: usize = 256;
+
+/// The thread hasn't allocated yet.
+const UNCLAIMED: u16 = u16::MAX;
+/// The thread uses the shared overflow slot.
+pub(crate) const OVERFLOW: u16 = 0;
+
+/// One thread's counters. Aligned to a cache line so two threads' slots
+/// never share one (sharing would make their writes slow each other down).
+#[repr(align(64))]
+pub(crate) struct Slot {
+    /// Claimed by a live thread.
+    owned: AtomicBool,
+    pub(crate) allocs: AtomicU64,
+    pub(crate) frees: AtomicU64,
+    pub(crate) reallocs: AtomicU64,
+    pub(crate) bytes_allocated: AtomicU64,
+    pub(crate) bytes_freed: AtomicU64,
+}
+
+const _: () = assert!(size_of::<Slot>() == 64);
+
+impl Slot {
+    const fn new() -> Slot {
+        Slot {
+            owned: AtomicBool::new(false),
+            allocs: AtomicU64::new(0),
+            frees: AtomicU64::new(0),
+            reallocs: AtomicU64::new(0),
+            bytes_allocated: AtomicU64::new(0),
+            bytes_freed: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> AllocStats {
+        AllocStats {
+            allocs: self.allocs.load(Relaxed),
+            frees: self.frees.load(Relaxed),
+            reallocs: self.reallocs.load(Relaxed),
+            bytes_allocated: self.bytes_allocated.load(Relaxed),
+            bytes_freed: self.bytes_freed.load(Relaxed),
+            live_bytes: 0,
+            peak_live_bytes: 0,
+        }
+    }
+}
+
+pub(crate) static SLOTS: [Slot; SLOT_COUNT] = [const { Slot::new() }; SLOT_COUNT];
+
+/// Highest live-bytes total seen by [`stats`].
+static PEAK: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's slot index, `UNCLAIMED` before its first allocation.
+    /// No destructor, so it stays readable while the thread shuts down.
+    static SLOT: Cell<u16> = const { Cell::new(UNCLAIMED) };
+    /// Has a destructor, which hands the slot back when the thread exits.
+    static RELEASE: SlotRelease = const { SlotRelease };
+}
+
+struct SlotRelease;
+
+impl Drop for SlotRelease {
+    fn drop(&mut self) {
+        // Anything this thread frees from now on (other thread-locals'
+        // destructors still run) goes to the overflow slot.
+        let i = SLOT.try_with(|s| s.replace(OVERFLOW)).unwrap_or(OVERFLOW);
+        if i != OVERFLOW && i != UNCLAIMED {
+            // Release: the next owner's claim (Acquire) sees our counts.
+            SLOTS[usize::from(i)].owned.store(false, Release);
+        }
+    }
+}
+
+/// Adds `n` to a counter. The owner of a slot is its only writer, so a plain
+/// load and store is enough; the shared overflow slot needs a real atomic
+/// add.
+#[inline(always)]
+fn add(counter: &AtomicU64, n: u64, shared: bool) {
+    if shared {
+        counter.fetch_add(n, Relaxed);
+    } else {
+        counter.store(counter.load(Relaxed).wrapping_add(n), Relaxed);
+    }
+}
+
+/// Runs `f` on this thread's slot, claiming one first if needed.
+#[inline(always)]
+fn with_slot(f: impl FnOnce(&Slot, bool)) {
+    let i = current_slot();
+    f(&SLOTS[usize::from(i)], i == OVERFLOW);
+}
+
+/// This thread's slot index, claiming one on first use.
+#[inline(always)]
+pub(crate) fn current_slot() -> u16 {
+    match SLOT.try_with(Cell::get) {
+        Ok(UNCLAIMED) => claim(),
+        Ok(i) => i,
+        Err(_) => OVERFLOW,
+    }
+}
+
+/// First allocation on this thread: find a free slot.
+#[cold]
+#[inline(never)]
+fn claim() -> u16 {
+    // Until we're done, any allocation made by registering the destructor
+    // below counts in the overflow slot instead of coming back here.
+    if SLOT.try_with(|s| s.set(OVERFLOW)).is_err() {
+        return OVERFLOW;
+    }
+    for (i, slot) in SLOTS.iter().enumerate().skip(1) {
+        // Acquire: see the counts the slot's previous owner left.
+        if slot
+            .owned
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_ok()
+        {
+            // Touching RELEASE registers its destructor, which frees the
+            // slot at thread exit. std's destructor list doesn't allocate
+            // through the global allocator (checked for Rust 1.100, D15).
+            if RELEASE.try_with(|_| ()).is_err() {
+                // The thread is already shutting down: no way to get the slot
+                // back later, so don't keep it.
+                slot.owned.store(false, Release);
+                return OVERFLOW;
+            }
+            let i = i as u16;
+            let _ = SLOT.try_with(|s| s.set(i));
+            return i;
+        }
+    }
+    OVERFLOW
+}
+
+#[inline(always)]
+pub(crate) fn count_alloc(size: usize) {
+    with_slot(|s, shared| {
+        add(&s.allocs, 1, shared);
+        add(&s.bytes_allocated, size as u64, shared);
+    });
+    #[cfg(feature = "backtraces")]
+    crate::backtraces::on_alloc(size);
+}
+
+#[inline(always)]
+pub(crate) fn count_free(size: usize) {
+    with_slot(|s, shared| {
+        add(&s.frees, 1, shared);
+        add(&s.bytes_freed, size as u64, shared);
+    });
+}
+
+#[inline(always)]
+pub(crate) fn count_realloc(old: usize, new: usize) {
+    with_slot(|s, shared| {
+        add(&s.reallocs, 1, shared);
+        if new >= old {
+            add(&s.bytes_allocated, (new - old) as u64, shared);
+        } else {
+            add(&s.bytes_freed, (old - new) as u64, shared);
+        }
+    });
+    #[cfg(feature = "backtraces")]
+    crate::backtraces::on_alloc(new);
+}
+
+/// Sum of every slot, plus live and peak bytes.
+pub(crate) fn stats() -> AllocStats {
+    let mut t = AllocStats::default();
+    for s in &SLOTS {
+        let s = s.snapshot();
+        t.allocs += s.allocs;
+        t.frees += s.frees;
+        t.reallocs += s.reallocs;
+        t.bytes_allocated += s.bytes_allocated;
+        t.bytes_freed += s.bytes_freed;
+    }
+    // The slots aren't read all at the same instant, so a block allocated on
+    // one thread and freed on another can briefly look freed before it was
+    // allocated. Saturate rather than wrap around.
+    t.live_bytes = t.bytes_allocated.saturating_sub(t.bytes_freed);
+    t.peak_live_bytes = PEAK.fetch_max(t.live_bytes, Relaxed).max(t.live_bytes);
+    t
+}
+
+/// The calling thread's slot (claiming one if needed).
+pub(crate) fn thread_stats() -> AllocStats {
+    SLOTS[usize::from(current_slot())].snapshot()
+}

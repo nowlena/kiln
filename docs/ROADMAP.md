@@ -48,7 +48,7 @@ walk through a concept. Pasting the whole error message helps the most.
 | 0 | Rust basics | Optional now: Claude writes the code |
 | 1 | `kiln-math` | Vectors, matrices, the camera math. **Done** |
 | 2 | `kiln-trace` | Zones, frame stats, Perfetto timelines. **Done** |
-| 3 | `kiln-alloc` | Allocation counting |
+| 3 | `kiln-alloc` | Allocation counting, "who allocated?". **Done** |
 | 4 | `kiln-platform` | A window with pixels |
 | 5 | `kiln-render` part 1 | 2D drawing, text, and a spinning wireframe cube |
 | 6 | `kiln-input` + `kiln-runtime` | The game loop and a fly-through camera |
@@ -175,60 +175,54 @@ own cost.
 
 ---
 
-## Phase 3: `kiln-alloc`, counting allocations (2–4 days)
+## Phase 3: `kiln-alloc`, counting allocations (done)
 
-**Rust you'll learn:** what the heap is, the `GlobalAlloc` trait, `unsafe`
-and what it promises, atomics (`AtomicU64`, `Ordering::Relaxed`), statics.
+Every heap allocation is counted, every frame, so "zero allocations per
+frame" is measured rather than hoped for. Research and evidence:
+`docs/DECISIONS.md`, D15–D20.
 
-**Engine idea:** allocating heap memory costs tens to hundreds of
-nanoseconds, can take a lock, and fragments memory over time. Games allocate
-up front and then reuse. You can't keep that promise without measuring it,
-so this crate measures it.
+**Built:**
+- `CountingAlloc`: the global allocator, over mimalloc v3 (`mimalloc`
+  feature, on by default; off = the system allocator). Counting adds
+  0.4 ns per allocation, and mimalloc plus counting is still faster than
+  bare glibc.
+- `stats()`: a `Copy` snapshot (allocations, frees, reallocations, bytes
+  each way, live bytes, sampled peak) in 0.17 µs. `AllocStats::since`
+  turns two snapshots into "this frame". `thread_stats()` counts the
+  calling thread only, for exact checks while other threads run.
+- Per-thread counter slots (256, recycled when threads exit), so threads
+  never slow each other down.
+- `backtraces` feature: `kiln::alloc::backtraces::arm()` records the call
+  stack of each allocation; `report()` names the code responsible, trimmed
+  to your own functions. Turn it on with `kiln`'s `alloc-backtraces`
+  feature.
+- `kiln-trace` hands a finished thread's 1 MB recording buffers to the next
+  thread that takes its slot.
+- The sandbox now uses one persistent worker thread instead of starting a
+  thread every frame, and graphs heap allocations, bytes and live memory per
+  frame as trace counters.
 
-**Steps:**
-1. The allocator. This one is written out for you, because `unsafe` is easy
-   to get subtly wrong:
-   ```rust
-   use std::alloc::{GlobalAlloc, Layout, System};
-   use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+**Try it:**
+- `cargo run -p sandbox --release` first prints which everyday lines
+  allocate (a fresh `Vec` or `format!` in a loop: 1,000 allocations; a
+  reused `Vec` or `String`: 0), then runs 300 frames: frame 0 makes 9
+  allocations while it sets up, every later frame makes 0. In
+  `sandbox.pftrace` (open at <https://ui.perfetto.dev>) the counts are
+  graphs under the zones.
+- `cargo run -p sandbox --release --features backtraces` also prints who
+  made those 9 setup allocations, function by function.
+- Make a frame allocate (say, add `format!("{sum}")` in
+  `games/sandbox/src/lib.rs`) and run `cargo test -p sandbox`: the test
+  fails and names the frame.
 
-   static ALLOCS: AtomicU64 = AtomicU64::new(0);
-   static BYTES: AtomicU64 = AtomicU64::new(0);
-
-   pub struct CountingAlloc;
-
-   // SAFETY: every call is forwarded unchanged to the system allocator,
-   // which upholds GlobalAlloc's contract. We only add counting.
-   unsafe impl GlobalAlloc for CountingAlloc {
-       unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-           ALLOCS.fetch_add(1, Relaxed);
-           BYTES.fetch_add(layout.size() as u64, Relaxed);
-           // SAFETY: same layout the caller gave us.
-           unsafe { System.alloc(layout) }
-       }
-       unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-           // SAFETY: ptr came from System.alloc with this layout.
-           unsafe { System.dealloc(ptr, layout) }
-       }
-   }
-   ```
-   Then extend it yourself: count deallocations, track live bytes and peak
-   live bytes, and add a `stats()` function returning a `Copy` struct.
-2. Install it in the game binary (not a library):
-   ```rust
-   #[global_allocator]
-   static GLOBAL: kiln::alloc::CountingAlloc = kiln::alloc::CountingAlloc;
-   ```
-3. Sandbox experiment: print allocations per loop iteration for
-   (a) `let v: Vec<i32> = (0..100).collect();` inside the loop, then
-   (b) one `Vec::with_capacity(100)` outside the loop with `v.clear()` inside.
-   (a) allocates every time, (b) never does. That difference is the single
-   most important performance habit in this project.
-4. Try `format!("{}", n)` in a loop and watch it allocate. Then write into a
-   reused `String` with `use std::fmt::Write; s.clear(); write!(s, "{}", n)`.
-
-**Done when:** you can predict, before running, whether a line of code
-allocates.
+**Checked by:** 9 unit tests and 3 doc examples in `kiln-alloc` (plus one
+for `backtraces`), including a randomized test
+(50 seeds × 2,000 random allocations, reallocations and frees, compared
+against a model) and tests that threads count exactly and hand their slots
+back. End-to-end, `games/sandbox/tests/zero_alloc.rs` runs the sandbox's
+real frame loop and fails on any allocation, and
+`crates/trace/tests/recycling.rs` checks short-lived threads reuse their
+buffers. `cargo bench -p kiln-alloc` measures the counting's cost (D20).
 
 ---
 

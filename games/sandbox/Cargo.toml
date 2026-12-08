@@ -8,5 +8,16 @@ publish.workspace = true
 [dependencies]
 kiln.workspace = true
 
+[features]
+# `cargo run -p sandbox --release --features backtraces` also prints which
+# call stacks allocated during the frame loop.
+backtraces = ["kiln/alloc-backtraces"]
+
+# The frame loop must not allocate once warmed up (docs/DECISIONS.md D19).
+# Runs without the test harness, so nothing else allocates while it counts.
+[[test]]
+name = "zero_alloc"
+harness = false
+
 [lints]
 workspace = true

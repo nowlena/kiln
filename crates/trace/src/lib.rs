@@ -42,7 +42,10 @@
 //!
 //! ## Threads
 //! Zones work on any thread. A thread registers itself the first time it
-//! records (one allocation). The main thread is flushed by [`end_frame`];
+//! records, allocating its buffers (about 1 MB) unless it takes over the
+//! slot of an exited thread with the same name, whose buffers it then
+//! reuses. Prefer long-lived worker threads all the same: starting a thread
+//! allocates in std itself. The main thread is flushed by [`end_frame`];
 //! other threads call [`flush_thread`] at the end of their work each frame,
 //! and are flushed automatically when they exit.
 

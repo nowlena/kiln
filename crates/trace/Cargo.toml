@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# Counts allocations in the `recycling` test.
+kiln-alloc.workspace = true
 
 [features]
 # Off by default. The `kiln` crate turns it on with its `trace` feature.
@@ -24,6 +27,13 @@ bench = false
 # `cargo test -p kiln-trace --features enabled`.
 [[test]]
 name = "recording"
+required-features = ["enabled"]
+
+# Runs without the test harness, so no other test's threads allocate while
+# it counts.
+[[test]]
+name = "recycling"
+harness = false
 required-features = ["enabled"]
 
 [[bench]]

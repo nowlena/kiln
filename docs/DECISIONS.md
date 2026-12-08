@@ -586,3 +586,59 @@ spin briefly before sleeping, as rayon and most engines do.
   them over. Short-lived threads then cost no extra 1 MB allocation.
 - **An end-to-end test asserts 0 allocations per frame** in steady state,
   so a regression fails `cargo test` instead of waiting to be noticed.
+
+---
+
+## D20. Phase 3 baseline benchmarks, and what building it taught
+
+*Phase 3 result. `cargo bench -p kiln-alloc` (add `--features backtraces`
+for the capture rows, `--no-default-features` for the system base).* Each
+row calls the allocators directly; ns per operation, best of 15 runs.
+
+| Operation | glibc | mimalloc | **`CountingAlloc`** over mimalloc | `CountingAlloc` over glibc |
+|---|---|---|---|---|
+| 64-byte alloc + free pair, 1 thread | 4.06 | 2.47 | **2.90** (+0.43) | 4.51 (+0.45) |
+| Same, 8 threads at once (slowest thread) | 4.79 | 3.00 | **3.73** (+0.73) | 5.40 (+0.82) |
+| Random sizes 8–1024 B, 4,096 live (free + alloc) | 13.6 | 8.43 | **9.45** (+1.0, two calls) | 15.5 |
+
+| Reading or capturing | Cost |
+|---|---|
+| `stats()` (adds up all 256 slots) | 0.17 µs |
+| `thread_stats()` | 0.8 ns |
+| `backtraces` compiled in, disarmed | +0.0 ns (within noise) |
+| `backtraces` armed: one stack capture per allocation | 0.69 µs |
+
+Counting costs what D15 predicted: under half a nanosecond per call, and
+mimalloc plus counting is still faster than bare glibc. `stats()` measured
+0.17 µs rather than D15's 0.1 µs (it now also updates the sampled peak); at
+one call per frame that is 0.001% of a 60 FPS frame.
+
+**The sandbox** (`cargo run -p sandbox --release`): frame 0 makes 9
+allocations (5.75 MB: the worker thread's trace history and buffers, and
+std's channel state on first use); **frames 1–299 make none**.
+`games/sandbox/tests/zero_alloc.rs` runs the real frame loop for 200 frames
+and fails on any allocation or free; a `format!` planted in frame 50 made
+it fail with the frame number and counts. kiln-trace's buffer recycling
+(D19) cut a short-lived thread's cost from 1,048,701 bytes to 125
+(`crates/trace/tests/recycling.rs`, which also fails without recycling).
+`kiln-trace`'s own benchmarks are unchanged from D13.
+
+**Learned while building:**
+- **Release builds name inlined frames without their module path**
+  (`alloc`, not `kiln_alloc::...::alloc`), so the report can't find the
+  allocator's own frames by name prefix. It cuts the stack below the
+  `__rust_alloc` / `__rust_realloc` shim instead, which every heap request
+  passes through, and falls back to name prefixes when the allocator was
+  called directly.
+- **One line of source can be several call stacks.** The compiler unrolled
+  a three-iteration loop into three call sites, each recorded separately.
+  The report lists them all; tests add up every stack that names a
+  function rather than expecting one.
+- **The printed report shows only your code plus, for each run of
+  standard-library frames, the one call your code made** (`recv`,
+  `reserve_exact`, `from_elem` for `vec![]`), with generic arguments
+  dropped. Unfiltered, a single `recv` was 20 lines of std internals.
+- **`harness = false` for allocation tests.** Process-wide counts are only
+  exact when nothing else runs: the libtest harness runs tests on several
+  threads. Unit tests use `thread_stats()`, which no other thread touches;
+  the end-to-end tests are plain programs.

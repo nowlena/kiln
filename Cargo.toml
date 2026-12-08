@@ -26,7 +26,7 @@ publish = false
 [workspace.dependencies]
 kiln-math = { path = "crates/math" }
 kiln-trace = { path = "crates/trace", default-features = false }
-kiln-alloc = { path = "crates/alloc" }
+kiln-alloc = { path = "crates/alloc", default-features = false }
 kiln-input = { path = "crates/input" }
 kiln-render = { path = "crates/render" }
 kiln-platform = { path = "crates/platform" }
