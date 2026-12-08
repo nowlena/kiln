@@ -2092,11 +2092,43 @@ means recreate the surface.
   that the cursor is neither hidden nor locked, and RDP sends only
   absolute positions. WSLg stays a "quick look" (D23).
 
-**Not measured (no hands-on test this session):** raw motion's event
-rate and cost with the user's mouse, whether capture really holds on
-Windows and WSLg, and dragging or resizing a window by hand on Windows
-(the OS runs its own loop meanwhile). These are checks for the Phase 6
-build, with the user at the machine.
+**Hand test on Windows** (later the same day, the user at the machine;
+native `.exe`, release, vsync, a scratch copy of the sandbox logging every
+0.5 s; "between frames" is the time winit spends delivering OS messages
+from the end of one frame to the start of the next):
+
+| What the user did | Raw motion | Cursor events | Between frames, average |
+|---|---|---|---|
+| Mouse still | 0 | 0 | 60–90 µs |
+| Moving fast, cursor free | **930–1,006 /s** (a 1,000 Hz mouse) | 66–81 /s | **390–470 µs** |
+| Moving fast, `Locked` + hidden | 910–999 /s | 0 | **110–150 µs** |
+| Moving fast, `Confined` + hidden | 912–999 /s | 0 | 110–150 µs |
+| Dragging the window by its title bar | | | 0.6–1.8 ms; 56–60 fps, worst frame 50 ms (crossing monitors) |
+| Resizing by the corner | | 16–21 `Resized` per 0.5 s | **8–15 ms**; 31–40 fps |
+
+- **Capture holds.** With `Locked`, the cursor position stayed fixed
+  while ~1,000 raw movements a second arrived. With `Confined` plus a
+  hidden cursor, winit parks it at the window's centre. The user saw no
+  cursor and couldn't reach the taskbar or the other monitor.
+- **Alt+Tab frees the cursor and stops raw motion** (raw motion is only
+  delivered while the window has focus). Coming back locks it again; the
+  cursor moved for up to ~0.5 s after returning, until the click landed.
+- **Raw motion is cheap; the visible cursor isn't.** About 3 µs of winit
+  time per raw report (three winit events each). The free cursor costs
+  ~300 µs a frame more, although Windows reports it only ~70 times a
+  second. At 8,000 Hz, captured, that is roughly 400 µs a frame at 60 Hz,
+  170 µs at 144 Hz.
+- **Dragging and resizing don't stop the loop.** Windows runs its own
+  message loop meanwhile, but frames kept coming and the animation kept
+  running (the user watched it). Resizing costs a frame rate of 31–40,
+  because each `Resized` reconfigures the surface inside the event:
+  D46's merged resize applies.
+- Moving the window to the 144 Hz monitor ran at 144 fps and back to 60
+  on return. No absolute-device garbage (`big` deltas) from a real mouse.
+- winit allocated 0.0–0.2 times per frame throughout (`Scope::Platform`).
+
+**Still untested:** capture under WSLg (both grab modes return `Ok`;
+wslg#376 says nothing happens), and a mouse faster than 1,000 Hz.
 
 **Decision:**
 - **`Key` covers the whole keyboard** (letters, digits, F1–F12, modifiers,

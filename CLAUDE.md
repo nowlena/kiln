@@ -245,10 +245,15 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
 - WSLg minimize: no resize event, frames slow to ~115 ms, and a program
   can't un-minimize itself.
 
-**Next session: the Phase 6 build** (ROADMAP Phase 6 steps). Hand tests
-still owed, with the user at the machine (they weren't this session): raw
-mouse motion and its cost, cursor capture on Windows and WSLg, and
-dragging/resizing the window by hand on Windows.
+- Hand test on Windows (D47): capture (`Locked`, `Confined`) holds,
+  Alt+Tab frees it and refocus relocks; raw motion only while focused; a
+  1,000 Hz mouse costs ~110–150 µs/frame of winit time captured, ~400 µs
+  with the cursor free; dragging the window keeps frames coming; resizing
+  by hand drops to 31–40 fps (reconfigure inside each `Resized`: D46's
+  merged resize fixes it, measure it again after).
+  Untested: WSLg capture, mice above 1,000 Hz.
+
+**Next session: the Phase 6 build** (ROADMAP Phase 6 steps).
 
 Starting points for the build (learned from the research probe):
 - `crates/runtime/src/lib.rs` and `crates/kiln/src/lib.rs` are stubs.

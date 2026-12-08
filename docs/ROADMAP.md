@@ -359,7 +359,9 @@ Worth a look when the frame budget gets tight.
   surface and renderers are rebuilt (a 180–215 ms hitch).
 - D47: the whole keyboard, the mouse (raw motion while captured, cursor
   movement otherwise; `Locked` capture, `Confined` as the fallback),
-  actions as bits. Hand tests of the mouse are still to do.
+  actions as bits. Hand-tested on Windows: capture holds, Alt+Tab frees
+  it, a 1,000 Hz mouse costs ~0.1 ms a frame captured, and dragging or
+  resizing the window doesn't stop the loop.
 - D48: **gamepads moved to a later phase** (the user's choice). gilrs needs
   `libudev-dev` to build on Linux and adds up to 8 ms of latency on
   Windows; reading Windows.Gaming.Input directly is the likely route.
@@ -378,9 +380,8 @@ Worth a look when the frame budget gets tight.
    and mouse.
 
 **Measure it:** exactly 60 ticks per second at 30, 60 and uncapped frame
-rates; input age (D25); edit-to-run time. With the user at the machine:
-raw mouse motion, cursor capture, and dragging and resizing the window by
-hand (D47).
+rates; input age (D25); edit-to-run time; frame rate while resizing the
+window by hand (31–40 fps before merged resizes, D47).
 
 **Done when:** you can fly through the grid at the same speed at any frame
 rate, and resizing or minimizing the window never crashes.
