@@ -213,12 +213,19 @@ Phase 5 notes worth knowing (D42, D43):
 - Open question (D43): kiln's CPU submit time varies between runs by up to
   2× (about 50 or 110 µs), probably a sleeping core after each GPU wait.
 
-**Next session: Phase 6 research** (ROADMAP.md Phase 6): `dyn Game` cost
+**Next session:** first ask the user what the Actions tab shows for
+4e9daca (the Phase 5 push; CI now runs the GPU timer burst test and the
+four-thread frames test on Windows). Then **Phase 6 research** (ROADMAP.md Phase 6): `dyn Game` cost
 against rebuild time, the fixed-timestep settings and interpolation, a
 gamepad crate (`gilrs`?) and where it lives, the failure policy for lost
 surfaces and devices and minimized windows, raw mouse motion and cursor
 capture on Windows and WSLg. Record D44+ before building. The Phase 6
 sandbox (fly through a grid of cubes) can reuse `Lines3d::cube`.
+
+**Small known issue:** `cargo doc` without `--all-features` fails with
+`-D warnings` on an intra-doc link to `backtraces` in
+`crates/alloc/src/lib.rs` (the module exists only with that feature).
+CI doesn't build docs, so nothing fails; fix it when touching kiln-alloc.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept
