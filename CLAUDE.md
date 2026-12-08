@@ -74,9 +74,10 @@ source of truth.
 **Phase 3 research is done** (`docs/DECISIONS.md` D15–D19). **Next: build
 Phase 3** to those decisions:
 - `kiln-alloc`: `CountingAlloc` over mimalloc v3 (`mimalloc` feature, on by
-  default; off = `System`). Per-thread counter slots (256, recycled at
-  thread exit, slot 0 = atomic overflow), `stats()` snapshot, sampled peak
-  (D15–D17). Forward `realloc` and `alloc_zeroed`.
+  default; off = `System`; the user approved this C dependency).
+  Per-thread counter slots (256, recycled at thread exit, slot 0 = atomic
+  overflow), `stats()` snapshot, sampled peak (D15–D17). Forward `realloc`
+  and `alloc_zeroed`.
 - Optional `backtraces` feature: `backtrace::trace_unsynchronized` into a
   fixed table when armed, names resolved at report time (D18).
 - `kiln-trace`: recycle a dead thread's buffers through its collector slot.
@@ -87,9 +88,6 @@ Phase 3** to those decisions:
   (`mimalloc`, optional `backtrace`).
 
 **Pending decisions:**
-- Confirm with the user before building Phase 3: mimalloc adds a C
-  dependency (D16). It was proposed and not yet answered. The fallback is
-  glibc with the `mimalloc` feature off.
 - Phase 4 picks the renderer: `softbuffer` CPU pixels, `wgpu`, or raw Vulkan
   (D14). The user wants production grade, probably GPU. The dev GPU (RTX
   5070 Ti) is reachable in WSL2 only through D3D12: OpenGL works, but Vulkan

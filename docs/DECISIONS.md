@@ -469,7 +469,8 @@ default.
 built in **3 s**. It needs a C compiler, which Rust on Windows already
 requires through MSVC. Memory use is about 20% above glibc.
 
-**Decision:** `kiln-alloc` wraps mimalloc v3 behind a `mimalloc` feature
+**Decision** (the user approved the C dependency): `kiln-alloc` wraps
+mimalloc v3 behind a `mimalloc` feature
 that is on by default. With the feature off, it wraps `std::alloc::System`,
 so the two can always be compared. **Not measured:** native Windows, where
 the system allocator is typically slower than glibc. Re-measure there when
