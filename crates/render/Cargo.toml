@@ -1,6 +1,6 @@
 [package]
 name = "kiln-render"
-description = "CPU software renderer: 2D drawing and text, 3D triangles, depth buffer, clipping."
+description = "The GPU renderer (wgpu): device, surface, pipelines, batched draw commands, offscreen targets."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

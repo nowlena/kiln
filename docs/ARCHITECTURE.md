@@ -13,12 +13,14 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-alloc` | Counts every heap allocation; optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
 | 1 | `kiln-render` | GPU renderer: device, surface, pipelines, draw commands; offscreen targets for tests (D21, D27) | math, trace | `wgpu`, `bytemuck` |
-| 1 | `kiln-assets` (Phase 11) | Load-time parsing: OBJ models, QOI images, precomputed normals and bounds | math | none |
+| 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
+| 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
+| tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
 | 2 | `kiln-platform` | Window, OS events, the paced frame loop (D24, D25) | input, render, trace | `winit` |
 | 2 | `kiln-debug` | Overlay, flame chart, debug draw | math, render, trace | none |
 | 3 | `kiln-runtime` | Main loop, fixed timestep, `Game` trait | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
-| game | `games/sandbox`, later your first game (Phase 12) | Your games | `kiln` | none |
+| game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
 **The one rule:** a crate may only depend on crates in a lower layer. Cargo
 refuses dependency cycles, so this is partly enforced for you. The rest is
@@ -26,8 +28,9 @@ discipline:
 
 - `kiln-render` does not know winit exists. It owns all of wgpu and takes a
   window only as a raw window handle, so it also renders headless (D27).
-- `kiln-assets` does not know rendering exists. It turns files into plain
-  arrays at load time, so nothing parses or allocates per frame.
+- `kiln-assets` does not know rendering exists, and never parses a source
+  format: the offline baker (`kiln-bake`) has already turned glTF, PNG and
+  the rest into flat arrays, so loading is reading bytes (D32).
 - `kiln-platform` does not know how to draw. It owns the window and the
   frame loop's order, and asks `kiln-render` to acquire and present.
 - `kiln-input` does not know winit exists, so input can be recorded,
@@ -69,7 +72,7 @@ engine design more than anything else, so it is decided up front:
 |---|---|---|
 | Window and event loop | `platform` | nothing |
 | GPU device, surface, pipelines, GPU buffers | `render` (a `Gpu` value the platform creates at startup) | handles (`MeshHandle`, ...) and a command recorder during render |
-| Meshes and textures | an asset store (`Vec`s) | `MeshHandle(u16)` / `TextureHandle(u16)` |
+| Meshes and textures | an asset store (`Vec`s) | handles: an index plus a generation, so a stale handle is detected (Phase 10) |
 | Camera | the game | `&` passed to the renderer each frame |
 | InputState | `runtime` | `&` during update |
 | Debug-draw queue | `runtime` | `&mut` during update and render |
@@ -90,12 +93,16 @@ index or handle, not a reference. `docs/RUST_PRIMER.md` explains why.
   and repeated work is avoided by precomputing, hoisting or incremental
   stepping, never by memoizing into a `HashMap`. See `docs/PERFORMANCE.md` §4.
 - **Every public hot function opens a zone:** `zone!("render::fill_rect");`
-- **Names are `&'static str`** (string literals) for zones, counters and
-  assets. They cost nothing to pass around.
+- **Names are `&'static str`** (string literals) for zones and counters.
+  They cost nothing to pass around. Asset names come from files, so the
+  baker turns them into integer ids (Phase 11).
 - **Errors:** startup code that can fail (creating the window, loading a
-  file) returns `Result`. Per-frame code does not fail. It uses
+  file) returns `Result`. Per-frame game code does not fail: it uses
   `debug_assert!` for "this should never happen" checks, which are removed
-  in release builds.
+  in release builds. The exceptions are things the outside world does
+  mid-frame (a lost surface or GPU device, an asset that fails to reload):
+  the engine handles those by a written policy, decided in Phase 6, and
+  never by panicking.
 - **`unsafe` is fenced.** The workspace denies it. The exceptions, each
   reviewed and commented with `// SAFETY:`, are `kiln-alloc` (an allocator
   is unsafe by nature) and one line in `kiln-trace` that reads the CPU's
@@ -130,17 +137,29 @@ code you change most often (the game) sits at the top. It is the same idea
 as a JavaScript monorepo where changing a shared `utils` package rebuilds
 everything that imports it.
 
-Outside crates (winit, softbuffer, mimalloc) compile once and are then cached until you
-change their version, or until `cargo clean`.
+Outside crates (wgpu, winit, mimalloc) compile once and are then cached until
+you change their version, or until `cargo clean`. A clean build with wgpu
+takes about 45 s; after that, an edit rebuilds in well under a second
+(docs/DECISIONS.md D28).
 
-Ways to keep the edit-compile loop fast:
+Ways the edit-compile loop is kept fast (measured in D28):
 - **`cargo check`** type-checks without building a program. It is much faster
   than `cargo build`. Your editor (rust-analyzer) runs it on every save.
-- **Few dependencies.** Most slow Rust builds come from big dependency trees.
-  Each outside crate needs a measured reason, recorded in
-  `docs/DECISIONS.md`: so far mimalloc (D16) and, behind an off-by-default
-  feature, backtrace (D18). Phase 4 decides the windowing and GPU ones.
+- **The `fast` profile** (`cargo run -p sandbox --profile fast`) for running
+  at full speed day to day. `release` adds a cross-crate optimization pass
+  that costs 6–8 s per edit; keep it for benchmarks and shipping.
+- **Trimmed debug info** in `dev` builds: a third of the size to link.
+- **Few dependencies in the game.** Each outside crate needs a measured
+  reason in `docs/DECISIONS.md`. Asset importers live in the offline baker,
+  so their compile time never reaches a game (D32).
+- **The engine calls the game through `dyn Game`**, and no wgpu or winit
+  type appears in what a game sees, so editing a game recompiles only the
+  game.
+- **Data over code:** shaders and assets reload while the game runs, with
+  no Rust build at all.
+- **Edit-to-run time is measured every phase**, with a budget: 2 s for a
+  game edit, 5 s for an engine edit.
 - **Linking** reruns on every build of the final program. Rust on x86-64
   Linux already uses the fast LLD linker by default.
-- **Later idea (Phase 10+):** hot-reload the game crate as a dynamic library,
-  so game-code changes apply without restarting.
+- **Later:** hot-reload the game crate as a dynamic library, so game-code
+  changes apply without restarting (ROADMAP "Beyond").

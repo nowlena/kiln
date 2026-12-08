@@ -1,5 +1,7 @@
-/// One pixel colour, packed as `0x00RRGGBB`: the format the window takes,
-/// so the framebuffer can be a plain `Vec<u32>` with no conversion.
+/// An 8-bit sRGB colour, packed as `0x00RRGGBB`: compact, for storing and
+/// naming colours. It has no alpha, and lighting maths must not be done on
+/// it directly: Phase 5 adds a linear `f32` RGBA type for that
+/// (docs/DECISIONS.md D14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 #[repr(transparent)]
 pub struct Color(pub u32);

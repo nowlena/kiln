@@ -1,15 +1,18 @@
 # kiln
 
-A 3D game engine built from the ground up in Rust.
-It renders in software: every pixel is computed on the CPU by code written
-here, with no GPU API in between.
+A production-grade 3D game engine built from the ground up in Rust. It
+renders on the GPU through wgpu (Vulkan and DirectX 12).
 
-**Status:** Phases 1–2 of 15 done (`kiln-math`, `kiln-trace`). See [docs/ROADMAP.md](docs/ROADMAP.md).
+**Status:** Phases 1–3 done (`kiln-math`, `kiln-trace`, `kiln-alloc`), and
+the Phase 4 research. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Goals:
 
-- **Fast and lean:** no allocations per frame, data laid out for the cache,
-  tiny dependency list (only `winit` and `softbuffer`).
+- **Fast and lean:** no allocations per frame in kiln's own code, data laid
+  out for the cache, and a short dependency list where each outside crate
+  has a measured reason (wgpu, winit, mimalloc).
+- **Quick to change:** edit-to-run time is measured and budgeted like frame
+  time; assets and shaders reload while the game runs.
 - **Observable from day one:** frame timing, profiling zones, allocation
   counts, an in-game overlay, Perfetto trace export, and deterministic
   record/replay, all built in.
@@ -29,13 +32,18 @@ Goals:
 4. `cargo run -p sandbox --release`: profiles 300 frames of fake work and
    writes `sandbox.pftrace`; open it at <https://ui.perfetto.dev>
 
+`--profile fast` instead of `--release` builds in a fraction of the time
+and runs nearly as fast: use it day to day, and `--release` to measure.
+The compiler version is pinned in `rust-toolchain.toml`; rustup installs it
+on first use.
+
 Builds target the machine's own CPU (`.cargo/config.toml`, decision D2).
 
 The docs:
 
 | Doc | What's in it |
 |---|---|
-| [docs/ROADMAP.md](docs/ROADMAP.md) | The plan, Phase 0 to Phase 15 and beyond, and what's done |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | The plan, phase by phase, and what's done |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Every design decision with its measurements and sources |
 | [docs/RUST_PRIMER.md](docs/RUST_PRIMER.md) | Rust for web developers, plus the borrow-checker fights games hit |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | The crate map, the frame lifecycle, who owns what, build caching |
@@ -52,9 +60,8 @@ crates/
   math/             Vec2/3/4, Mat4, Quat, Aabb, Color, Rng    (Phase 1)
   trace/            frame timing, zones, counters, export     (Phase 2)
   alloc/            counting allocator                        (Phase 3)
-  platform/         window + pixels (winit, softbuffer)       (Phase 4)
-  render/           2D + text (5), 3D triangles (9), clipping (10),
-                    lighting (13), textures (14), threads (15)
+  platform/         window, OS events, frame pacing (winit)   (Phase 4)
+  render/           the GPU renderer (wgpu)                   (Phases 4, 5, 10, 16)
   input/            input state, record/replay                (Phase 6)
   runtime/          main loop, fixed timestep, Game trait     (Phase 6)
   debug/            overlay, flame chart, debug draw          (Phase 7)

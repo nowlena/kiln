@@ -6,7 +6,8 @@ because a rule you understand is one you can tell when to break.
 ## 0. The golden rules
 
 1. **Measure in release.** `cargo run -p sandbox --release`. Debug builds can
-   be 10–50x slower, and their timings point at the wrong problems.
+   be 10–50x slower, and their timings point at the wrong problems. (The
+   `fast` profile is for running day to day, not for recorded numbers.)
 2. **Measure before and after.** Use the overlay or a Perfetto trace. If the
    number didn't move, the "optimization" was only extra complexity.
 3. **Simple first.** Straightforward Rust is already fast. Most slowness
@@ -130,10 +131,14 @@ What the table says:
   `a * b + c` is nearly as fast, so prefer that.
 
 Keep the absolute numbers in view: 50,000 vertices at 0.23 ns is about
-12 µs per frame, under 1% of a 4 ms budget. **Pixels are where the time
-goes** (130,000 of them at 480x270, several times over with overdraw). So the
-compiler flag matters a lot, because it speeds up the pixel loops as well.
-The vertex layout barely matters, so start with the simple `Vec<Vec3>`.
+12 µs per frame, under 1% of a 4 ms budget. On the GPU renderer the
+per-vertex work moves into shaders anyway; the CPU's per-frame loops are
+over *objects* (culling, sorting, filling instance buffers), and the same
+table applies to them.
+
+**These numbers are this machine's.** `native` here means AVX-512. A build
+given to players uses `x86-64-v3` (the middle column), so from Phase 10 on
+benchmarks are recorded for both, and budgets are set against `x86-64-v3`.
 
 **Struct of arrays when a hot loop uses few fields.**
 ```rust
@@ -171,8 +176,9 @@ function like `Vec2::add` in `kiln-math` may not inline into
 by name once at load time, keep the `u16` handle, and index a `Vec` every
 frame.
 
-**Integer math for pixels.** Positions in the world can be `f32`; once you
-are drawing pixels, convert to integers once and stay in integers.
+**Batch what goes to the GPU.** A draw call costs about 0.15 µs of CPU in
+wgpu, and one instanced draw of 10,000 objects costs 14 µs in total
+(docs/DECISIONS.md D21). Fill one instance buffer and draw once.
 
 ## 4. Caching, precomputing and pure functions
 
@@ -218,17 +224,18 @@ of them need no lookup at all, because you already know where the answer is:
 | Kind | When it runs | Examples in kiln |
 |---|---|---|
 | **Compile time** | Never at runtime | `const` tables, `const fn`, and the compiler folding pure code on constants. The 8x8 font is a `const` array |
-| **Load time** | Once per asset | Face/vertex normals, bounding spheres, decoded textures (Phases 10–14) |
-| **Once per frame (hoisting)** | Once, then reused thousands of times | `proj * view`, frustum planes, each mesh's vertices transformed once and shared by its triangles |
-| **Only when changed (dirty flags)** | When an object moves | World matrices of objects (Phase 11) |
-| **Incremental** | Reuse the neighbour's result | Edge functions and depth step by *adding a constant* per pixel instead of being recomputed (Phase 9): the biggest single speedup in a rasterizer |
-| **Small lookup tables** | Tiny domain, constant reuse | 256-entry fog or gamma table indexed by a byte: fits in L1 cache (Phase 13) |
+| **Bake time** | Never at runtime, and not in the game's build either | Mesh optimization, normals, bounds, mipmaps, texture compression, done by `kiln-bake` (D32) |
+| **Load time** | Once per asset | Uploading baked data to the GPU; building lookup tables from it |
+| **Once per frame (hoisting)** | Once, then reused thousands of times | `proj * view`, frustum planes, the sorted instance list |
+| **Only when changed (dirty flags)** | When an object moves | World matrices of objects (Phase 12) |
+| **Incremental** | Reuse the neighbour's result | Stepping a value by *adding a constant* instead of recomputing it; updating a spatial grid only for objects that moved |
+| **Small lookup tables** | Tiny domain, constant reuse | A 256-entry sRGB-to-linear table indexed by a byte: fits in L1 cache |
 
 **What purity really buys in this engine is not memoization. It is:**
 - **Parallelism.** A function that reads shared inputs (`&`) and writes only
   its own output (`&mut` slice) can run on 8 cores at once with no locks, and
   the borrow checker proves it's safe. On this CPU that is up to 8x, far more
-  than memoization can ever give (Phase 15).
+  than memoization can ever give (the job system, Phase 9).
 - **Determinism.** Same inputs, same outputs, which is why record and replay
   works (Phase 8).
 - **Compiler optimization.** In Rust, a `&mut` can't overlap anything else,

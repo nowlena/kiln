@@ -19,8 +19,9 @@ something they can run at the end of each phase.
 3. **Finish a phase properly:** tests (unit, randomized property tests where
    rules apply, an end-to-end test), a `cargo bench` suite with results
    recorded in DECISIONS, docs on every public item, `cargo fmt`, a clean
-   `cargo clippy --workspace --all-targets`, a sandbox demo, and the phase's
-   section in `docs/ROADMAP.md` rewritten as "done".
+   `cargo clippy --workspace --all-targets`, a sandbox demo, the phase's
+   section in `docs/ROADMAP.md` rewritten as "done", and the **edit-to-run
+   time** recorded against its budget (2 s game edit, 5 s engine edit; D28).
 4. **Commit and push straight to `main`** when the user asks: no feature
    branches, no PRs. Detailed commit messages.
 
@@ -28,9 +29,13 @@ something they can run at the end of each phase.
 
 - No `HashMap`/`HashSet` (clippy `disallowed_types`): use handles plus a
   `Vec`, precompute, hoist, or step incrementally (D1).
-- No `f32::sin/cos/tan/sin_cos` (clippy `disallowed_methods`): use
-  `kiln_math::{sin, cos, sin_cos, tan}`, which are bit-identical on every
-  platform (D6).
+- No platform-dependent float functions, `f32` or `f64` (clippy
+  `disallowed_methods`): `sin/cos/tan/sin_cos` come from `kiln_math`
+  (bit-identical everywhere, D6). `atan2`, `acos`, `exp`, `ln`, `powf`,
+  `powi` and the rest are banned until `kiln-math` gains a deterministic
+  version: add it there first (D30). `mul_add` is banned too.
+- CI (`.github/workflows/ci.yml`) fails on any warning, on Linux and
+  Windows. The compiler is pinned in `rust-toolchain.toml` (D29).
 - `unsafe` is denied. The only exceptions: `kiln-alloc` (the allocator)
   and the single `rdtsc` line in `crates/trace/src/clock.rs` (D9). Each
   needs a `// SAFETY:` comment.
@@ -38,6 +43,9 @@ something they can run at the end of each phase.
 - Plain `f32` maths in hot code: no SIMD intrinsics, no `mul_add`, no
   alignment tricks; `.cargo/config.toml` sets `target-cpu=native` (D2, D3).
 - No allocation in per-frame code; reuse buffers via `&mut Vec` + `clear()`.
+- Keep games quick to compile (D28): the engine calls the game as
+  `dyn Game`; no wgpu or winit type in any signature a game sees; asset
+  importers and their libraries live only in the offline baker (D32).
 - Conventions: right-handed, +Y up, camera looks down -Z, column-major
   `Mat4`, reversed depth with an infinite far plane (D5), radians. API names
   follow `glam`.
@@ -45,13 +53,14 @@ something they can run at the end of each phase.
 ## Commands
 
 ```
-cargo test --workspace                          # everything (64 tests)
+cargo test --workspace                          # everything
 cargo test --workspace --all-features           # + the backtraces test
 cargo clippy --workspace --all-targets          # also run with --all-features
 cargo bench -p kiln-math
 cargo bench -p kiln-trace --features enabled
 cargo bench -p kiln-alloc                       # --features backtraces for capture cost
-cargo run -p sandbox --release                  # writes sandbox.pftrace
+cargo run -p sandbox --profile fast             # everyday run: optimized, rebuilds in <1 s (D28)
+cargo run -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
 cargo run -p sandbox --release --features backtraces   # + "who allocated?" report
 ```
 
@@ -83,7 +92,7 @@ enough to rewrite.
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D27)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D32)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -118,11 +127,26 @@ Phase 3 notes worth knowing:
 - D26: **mimalloc v2** everywhere (v3 is slow on Windows; v2 also wins on Linux).
 - D27: `kiln-render` owns wgpu (no winit); `kiln-platform` owns winit.
 
-**Next: Phase 4 build** (ROADMAP.md Phase 4 steps). First items: fix the
-flaky `crates/trace/tests/recording.rs` (zero timing margin; fails 17/30 on
-Windows), switch to mimalloc v2 and re-run D20's benches, then the Windows
-cross-build setup (llvm-mingw lives outside the repo; the research used
-release 20261202).
+**Review of 2026-12-08** (D28–D32), done before the Phase 4 build:
+- D28: `dev` has line-table debug info only; a `fast` profile for everyday
+  runs; edit-to-run time is budgeted and recorded each phase.
+- D29: Rust 1.100.1 pinned; CI on push. **CI has not run yet** (first push
+  will show it); its Windows job uses MSVC, never tried locally.
+- D30: clippy bans every platform-dependent float function.
+- D31: mimalloc v2 is in, benches re-run. Both `recording.rs` flakes fixed
+  (timing margin; scoped threads joined by hand): 100/100 passes.
+- D32: assets are baked offline by `kiln-bake`; outside libraries may live
+  there, never in the game (the user chose this).
+- ROADMAP phases 5–18 were rewritten for a production GPU engine: jobs and
+  a frame arena (9), meshes (10), baker and assets (11), world (12),
+  physics (13), audio (14), first game (15), lighting (16), animation (17),
+  UI (18). Each is an outline; its own research settles the details.
+
+**Next: Phase 4 build** (ROADMAP.md Phase 4 steps). Step 1 is done. Next
+is the Windows cross-build setup (llvm-mingw lives outside the repo; the
+research used release 20261202). Phase 4 must also measure what D28 left
+open: the Windows cross-link's edit-to-run time, and `fast` against
+`release` runtime speed.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

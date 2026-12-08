@@ -1,33 +1,36 @@
-//! # kiln-render (Phases 5, 9, 10, 13–15: CPU software renderer)
+//! # kiln-render (Phases 4, 5, 10, 16: the GPU renderer)
 //!
-//! Draws into a block of pixels you own: a `Vec<u32>`, one `u32` per pixel.
-//! There is no GPU here yet. Writing a rasterizer by hand first teaches what
-//! a GPU does for you, and it runs anywhere (including WSL2).
+//! Owns everything GPU: the device, the window surface, pipelines, GPU
+//! buffers and textures. Built on wgpu (Vulkan and DirectX 12; shaders in
+//! WGSL), decided in docs/DECISIONS.md D21 and D27.
 //!
 //! ## What goes here
-//! - `Framebuffer { width, height, pixels: Vec<u32> }` at a low internal
-//!   resolution (e.g. 480x270). `kiln-platform` scales it up to the window.
-//! - 2D (Phase 5): `clear`, `fill_rect`, `draw_line` (Bresenham), bitmap
-//!   text (an 8x8 font, one `u64` per glyph). Used for the overlay and HUDs.
+//! - `Gpu` (instance, adapter, device, queue) and a window `Surface`:
+//!   configure, resize, acquire, present (Phase 4)
+//! - Offscreen targets, so tests render headless and read pixels back
+//! - 2D commands (Phase 5): batched rects, lines and text, for the overlay
+//!   and HUDs; shaders loaded from files and hot-reloaded
 //! - `Camera` (Phase 6): position, yaw, pitch, `view()`, `proj(aspect)`
-//! - 3D (Phase 9): `DepthBuffer`, triangle rasterization with edge
-//!   functions, backface culling, `draw_mesh`
-//! - Clipping and frustum culling (Phase 10), lighting (13), textures (14),
-//!   multithreaded bands (15)
+//! - Meshes, materials and instances behind handles; culling, sorting and
+//!   batched submission (Phase 10); lighting and shadows (Phase 16)
 //!
-//! Split it into modules as it grows: `framebuffer`, `draw2d`, `text`,
-//! `camera`, `raster`, `clip`.
+//! ## Rules for this crate
+//! - **It never imports winit.** A window arrives as a raw window handle, so
+//!   the renderer also runs with no window at all (D27).
+//! - **No wgpu type appears in the public API.** Games, the overlay and the
+//!   runtime record *commands* and hold *handles*; only this crate talks to
+//!   wgpu. That keeps the renderer replaceable and games quick to compile
+//!   (D28).
+//! - **Batch draws:** instancing, render bundles or indirect draws, never
+//!   one `draw` per object in a loop. A draw call costs about 0.15 µs of CPU
+//!   in wgpu (D21).
+//! - **GPU-side structs are separate `#[repr(C)]` types** turned into bytes
+//!   with `bytemuck`; kiln-math's types stay as they are (D14, D27).
+//! - **Lighting maths is linear `f32`**, converted to sRGB once, by the
+//!   surface format (D14).
+//! - kiln's own code allocates nothing per frame; wgpu's own allocations run
+//!   inside a separately counted scope (D22).
+//! - One `zone!` per public function, so the flame chart shows rendering
+//!   costs.
 //!
-//! ## Performance rules for this crate
-//! - Clip once, before the loop. Never bounds-check per pixel.
-//! - Transform each vertex once per frame, then index into the results.
-//! - Step edge functions, depth and colour incrementally (add a constant
-//!   per pixel) instead of recomputing them.
-//! - Work row by row: take a row as a slice, then `.fill()` or
-//!   `.copy_from_slice()` it. These compile to memset/memcpy.
-//! - The framebuffer, depth buffer and vertex scratch buffers are allocated
-//!   once and reused every frame.
-//! - One `zone!` per public draw function, so the flame chart shows
-//!   rendering costs.
-//!
-//! Start with `docs/ROADMAP.md`, Phase 5.
+//! Start with `docs/ROADMAP.md`, Phase 4.

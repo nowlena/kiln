@@ -968,3 +968,202 @@ WSL.
   crate). kiln's maths types stay as they are (D14).
 - `softbuffer` is dropped. A CPU reference renderer for golden-image tests
   (D14) can come back later as its own crate.
+
+---
+
+## D28. Build profiles: trimmed debug info, and a `fast` profile for everyday runs
+
+*2026-12-08, review before the Phase 4 build.*
+
+**Question:** kiln is about to link wgpu and winit (123 crates, D21). What
+does one edit cost, from saving a file to a runnable program?
+
+**Evidence:** a scratch workspace shaped like kiln: an "engine" crate using
+wgpu 31 (kiln's features) and winit 0.30.13, and a "game" crate that calls
+it. Linux target, 8 threads, best of 3 rebuilds after changing one line.
+
+| Profile | Clean build | Rebuild after a game edit | After an engine edit | Program size |
+|---|---|---|---|---|
+| `dev` as it was (`opt-level = 1`, full debug info) | 45 s | 0.35 s | 0.46 s | 193 MB |
+| **`dev` with `debug = "line-tables-only"`** | 36 s | **0.25 s** | **0.33 s** | 59 MB |
+| `dev` with no debug info | 33 s | 0.21 s | 0.29 s | 9 MB |
+| **`fast`: release without LTO, 16 codegen units, incremental** | 25 s | **0.23 s** | **0.30 s** | 55 MB |
+| `release` (thin LTO, 1 codegen unit) | not timed | 6.6 s | 8.0 s | 23 MB |
+
+The scratch crates are a few lines each, so these rebuilds are almost all
+link time: they are the floor, and real code adds compile time on top.
+**Not measured:** the Windows cross-link (llvm-mingw's lld), and how much
+slower `fast` code runs than `release` code. Measure both in the Phase 4
+build, on the sandbox.
+
+**Decision:**
+- **`dev` keeps file and line numbers only** (`debug = "line-tables-only"`).
+  Panics, backtraces, "who allocated?" (D18) and profilers still name the
+  line. A debugger can't show local variables; turn full debug info back on
+  for a debugging session if one is ever needed.
+- **A `fast` profile** (`cargo run -p sandbox --profile fast`): fully
+  optimized, but each crate compiled on its own and incrementally. It is the
+  everyday "run it at full speed" build.
+- **`release` is unchanged** and remains the only profile benchmarks are
+  recorded from, and the one to ship.
+- **Edit-to-run time is a benchmark.** From Phase 4 on, each phase records
+  the sandbox's rebuild time after a game edit and after an engine edit, in
+  `dev` and `fast`, on both targets. Budget: under 2 s for a game edit,
+  under 5 s for an engine edit. A phase that breaks the budget researches
+  why before it is called done.
+- **Rules that keep it fast as the engine grows** (each to be measured when
+  its phase arrives):
+  - the engine calls the game through `dyn Game`, not `run<G: Game>`, so
+    the engine's loop isn't recompiled inside the game crate on every game
+    edit (Phase 6);
+  - no wgpu or winit type appears in a signature a game sees;
+  - shaders and assets load at runtime and hot-reload, so changing one
+    needs no Rust build at all;
+  - asset importers and their libraries live in the offline baker, never in
+    the game (D32);
+  - a crate's integration tests share one test program where they can:
+    every extra test program is another link against wgpu.
+
+---
+
+## D29. One pinned compiler, and CI
+
+*2026-12-08, review before the Phase 4 build.*
+
+**Problem:**
+- The lints are warnings and nothing failed a build on them: the rules in
+  CLAUDE.md held only because every session ran clippy by hand.
+- D15 depends on standard-library internals "checked for Rust 1.100", and
+  every benchmark in this file was measured with 1.100. Nothing stopped a
+  different compiler being used.
+- The Windows results (D23) came from one manual run.
+
+**Decision:**
+- `rust-toolchain.toml` pins **Rust 1.100.1** with rustfmt and clippy.
+  Upgrading is a deliberate change: bump it, re-run tests and benches,
+  re-check D15's assumption, note it here.
+- `.github/workflows/ci.yml` runs on every push to `main`:
+  - Linux: `cargo fmt --check`, clippy with and without all features with
+    **warnings as errors**, the tests both ways, and `cargo doc` with
+    warnings as errors;
+  - Windows: the tests with all features, on GitHub's MSVC toolchain. That
+    also exercises mimalloc built by MSVC, which D26 never ran.
+- **Not verified yet:** the workflow itself has not run (it runs on the
+  first push). GitHub's machines are shared, so the timing-based tests may
+  need wider margins there.
+- **Later:** run Miri (Rust's undefined-behaviour checker; it needs a nightly
+  compiler) over `kiln-alloc` with the system allocator, to check its
+  `unsafe` code; add `cargo-deny` (licence and security-advisory checks)
+  when kiln's licence is chosen.
+
+**Found while setting it up:**
+- `cargo doc` without `--all-features` fails on a link to the `backtraces`
+  module in `kiln-alloc`'s docs. CI documents with all features.
+- **A second flake in `crates/trace/tests/recording.rs`**, separate from
+  D23's: the test failed 5 runs in 40 on Linux. `std::thread::scope`
+  returns when its threads' closures return, which can be before a thread
+  has finished exiting, and kiln-trace flushes a thread's zones (and frees
+  its slot) on exit. So a worker's zone sometimes landed in the next frame,
+  or its slot wasn't free yet for the next worker. The tracer is right; the
+  test now joins its threads by hand, and `flush_thread`'s docs say not to
+  rely on the exit flush for frame placement. With D23's 1% timing
+  tolerance added too: **100 passes in 100 runs**.
+
+---
+
+## D30. Determinism: ban every platform-dependent float function, not four
+
+*2026-12-08, review before the Phase 4 build.* Extends D6.
+
+**Problem:** D6 banned `f32::sin`, `cos`, `tan` and `sin_cos`. But std
+documents *every* transcendental function as having "unspecified precision"
+that can differ between platforms and compiler versions: `asin`, `acos`,
+`atan`, `atan2`, the hyperbolics, `exp`, `exp2`, `exp_m1`, `ln`, `ln_1p`,
+`log`, `log2`, `log10`, `powf`, `powi`, `cbrt` and `hypot`. One `atan2` in a
+camera or `powf` in a damping curve would have broken cross-machine replays
+with no warning. The `f64` versions were never banned at all.
+
+**Decision:**
+- `clippy.toml` bans all of them, for `f32` and `f64`. `+ - * /` and `sqrt`
+  are exact under IEEE 754 and stay allowed.
+- When code needs one, **add a deterministic version to `kiln-math` first**,
+  the way D6 did (polynomial, branch-free, golden-hash test, benchmark
+  against std). Likely first: `atan2` and `acos` (cameras, animation) and
+  `exp`/`powf` (smoothing, audio curves, colour).
+- `f32::mul_add` and `f64::mul_add` are banned as well: they *are*
+  deterministic, but a 25× slow library call without FMA (D3). The rule was
+  in CLAUDE.md; now clippy enforces it.
+- Code that never feeds the simulation can opt out per item with
+  `#[allow(clippy::disallowed_methods, reason = "...")]`. Today that is one
+  test and one benchmark, both comparing kiln's trig against std.
+- Phase 8's old note that cross-machine drift is "fine" is gone: bit-exact
+  replays across machines are the goal.
+
+**Source:** the "Platform-specific precision" notes on each function at
+<https://doc.rust-lang.org/std/primitive.f32.html>.
+
+---
+
+## D31. mimalloc v2 is in; Phase 3 benchmarks re-run
+
+*2026-12-08.* Carries out D26; replaces D20's first table.
+
+`kiln-alloc` now turns on the mimalloc crate's `v2` feature.
+`cargo bench -p kiln-alloc`, Linux, two runs, ns per operation:
+
+| Operation | glibc | mimalloc v2 | **`CountingAlloc`** over v2 | D20 (over v3) |
+|---|---|---|---|---|
+| 64-byte alloc + free pair, 1 thread | 3.81–3.83 | 3.83–3.87 | **4.48–4.53** (+0.65) | 2.90 |
+| Same, 8 threads at once (slowest thread) | 4.45–4.55 | 4.37–4.75 | **5.03–5.14** | 3.73 |
+| Random sizes 8–1024 B, 4,096 live (free + alloc) | 12.6–12.8 | 5.39–5.45 | **6.36–6.55** | 9.45 |
+
+| Reading or capturing | Cost |
+|---|---|
+| `stats()` | 0.16 µs |
+| `thread_stats()` | 0.8 ns |
+| `backtraces` compiled in, disarmed | +0.0 ns |
+| `backtraces` armed, per allocation | 0.67 µs |
+
+As D26 predicted: the tiny alloc + free pair is 1.6 ns slower than on v3
+(now level with glibc), and realistic mixed-size churn is **a third
+faster** (6.4 vs 9.5 ns). Counting still costs about 0.65 ns per pair. The
+sandbox still makes 0 allocations per frame after frame 0 (which makes 11
+while it sets up).
+
+---
+
+## D32. Assets are baked offline; outside libraries may live in the baker
+
+*2026-12-08, decided by the user.*
+
+**Question:** a production engine reads glTF models, PNG and JPEG images,
+GPU-compressed textures, fonts and audio. The old roadmap hand-wrote an OBJ
+and a QOI parser inside the engine and loaded source files at startup.
+
+**Options put to the user:**
+1. **An offline baker.** A separate tool, `kiln-bake`, turns source files
+   into kiln's own flat binary format. The tool may use outside libraries;
+   the game links none of them.
+2. From scratch everywhere: kiln hand-writes every parser and decoder.
+3. Outside libraries linked into the game, parsing source files at load.
+
+**Decision: option 1.**
+- **The game reads only kiln's baked format:** arrays laid out exactly as
+  the engine (and the GPU) wants them, so loading is reading bytes, not
+  parsing. This is a web bundler step: source files in, optimized bundles
+  out, and the browser never sees the source.
+- **The runtime stays from scratch.** Its outside crates remain the ones
+  already decided (wgpu, winit, bytemuck, mimalloc) plus an audio device
+  crate when audio arrives.
+- **The baker may depend on libraries** (a glTF reader, image decoders, a
+  texture compressor, a font rasterizer). Each still gets a measured reason
+  here, but its compile time and size never reach a game.
+- **Work that can be done once is done at bake time:** vertex-cache
+  optimization, normals and tangents, bounds, mipmaps, texture compression,
+  shader validation.
+- **Hot reload:** in development the baker watches the source folder and
+  re-bakes on change; the running game swaps the asset in behind its
+  handle.
+- **To research in the assets phase:** the baked format's layout and
+  versioning, which libraries, compressed-texture formats (BC7 on desktop),
+  and bake times.
