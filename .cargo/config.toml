@@ -1,0 +1,15 @@
+# Settings Cargo applies to every build in this workspace.
+
+[build]
+# Compile for THIS machine's CPU, using every instruction it has (AVX2, FMA,
+# AVX-512 on a Ryzen 9800X3D). Measured on Phase 1 point transforms (see
+# docs/PERFORMANCE.md §3): 3.5x faster than the default target with no code
+# changes, because the compiler can process 8-16 floats per instruction.
+#
+# Trade-off: the program may crash with "illegal instruction" on an older
+# CPU. That's fine while kiln only runs here. To give a build to someone
+# else, use `-C target-cpu=x86-64-v3` (AVX2 + FMA, supported by nearly all
+# desktop PCs from the last decade) instead of `native`.
+#
+# Note: a RUSTFLAGS environment variable replaces this setting entirely.
+rustflags = ["-C", "target-cpu=native"]

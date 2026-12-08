@@ -8,6 +8,9 @@
 #   cargo test --workspace       run every crate's tests
 #   cargo clippy --workspace     lint for bugs and slow code
 #   cargo doc --open             browse the docs, including each crate's plan
+#
+# .cargo/config.toml compiles everything for this machine's CPU
+# (target-cpu=native). See docs/PERFORMANCE.md §3 for why.
 
 [workspace]
 resolver = "3"

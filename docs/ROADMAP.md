@@ -115,6 +115,15 @@ as OpenGL and most tutorials:
   depth 0 and the far plane at 1 (the Vulkan/Direct3D convention, simplest
   for a depth buffer you write yourself).
 
+**Decided by measurement** (benchmarks in `docs/PERFORMANCE.md` §3):
+- `Vec3` is three plain `f32`s, 12 bytes. No 16-byte padded variant: it was
+  no faster.
+- No hand-written SIMD and no `unsafe` in `kiln-math`. Write plain, simple
+  arithmetic. `.cargo/config.toml` already makes the compiler target this
+  CPU, and its auto-vectorized code beat hand-written SSE.
+- No `#[repr(align(16))]` or other layout tricks unless a benchmark says so.
+- Write `a * b + c`, not `f32::mul_add`.
+
 **Steps:**
 1. Make `crates/math/src/vec3.rs` with
    ```rust
@@ -169,6 +178,10 @@ as OpenGL and most tutorials:
 - Write your first benchmark in the sandbox: transform 1,000,000 points by
   one `Mat4` in release, with `std::hint::black_box` around the inputs so the
   compiler can't skip the work. Expect around 1 ns per point.
+- Rerun the point-transform benchmark with struct-of-arrays input (three
+  `Vec<f32>`: all the x's, all the y's, all the z's) and compare. Then build
+  once with `RUSTFLAGS="-C target-cpu=x86-64"` (the generic default) to see
+  what `.cargo/config.toml` is doing for you.
 - Then redo the caching experiment from `docs/PERFORMANCE.md` section 4 with
   your own `Mat4`: memoize the transform in a `HashMap` and see it get
   *slower*. This is a throwaway experiment in the sandbox, to see for
@@ -833,7 +846,7 @@ Each is a new crate, or a module inside an existing one.
 | Feature | Crate | What you'll learn | External help |
 |---|---|---|---|
 | Collision and physics | `kiln-physics` | Ray casts, sphere sweeps, a spatial grid to avoid testing everything against everything | none |
-| SIMD rasterizer | `kiln-render` | Test 4–8 pixels per instruction with `std::arch` | none |
+| SIMD rasterizer | `kiln-render` | Test 8–16 pixels per instruction. First write the pixel loop so the compiler auto-vectorizes it (safe). Only if that's measured short, use `std::arch` intrinsics: they need one `unsafe` entry point, fenced in one module with `// SAFETY:` comments (`std::simd` is still nightly-only as of Rust 1.100) | none |
 | Shadows | `kiln-render` | Render depth from the light, then test against it (shadow maps) | none |
 | Mipmaps and bilinear filtering | `kiln-render` | Smaller, pre-blurred copies of textures to stop distant shimmer | none |
 | Skeletal animation | `kiln-anim` | Bones, skinning, blending between animations | none |

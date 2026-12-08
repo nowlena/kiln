@@ -99,6 +99,42 @@ memory. Looping over it front to back lets the CPU prefetch. Following
 pointers (a `Vec<Box<T>>`, linked lists, trees of `Rc`) jumps around memory
 and misses cache.
 
+**Let the compiler use your whole CPU.** By default Rust builds for a
+generic x86-64 CPU from about 2003, which has only 128-bit SIMD and no fused
+multiply-add. `.cargo/config.toml` tells it to target this machine instead
+(`target-cpu=native`). Then the compiler can **auto-vectorize** plain loops:
+it rewrites them to process 8–16 floats per instruction, with no change to
+your code and no `unsafe`.
+
+Measured on this machine (Ryzen 7 9800X3D), transforming 10,000 points by a
+`Mat4` (ns per point, lower is better):
+
+| Layout | default target | `x86-64-v3` (AVX2) | `native` (AVX-512) |
+|---|---|---|---|
+| `Vec3` (12 bytes), plain code | 0.82 | 0.51 | 0.23 |
+| `Vec3A` (padded to 16 bytes), plain code | 0.81 | 0.58 | 0.24 |
+| `Vec3A`, hand-written SSE (`unsafe`) | 0.61 | 0.34 | 0.33 |
+| Struct of arrays (`x[]`, `y[]`, `z[]`), plain code | 0.39 | 0.21 | **0.13** |
+| `Vec3`, using `f32::mul_add` | **20.4** | 0.41 | 0.22 |
+
+What the table says:
+- **The compiler flag beats every layout change.** Same code, 3.5x faster.
+- **Padding `Vec3` to 16 bytes buys nothing** in plain code. Some libraries
+  (glam's `Vec3A`) do it for hand-written SIMD. Kiln's `Vec3` stays 12 bytes.
+- **Hand-written SIMD lost** to plain code under `native`: the compiler's
+  auto-vectorized code was better. It also needs `unsafe`.
+- **Struct of arrays is fastest under every flag**, about 2x, because the
+  compiler can process 8 or 16 points at once instead of one.
+- **`f32::mul_add` is a trap without FMA hardware enabled:** it becomes a
+  slow library call (25x slower). With `native` it's fine, but plain
+  `a * b + c` is nearly as fast, so prefer that.
+
+Keep the absolute numbers in view: 50,000 vertices at 0.23 ns is about
+12 µs per frame, under 1% of a 4 ms budget. **Pixels are where the time
+goes** (130,000 of them at 480x270, several times over with overdraw). So the
+compiler flag matters a lot, because it speeds up the pixel loops as well.
+The vertex layout barely matters, so start with the simple `Vec<Vec3>`.
+
 **Struct of arrays when a hot loop uses few fields.**
 ```rust
 // Array of structs: a physics loop touching only pos/vel still drags
@@ -229,6 +265,8 @@ does for free: they compile to the same loop you'd write by hand.
 | `unsafe` to "make it faster" | Measure first; usually slices or iterators get the same speed safely |
 | Collecting into a new `Vec` per frame | `_into(&mut Vec)` with `.clear()` |
 | Optimizing code that isn't in a hot zone | Leave it simple |
+| `f32::mul_add` for speed | Plain `a * b + c`. `mul_add` is only fast when FMA is enabled (`.cargo/config.toml`) |
+| Hand-written SIMD intrinsics | Plain loops over slices with `target-cpu=native`: the compiler vectorizes them, safely |
 | Memoizing cheap maths in a `HashMap` | Recompute it; hoist it out of the loop; or step it incrementally |
 | Recomputing per-vertex what is fixed per frame or per asset | Compute once at that level and reuse (§4) |
 

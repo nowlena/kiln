@@ -26,6 +26,9 @@
 //! - `#[inline]` on small functions, so other crates can inline them
 //! - No heap allocation, ever. No dependencies.
 //! - Size assertions: `Vec3` 12 bytes, `Vec4` 16, `Mat4` 64.
+//! - Plain `f32` arithmetic only: no SIMD intrinsics, no `mul_add`, no
+//!   alignment attributes. The compiler auto-vectorizes for this CPU (see
+//!   `.cargo/config.toml` and docs/PERFORMANCE.md §3, where this was measured).
 //! - Float tests compare with a tolerance, never `==`.
 //!
 //! Start with `docs/ROADMAP.md`, Phase 1.
