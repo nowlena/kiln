@@ -10,11 +10,11 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 |---|---|---|---|---|
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
-| 0 | `kiln-alloc` | Counts every heap allocation; optional "who allocated?" stacks | nothing | `mimalloc` (default feature), `backtrace` (optional) |
+| 0 | `kiln-alloc` | Counts every heap allocation; optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
-| 1 | `kiln-render` | CPU rasterizer: 2D shapes and text, 3D triangles, depth buffer, camera, clipping | math, trace | none |
+| 1 | `kiln-render` | GPU renderer: device, surface, pipelines, draw commands; offscreen targets for tests (D21, D27) | math, trace | `wgpu`, `bytemuck` |
 | 1 | `kiln-assets` (Phase 11) | Load-time parsing: OBJ models, QOI images, precomputed normals and bounds | math | none |
-| 2 | `kiln-platform` | Window, OS events, presenting pixels | input, trace | `winit`, `softbuffer` |
+| 2 | `kiln-platform` | Window, OS events, the paced frame loop (D24, D25) | input, render, trace | `winit` |
 | 2 | `kiln-debug` | Overlay, flame chart, debug draw | math, render, trace | none |
 | 3 | `kiln-runtime` | Main loop, fixed timestep, `Game` trait | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
@@ -24,34 +24,35 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 refuses dependency cycles, so this is partly enforced for you. The rest is
 discipline:
 
-- `kiln-render` does not know windows exist. It fills a `Vec<u32>` (colour)
-  and a `Vec<f32>` (depth).
+- `kiln-render` does not know winit exists. It owns all of wgpu and takes a
+  window only as a raw window handle, so it also renders headless (D27).
 - `kiln-assets` does not know rendering exists. It turns files into plain
   arrays at load time, so nothing parses or allocates per frame.
-- `kiln-platform` does not know how to draw. It copies pixels to the screen.
+- `kiln-platform` does not know how to draw. It owns the window and the
+  frame loop's order, and asks `kiln-render` to acquire and present.
 - `kiln-input` does not know winit exists, so input can be recorded,
   replayed and tested with no window.
 - Only `kiln-platform` touches OS or windowing crates.
-- The renderer may move to the GPU (decided in Phase 4, docs/DECISIONS.md
-  D14). Keep that change inside `kiln-render` and `kiln-platform`: game,
-  debug and runtime code submit drawing as **commands** (meshes, lines,
-  rects, text), never by writing pixels, so they work with either renderer.
+- The renderer is the GPU (docs/DECISIONS.md D21). Game, debug and runtime
+  code submit drawing as **commands** (meshes, lines, rects, text) and never
+  touch wgpu, so the renderer can change without touching them.
 
 ## What happens in one frame
 
 ```
+platform   (screen buffer already acquired at the end of the last frame, D25)
 platform   OS events ─────────────► InputState (keys down / pressed / released)
 runtime    measure frame time, add it to the accumulator
 runtime    while accumulator >= 1/60 s:            zone "update"
                game.update(&mut ctx)                 (fixed step, deterministic)
                record input (if recording), clear pressed/released
 runtime    game.render(&mut ctx)                   zone "render"
-render         frustum-cull objects (bounding spheres)    "render::cull"
-render         transform each mesh's vertices once        "render::transform"
-render         backface-cull, clip to the frustum         "render::clip"
-render         rasterize triangles, depth-test, shade     "render::raster"
-debug      draw overlay + debug-draw queue         zone "debug_overlay"
-platform   upscale framebuffer → window, present   zone "present"
+render         cull, then record draw commands     "render::encode"
+render         (batched: instancing, bundles, indirect; D21)
+debug      overlay + debug-draw queue → commands   zone "debug_overlay"
+render     submit the command buffer to the GPU    zone "render::submit"
+platform   present, then acquire the next buffer   zones "platform::present", "platform::acquire"
+                                                   (the vsync wait happens here, between frames)
 runtime    push alloc counts as counters; trace.end_frame()
 ```
 
@@ -66,8 +67,8 @@ engine design more than anything else, so it is decided up front:
 
 | Data | Owner | Others get |
 |---|---|---|
-| Window and surface | `platform` | nothing |
-| Framebuffer and depth buffer | `runtime` | `&mut` during render, `&` (colour only) during present |
+| Window and event loop | `platform` | nothing |
+| GPU device, surface, pipelines, GPU buffers | `render` (a `Gpu` value the platform creates at startup) | handles (`MeshHandle`, ...) and a command recorder during render |
 | Meshes and textures | an asset store (`Vec`s) | `MeshHandle(u16)` / `TextureHandle(u16)` |
 | Camera | the game | `&` passed to the renderer each frame |
 | InputState | `runtime` | `&` during update |

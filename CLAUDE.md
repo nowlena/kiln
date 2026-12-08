@@ -61,10 +61,29 @@ the `linux-amd64.zip` asset of the latest release at
 scratchpad, then run SQL against the trace (`select ... from slice`). An
 earlier session's scratchpad copy won't exist any more.
 
+**Windows builds (until Phase 4 adds a setup script and `.cargo` config):**
+the research setup, none of it in the repo yet:
+1. `rustup target add x86_64-pc-windows-gnullvm`.
+2. Download llvm-mingw (release 20261202, the
+   `llvm-mingw-<ver>-ucrt-ubuntu-22.04-x86_64.tar.xz` asset from
+   <https://github.com/mstorsjo/llvm-mingw/releases>; no `gh` CLI here, use
+   the GitHub API with curl) and extract it.
+3. Build with these set: `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=<llvm-mingw>/bin/x86_64-w64-mingw32-clang`,
+   `CC_x86_64_pc_windows_gnullvm=<same clang>`, `AR_x86_64_pc_windows_gnullvm=<llvm-mingw>/bin/llvm-ar`
+   (mimalloc is C), and `CARGO_TARGET_DIR` in the scratchpad.
+4. Run the `.exe` directly from WSL (interop). Pass environment variables
+   with `WSLENV=NAME`, and strip `\\r` from the output.
+5. In this cargo version, test executables land under
+   `target/<triple>/debug/build/<crate>/<hash>/out/`, not `deps/`.
+
+The Phase 4 benchmark programs (wgpu/ash draws, windowed present, allocator)
+were scratch code and are gone; DECISIONS D21–D26 describe each one well
+enough to rewrite.
+
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D20)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D27)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -72,7 +91,7 @@ earlier session's scratchpad copy won't exist any more.
 ## Status and next step
 
 **Done:** Phase 1 `kiln-math`, Phase 2 `kiln-trace`, Phase 3 `kiln-alloc`
-(D15–D20). ROADMAP.md is the source of truth.
+(D15–D20), **Phase 4 research (D21–D27)**. ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -81,29 +100,34 @@ Phase 3 notes worth knowing:
 - `games/sandbox` is a library (the frame loop) plus `main.rs`, so
   `tests/zero_alloc.rs` runs the real loop. Keep frame code in `lib.rs`.
 
-**Next: Phase 4 research** (renderer and windowing, see below and D14).
-Research and benchmark first, record D21+, then build. The Phase 4 section
-of ROADMAP.md was written for the CPU-pixels path before D14; rewrite it
-once the renderer is chosen. Questions the research should settle:
-- **Renderer:** `wgpu` vs raw Vulkan (`ash`) vs `softbuffer`. Weigh frame
-  and present cost, dependency weight and clean build time (kiln has only
-  mimalloc and backtrace so far), API stability, and the D14 constraints
-  (`repr(C)` GPU structs, linear-light maths, an `*Srgb` surface).
-- **Where GPU work runs:** WSL2 (OpenGL over D3D12 only; Vulkan falls back
-  to llvmpipe on the CPU) vs native Windows builds (cross-compiling from
-  WSL, or building on Windows). Measure what each actually reaches.
-- **Windowing:** the current `winit` version and its event-loop model;
-  present modes and frame pacing (vsync, latency).
-- **Allocator on Windows:** re-measure mimalloc against the Windows system
-  allocator once native builds exist (D16 left this open).
-- Keep the zero-allocations-per-frame test passing once the window loop
-  exists (D19).
+**Phase 4 research decided** (details and numbers in DECISIONS):
+- D21: **wgpu 31** (Vulkan + DX12, WGSL). Raw Vulkan (ash) submits draws
+  5–8× cheaper but is all `unsafe`; the rule instead is *batch draws*
+  (instancing, bundles, indirect).
+- D22: wgpu allocates 36–104 times per frame (steady). kiln's code stays at 0;
+  wgpu calls go in a separately counted `kiln-alloc` scope.
+- D23: build in WSL2, **run GPU work as native Windows `.exe`s**
+  (`x86_64-pc-windows-gnullvm` + llvm-mingw, no root, no MS licence; runs via
+  WSL interop). WSL2 OpenGL reaches the RTX only with
+  `GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA` and has no
+  vsync (RDP): never time anything there. **Smart App Control must stay off**
+  on Windows (it blocks fresh unsigned builds; the user turned it off).
+- D24: winit 0.30.13, `ApplicationHandler`, `Poll`, render in `RedrawRequested`.
+- D25: `Fifo` + **acquire the next surface texture right after presenting**
+  (input age 16.6 ms → <0.4 ms). Max frame latency 2.
+- D26: **mimalloc v2** everywhere (v3 is slow on Windows; v2 also wins on Linux).
+- D27: `kiln-render` owns wgpu (no winit); `kiln-platform` owns winit.
+
+**Next: Phase 4 build** (ROADMAP.md Phase 4 steps). First items: fix the
+flaky `crates/trace/tests/recording.rs` (zero timing margin; fails 17/30 on
+Windows), switch to mimalloc v2 and re-run D20's benches, then the Windows
+cross-build setup (llvm-mingw lives outside the repo; the research used
+release 20261202).
 
 **Pending decisions:**
-- Phase 4 picks the renderer: `softbuffer` CPU pixels, `wgpu`, or raw Vulkan
-  (D14). The user wants production grade, probably GPU. The dev GPU (RTX
-  5070 Ti) is reachable in WSL2 only through D3D12: OpenGL works, but Vulkan
-  falls back to the CPU. Native Windows builds may be needed for GPU work.
+- The **MSVC target** (`cargo-xwin`, which needs the user to accept
+  Microsoft's CRT/SDK licence) is only needed for wgpu's `static-dxc`
+  (Shader Model 6 on DX12). Ask when a feature needs it (D23).
 - A license, if kiln goes public. The Rust norm is MIT OR Apache-2.0. Ask
   the user; crates stay `publish = false` until then.
 - Re-enable the `unused_dependencies` lint at Phase 7 (see root

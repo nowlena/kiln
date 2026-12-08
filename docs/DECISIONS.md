@@ -345,7 +345,8 @@ zero cost.
 
 ## D14. Rendering direction: production-grade, probably GPU
 
-*2026-12-07, after Phase 2.*
+*2026-12-07, after Phase 2.* **Settled by D21 (wgpu); the WSL2 OpenGL note
+below is corrected by D23** (OpenGL there runs on the CPU by default).
 
 **Change of goal:** kiln should become a production-grade engine, which in
 practice means GPU rendering. The software-rasterizer phases (9–15) are on
@@ -443,7 +444,8 @@ make allocation **100× slower**. One shared atomic is enough to cost 40×.
 
 ## D16. Base allocator: mimalloc v3
 
-*Phase 3 research.*
+*Phase 3 research.* **Revised by D26:** v3 measured slow on Windows, so
+kiln now uses mimalloc v2 everywhere.
 
 **Evidence:** no counting, best of 15 runs. Per-operation times in ns.
 
@@ -546,7 +548,8 @@ backtrace), Tracy's callstack allocation events (depth capped at 62),
 
 ## D19. Zero allocations per frame: persistent worker threads
 
-*Phase 3 research.*
+*Phase 3 research.* **Amended by D22:** wgpu's own per-frame allocations
+are counted separately; kiln's code stays at zero.
 
 **Evidence:** the sandbox's frame loop, run with the counting allocator and
 the "who allocated?" capture (D18):
@@ -642,3 +645,326 @@ it fail with the frame number and counts. kiln-trace's buffer recycling
   exact when nothing else runs: the libtest harness runs tests on several
   threads. Unit tests use `thread_stats()`, which no other thread touches;
   the end-to-end tests are plain programs.
+
+---
+
+## D21. Renderer: wgpu (Vulkan and DirectX 12), not raw Vulkan or softbuffer
+
+*2026-12-08, Phase 4 research.* Settles D14.
+
+**Evidence 1: CPU cost of one frame of 10,000 small triangles.** Offscreen
+1920x1080 target, RTX 5070 Ti (driver 621.40), native Windows build, p50 of
+300 frames, two runs each. "CPU" is recording plus submitting; the GPU
+finishes each frame in under 0.2 ms, so the CPU is the limit.
+
+| Way of drawing | wgpu 31, Vulkan | wgpu 31, DX12 | Raw Vulkan (`ash`) |
+|---|---|---|---|
+| One draw per triangle (dynamic uniform offset) | 1.12–1.31 ms (0.11–0.13 µs/draw) | 1.76–1.87 ms (0.18–0.19 µs/draw) | **0.22 ms (0.022 µs/draw)** |
+| The same draws prerecorded (render bundle) | 0.29 ms | 0.25 ms | (no equivalent measured) |
+| One instanced draw of all 10,000 | 14 µs | 18 µs | **9 µs** |
+| Rust heap allocations per frame | 43–80 | 36–73 | **0** |
+
+On WSL2's CPU Vulkan (llvmpipe), 1,000 draws: wgpu 0.24 µs/draw, ash
+0.12 µs/draw. So **raw Vulkan submits draws 5–8× cheaper than wgpu**, and
+allocates nothing.
+
+**Evidence 2: build weight.** Clean builds, 8 threads, a program that only
+links winit plus the renderer:
+
+| Renderer | Crates (Linux / Windows) | Dev build | Release build | Windows release |
+|---|---|---|---|---|
+| winit alone | 75 / 15 | 19 s | 18 s | 5 s |
+| `softbuffer` 0.4.8 | 86 / 18 | 23 s | 16 s | 5 s |
+| `ash` 0.38 | 77 / 19 | 21 s | 18 s | 7 s |
+| `wgpu` 31, kiln's features | 123 / 87 | 40 s | 25 s | 26 s |
+| `wgpu` 31, all default features | 125 / 94 | 43 s | 26 s | 27 s |
+
+**Why wgpu despite the per-draw gap:**
+- **`unsafe` is denied in kiln.** Every Vulkan call through ash is `unsafe`,
+  and mistakes in GPU synchronisation or memory are undefined behaviour or
+  a lost device, not a panic. A raw Vulkan renderer means thousands of lines
+  of `unsafe`. wgpu is a safe API: misuse is a validation error.
+- **The gap only exists per draw call, and modern renderers don't issue one
+  draw per object.** Instancing makes the whole difference 5 µs; render
+  bundles bring wgpu (0.25–0.29 ms) level with raw Vulkan's per-draw path
+  (0.22 ms). Even unbatched, 10,000 draws cost 1.1–1.9 ms of a 16.7 ms
+  frame.
+- **Portability and features for free.** wgpu runs on DX12, Vulkan, Metal
+  and the web. Version 31 already has binding arrays (bindless), plus
+  experimental mesh shaders, ray queries and ray-tracing pipelines. Raw
+  Vulkan needs MoltenVK on macOS and no web at all.
+- **Maintenance.** wgpu releases a breaking version about every quarter
+  (v25–v31 since April 2025), with 5–9 mostly mechanical changes each. ash
+  is maintained on GitHub but has published nothing since April 2024
+  (Vulkan 1.3.281).
+- `softbuffer` is CPU pixels: right for the reference renderer D14 left
+  open, not for a production renderer.
+
+**Decision:**
+- `kiln-render` uses **wgpu 31**, with features `std`, `wgsl`, `vulkan`,
+  `dx12`, `metal` and `gles`. `gles` lets kiln run in WSL2 (D23); `metal`
+  only compiles on Apple targets. Shaders are WGSL.
+- **Rule: batch draws.** Use instancing, render bundles or indirect draws
+  whenever there are many objects. Don't issue one `draw` per object in a
+  loop. Budget: a draw call costs about 0.15 µs of CPU in wgpu.
+- **Escape hatch:** if a profile ever shows submission dominating a frame,
+  re-measure ash for that path. wgpu exposes its backend objects (`as_hal`)
+  for exactly this.
+
+**Sources:** <https://github.com/gfx-rs/wgpu/blob/trunk/CHANGELOG.md>;
+<https://docs.rs/wgpu/31.0.1/wgpu/>; <https://github.com/ash-rs/ash>;
+Blade vs wgpu overhead study: <https://arxiv.org/abs/2607.26506>.
+
+---
+
+## D22. wgpu allocates every frame; the zero-allocation rule covers kiln's code
+
+*Phase 4 research.* Amends D19.
+
+**Evidence:** Rust heap allocations per frame in a real window (clear plus
+present, 600 frames, counting allocator):
+
+| Path | Allocations per frame |
+|---|---|
+| wgpu, DX12 (Windows) | 61 |
+| wgpu, Vulkan (Windows) | 79 |
+| wgpu, GL (WSL2) | 72 |
+| wgpu, DX12, 10,000 draws | 104 |
+| softbuffer (Windows / WSLg Wayland) | 1 / 7.5 |
+| raw Vulkan (offscreen) | 0 |
+
+The counts are the same every frame: wgpu doesn't leak or grow, it just
+allocates and frees its command bookkeeping each frame. At mimalloc's
+~4 ns per allocation, that is about 0.3–0.4 µs a frame (0.002% of a
+60 FPS frame). The time cost is nothing. The cost is to the rule: D19's
+test would fail.
+
+**Decision:**
+- kiln's own frame code stays at **zero** allocations, and D19's test stays.
+- Calls into wgpu run inside a `kiln-alloc` scope whose allocations are
+  counted **separately** as "renderer" allocations, shown as their own
+  trace counter.
+- The end-to-end test asserts that kiln's count is 0 and that the renderer's
+  count is steady after warm-up (the same every frame, under a fixed
+  budget). A leak or a per-frame growth in wgpu still fails the test.
+- To measure in the build: the scope adds one thread-local flag check per
+  allocation. Target under 0.5 ns, like the counting itself (D15).
+
+---
+
+## D23. Development workflow: build in WSL2, run GPU work as native Windows programs
+
+*Phase 4 research.* Corrects D14's note on WSL2 OpenGL.
+
+**Evidence: what each path actually reaches** (1920x1080 window, clear
+only):
+
+| Path | GPU used | Vsync | Present call | Notes |
+|---|---|---|---|---|
+| WSL2, Vulkan | llvmpipe (CPU) | | | no Vulkan-on-D3D12 driver |
+| WSL2, OpenGL, default | **llvmpipe (CPU)** | | | D14 assumed the GPU; it isn't |
+| WSL2, OpenGL, `GALLIUM_DRIVER=d3d12` | AMD Radeon iGPU | | | Mesa picks the CPU's built-in GPU |
+| …plus `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`, X11 | RTX 5070 Ti (GL 4.6, GLES 3.1) | **no**: 228 fps on a 60 Hz screen | 3.6 ms | frames go to Windows over RDP; `Fifo` is the only mode |
+| WSL2, same, Wayland | wgpu can't create the EGL surface | | | |
+| WSL2, softbuffer, Wayland | (CPU pixels) | paced to 60 by WSLg | 29 µs | 1080p fill 115 µs |
+| **Native Windows, DX12** | RTX 5070 Ti | **yes**: 60.0 fps, p99 17.1 ms | 0.16 ms | modes: Fifo, Mailbox, Immediate |
+| **Native Windows, Vulkan** | RTX 5070 Ti | **yes**: 60.0 fps, p99 17.1 ms | 0.09 ms | adds FifoRelaxed |
+| Native Windows, softbuffer | (CPU pixels) | no | 0.36 ms | GDI copy |
+
+WSL2 X11 also needs `libxkbcommon-x11-0` and `libxcb-xkb1`, which aren't
+installed (they need `sudo apt install`).
+
+**Cross-compiling:**
+- Target `x86_64-pc-windows-gnullvm` (Tier 2 with host tools), linked by
+  **llvm-mingw** 20261202 (clang 23.1.7). It downloads as one archive and
+  needs no root and no Microsoft licence.
+- The `.exe` imports only DLLs that ship with Windows 10+ (UCRT).
+- It runs straight from the WSL filesystem through WSL interop, so a cargo
+  `runner` makes `cargo run --target x86_64-pc-windows-gnullvm` work.
+- The **whole kiln test suite** (all features, mimalloc built by clang)
+  compiled and ran natively on Windows. Everything passed (math
+  determinism, `zero_alloc`, trace recycling) except one flaky test,
+  below.
+
+**Found on Windows:**
+- **Smart App Control** blocked most freshly built unsigned `.exe` files at
+  random (it let one of three through). The user turned it off on
+  2026-12-08. It must stay off for this workflow.
+- **`kiln-trace`'s `recording` test is flaky:** 17/30 failures on Windows,
+  1/30 on Linux. It asserts that a zone around a 1 ms spin measures at
+  least 1,000,000 ns, with no margin. Measured zones were 999,993–1,000,154
+  ns, so the tracer is accurate to 0.01% and the test is wrong. Fix it in
+  the Phase 4 build with a tolerance.
+
+**Not chosen yet: the MSVC target.** wgpu's built-in DirectX shader compiler
+(`static-dxc`, for Shader Model 6: subgroups, 64-bit and 16-bit types, mesh
+shaders, ray queries) only works on `x86_64-pc-windows-msvc`. On other
+targets DX12 falls back to FXC (Shader Model 5.1) unless `dxcompiler.dll`
+ships beside the game. Cross-compiling to MSVC needs `cargo-xwin`, which
+downloads Microsoft's CRT and SDK under Microsoft's licence: **the user
+must accept that licence.** Defer until a feature needs Shader Model 6. The
+Vulkan backend has no such limit.
+
+**Decision:**
+- Code is built in WSL2. **GPU work runs as a native Windows program**,
+  cross-compiled to `x86_64-pc-windows-gnullvm` and launched through the
+  cargo runner.
+- The Linux target stays for unit tests, headless runs and CI.
+- WSL2 OpenGL (the two Mesa variables above) is a fallback for a quick look
+  only. **Never time anything there:** presenting goes through RDP.
+
+---
+
+## D24. Windowing: winit 0.30, the standard callback loop
+
+*Phase 4 research.*
+
+**Facts:**
+- winit 0.30.13 is the current stable release.
+- 0.31 has been in beta since November 2025 (beta.4, October 2026), its
+  milestone has no due date, and wgpu's own examples pin 0.30.
+- 0.31 renames a lot (window surfaces, `Box<dyn Window>`, pointer events).
+  Moving later is mechanical.
+- `pump_app_events` (the engine owns the loop and asks winit for events)
+  exists, but winit's docs say "you almost certainly shouldn't use this
+  API". It isn't portable (no web or iOS), and macOS expects rendering
+  inside its callback.
+
+**Decision:**
+- **winit 0.30.13.** kiln-platform implements `ApplicationHandler` and
+  creates the window in `resumed`.
+- It runs with `ControlFlow::Poll`, renders in `RedrawRequested`, and calls
+  `request_redraw` after each frame.
+- Revisit 0.31 when it is stable.
+
+**Sources:** <https://docs.rs/winit/0.30.13/winit/application/trait.ApplicationHandler.html>;
+<https://github.com/rust-windowing/winit/blob/master/winit/src/changelog/v0.31.md>.
+
+---
+
+## D25. Frame pacing: vsync (`Fifo`), and acquire the next frame early
+
+*Phase 4 research.*
+
+**Evidence:** native Windows, 1080p window, `Fifo`, p50 of 600 frames.
+"Input age" is the time from the start of the frame callback (when that
+frame's input has been delivered) to the frame being handed to the
+display.
+
+| Order | Backend | Input age at present | Frame interval p99 | FPS |
+|---|---|---|---|---|
+| Acquire at frame start (the usual way) | DX12 | 16.6 ms | 17.1 ms | 60.0 |
+| **Acquire the next frame right after presenting** | DX12 | **0.31–0.38 ms** | 16.9 ms | 60.0 |
+| Acquire at frame start | Vulkan | 16.6 ms | 17.0–17.1 ms | 60.0 |
+| **Acquire the next frame right after presenting** | Vulkan | **0.15–0.17 ms** | 17.0–17.3 ms | 60.0 |
+
+**Why it works:**
+- With vsync, the wait for a free screen buffer happens inside
+  `get_current_texture`. On DX12, wgpu waits there on DXGI's frame-latency
+  object.
+- Called at the start of the frame callback, that wait comes *after* winit
+  has delivered the frame's input, so the input is a whole refresh old
+  before the game even sees it.
+- Acquiring the next frame's texture at the *end* of the previous frame
+  moves the wait to between frames. winit then delivers whatever arrived
+  during the wait, and the simulation runs on input under a millisecond
+  old.
+- This is the order Microsoft recommends (wait, then input, then render),
+  achieved inside winit's portable callback model, in safe code.
+
+**Other measurements:**
+- **Unpaced modes:** `Mailbox` and `Immediate` ran clear-only frames at
+  8,900 fps (DX12) and 7,000 fps (Vulkan).
+- **Maximum frame latency 1 vs 2:** no measurable difference at this load.
+  The time from present to the screen isn't observable through wgpu (no
+  present statistics).
+- **Surface formats:** both DX12 and Vulkan offer `Bgra8UnormSrgb`; WSL2 GL
+  offers `Rgba8UnormSrgb`. D14's plan (linear maths, encoded by an `*Srgb`
+  surface) works as designed.
+
+**Decision:**
+- **`Fifo` (vsync) by default**, with an "uncapped" option (`Immediate`,
+  falling back to `Mailbox`) for benchmarks.
+- **Pre-acquire:** the platform acquires the next surface texture right
+  after presenting. It drops the held texture before any reconfigure
+  (resize).
+- `desired_maximum_frame_latency` = **2** (wgpu's default). 1 can halve the
+  frame rate when CPU plus GPU time exceeds a frame, and here showed no
+  gain. It stays a setting. Revisit with GPU timestamps.
+- Use the first `*Srgb` format the surface reports.
+
+**Sources:** <https://learn.microsoft.com/en-us/windows/uwp/gaming/reduce-latency-with-dxgi-1-3-swap-chains>;
+<https://docs.rs/wgpu/31.0.1/wgpu/enum.PresentMode.html>.
+
+---
+
+## D26. Base allocator: mimalloc v2 on every platform
+
+*Phase 4 research.* Revises D16, which chose v3 and left Windows unmeasured.
+
+**Evidence:** the same program on both systems, best of 15 per row (two
+runs, ranges shown), ns per operation unless noted. Windows is native, not
+WSL.
+
+| Workload | Windows system heap | Windows mimalloc v3 | **Windows mimalloc v2** | Linux glibc | Linux mimalloc v3 | **Linux mimalloc v2** |
+|---|---|---|---|---|---|---|
+| 64-byte alloc + free pair | 20.2–20.6 | **2.0–2.2** | 4.1 | 7.5 | **2.7** | 4.3 |
+| Random sizes 8–1024 B, 4,096 live, 1 thread | 36.1–36.6 | 17.6–17.7 | **7.0** | 15.6 | 10.1–10.2 | **7.7–7.8** |
+| Same, 8 threads (slowest) | 57.7–60.8 | 60.7–62.5 | **8.4–9.0** | 18.5 | 14.5–14.9 | **8.5–9.3** |
+| Allocate 200,000 blocks (heap growing) | 16.7–16.8 | 12.3–14.7 | **2.0–3.4** | 13.0 | 2.3 | 2.2–2.9 |
+| Free them on another thread | 9.3–9.4 | 12.6–13.0 | **6.0** | 7.6 | 11.5–11.6 | **6.9** |
+| `Vec<u64>` grown to 4M by `push` | 7.9 ms | 8.0–8.2 ms | **6.3–6.5 ms** | 10.9 ms | 1.4 ms | 1.4 ms |
+| Asset load: 8 new threads build strings and meshes | **2.4–2.9 ms** | 8.4–9.0 ms | 4.8–5.4 ms | 4.4–5.1 ms | 0.95–1.05 ms | **0.71–0.77 ms** |
+| Same load on 8 persistent threads | 2.9 ms | 7.9–8.8 ms | **1.1–1.3 ms** | 0.40 ms | 0.32–0.33 ms | 0.34–0.39 ms |
+
+- **On Windows, mimalloc v3 is no faster than the system heap** under
+  threads, and 3× slower at loading.
+- v2 is fastest on 7 of 8 rows on Windows. The exception is the asset load
+  on freshly spawned threads, and kiln loads on persistent threads (D19).
+- On Linux, v2 wins 4 rows, v3 wins 1 (the alloc+free pair), and 3 are
+  ties.
+- **Tried, and none fixed v3 on Windows:**
+  - `MIMALLOC_PURGE_DELAY=-1` (8-thread churn 62 → 40 ns only);
+  - eager arena commit;
+  - large OS pages off;
+  - the crate's `win_direct_tls` feature.
+- **Not tested:** an MSVC build of mimalloc (only clang via llvm-mingw).
+  mimalloc's tracker has open issues about a performance regression (#920)
+  and Windows vs Linux differences (#921).
+
+**Decision:**
+- `kiln-alloc` turns on the mimalloc crate's **`v2`** feature, on every
+  platform: one allocator with one behaviour everywhere.
+- **Cost:** a 64-byte alloc + free pair is ~1.6 ns slower than v3. D16
+  measured v2 using about 15% more memory than v3 on a big load (280 vs
+  240 MB).
+- Re-run D20's `kiln-alloc` benchmarks in the build, and re-measure v3
+  when mimalloc updates.
+
+**Sources:** <https://github.com/microsoft/mimalloc>;
+<https://github.com/purpleprotocol/mimalloc_rust>.
+
+---
+
+## D27. Who owns the GPU: kiln-render owns wgpu, kiln-platform owns winit
+
+*Phase 4 research.* Updates `docs/ARCHITECTURE.md`.
+
+**Decision:**
+- **`kiln-render` owns all of wgpu:** instance, adapter, device, queue and
+  surface. It accepts any window through wgpu's raw-window-handle traits.
+  It never depends on winit, so it can be tested headless (offscreen
+  targets, as in D21's benchmark).
+- **`kiln-platform` owns winit:**
+  - it creates the window and translates OS events into `kiln-input`;
+  - it runs the frame loop in the order D25 sets (pre-acquire, input,
+    frame, present);
+  - it calls the runtime through a `FrameHandler` trait.
+  - It doesn't know how to draw. "Only kiln-platform touches OS or
+    windowing crates" still holds: wgpu is a GPU library, not a windowing
+    one.
+- **GPU-side structs** are `#[repr(C)]` types converted to bytes with
+  **`bytemuck`**, which is already in wgpu's tree (its derive adds one
+  crate). kiln's maths types stay as they are (D14).
+- `softbuffer` is dropped. A CPU reference renderer for golden-image tests
+  (D14) can come back later as its own crate.

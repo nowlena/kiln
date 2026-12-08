@@ -1,20 +1,18 @@
 # Roadmap
 
-> **Direction update (D14):** the goal is now a production-grade engine,
-> which probably means **GPU rendering**. Phases 0–8 don't depend on the
-> renderer and go ahead as written. The renderer path is decided in the
-> **Phase 4 research**. If it's the GPU, Phases 5 and 9–15 below are rewritten
-> for it, and the software renderer may survive only as a reference renderer
-> for tests.
+> **Direction (D14, settled by D21):** kiln renders on the **GPU with
+> wgpu** (Vulkan and DirectX 12). GPU work is developed as native Windows
+> programs cross-compiled from WSL2 (D23). Phases 0–8 mostly don't depend
+> on the renderer. Phases 5 and 9–15 below were written for a CPU software
+> renderer: each is rewritten for the GPU in its own research step, as
+> Phase 4 was. A CPU renderer may come back only as a reference renderer
+> for golden-image tests.
 
-Kiln is a **3D engine with a software renderer**: every pixel is computed on
-the CPU, by code you write. That is the from-scratch way to learn 3D. You end
-up knowing exactly what a GPU does, because you will have done it yourself.
-The trade-off is scene size: expect low-poly, low-resolution scenes (a 480x270
-internal resolution, tens of thousands of triangles), which is plenty for real
-games. Moving to the GPU later is an option (see "Beyond"). It would replace
-`kiln-render` and part of `kiln-platform`, and leave the rest of the engine
-alone.
+Kiln is a **3D engine that renders on the GPU** through wgpu, a safe Rust
+library over Vulkan, DirectX 12 and Metal. Phases 1–3 built the foundations
+(maths, profiling, allocation counting). Phase 4 opens a window and drives
+the GPU, and the phases after it build the renderer, the game loop and the
+tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
@@ -49,7 +47,7 @@ walk through a concept. Pasting the whole error message helps the most.
 | 1 | `kiln-math` | Vectors, matrices, the camera math. **Done** |
 | 2 | `kiln-trace` | Zones, frame stats, Perfetto timelines. **Done** |
 | 3 | `kiln-alloc` | Allocation counting, "who allocated?". **Done** |
-| 4 | `kiln-platform` | A window with pixels |
+| 4 | `kiln-platform` + `kiln-render` start | A window, the GPU, a paced frame loop, Windows builds |
 | 5 | `kiln-render` part 1 | 2D drawing, text, and a spinning wireframe cube |
 | 6 | `kiln-input` + `kiln-runtime` | The game loop and a fly-through camera |
 | 7 | `kiln-debug` | The in-game overlay |
@@ -226,53 +224,79 @@ buffers. `cargo bench -p kiln-alloc` measures the counting's cost (D20).
 
 ---
 
-## Phase 4: `kiln-platform`, a window with pixels (1 week)
+## Phase 4: `kiln-platform` + `kiln-render` start: a window and the GPU
 
-> **Decision point (D14):** this phase's research picks the renderer
-> (`softbuffer` CPU pixels, `wgpu`, or raw Vulkan) and the GPU development
-> workflow (WSL2 or native Windows) before any code is written.
+Research done: `docs/DECISIONS.md`, D21–D27. In short:
+- **wgpu 31** (Vulkan and DX12; WGSL shaders) over raw Vulkan and
+  softbuffer (D21).
+- wgpu's own per-frame allocations are counted separately; kiln's code
+  stays at zero (D22).
+- Code is built in WSL2, and GPU work runs as **native Windows programs**
+  cross-compiled with llvm-mingw (D23).
+- **winit 0.30** with the standard callback loop (D24).
+- **Vsync, with the next frame acquired early**, cutting input age from
+  16.6 ms to under 0.4 ms (D25).
+- **mimalloc v2** on every platform (D26).
+- `kiln-render` owns wgpu and `kiln-platform` owns winit (D27).
 
-**Rust you'll learn:** adding outside crates (`cargo add`), reading docs on
-docs.rs, implementing a library's trait, `Rc`, `NonZeroU32`, `Result` and
-`?` for startup errors, callbacks with generics.
-
-**Engine idea:** the OS owns the window and decides when you get events. You
-don't write the main loop; winit runs it and calls you.
+**Engine ideas:**
+- **The OS owns the window and decides when you get events.** winit runs
+  the main loop and calls you, like event listeners in a browser.
+- **The GPU is a second computer.** You record a list of commands, submit
+  it, and the GPU runs it later, while the CPU starts the next frame.
+- **Vsync paces the whole engine.** The frame loop waits for a free screen
+  buffer, and *where* it waits decides how old the player's input is.
 
 **Steps:**
-1. `cargo add -p kiln-platform winit softbuffer`. Open both crates'
-   documentation on docs.rs **for the version you just installed** and read
-   their `examples/` folders on GitHub. winit's API changes between major
-   versions, so follow its current docs over any tutorial.
-2. Implement winit's application-handler trait: create the window when the
-   app starts, then create a softbuffer `Context` and `Surface` for it.
-3. On each redraw: resize the surface if needed, get its buffer (a
-   `&mut [u32]`), fill it with one colour, and present.
-4. Add a `Framebuffer`-sized source buffer at low resolution (480x270), and
-   write the **integer nearest-neighbour upscale** into the window buffer:
-   - compute `scale = min(win_w / 480, win_h / 270)` and centre the image
-   - for each source row, write one scaled destination row (each source
-     pixel `.fill()`s `scale` destination pixels), then copy that finished
-     row down `scale - 1` times with `copy_within`. Don't recompute it.
-5. Translate winit key events into `kiln_input::Key` (just Escape and the
-   arrow keys for now). Escape quits.
-6. Define a `FrameHandler` trait that the runtime will implement:
-   ```rust
-   pub trait FrameHandler {
-       fn frame(&mut self, input: &kiln_input::InputState, pixels: &mut [u32], width: u32, height: u32);
-   }
-   ```
-7. Zones: `platform::upscale`, `platform::present`.
+1. **Fix what research found:**
+   - give `crates/trace/tests/recording.rs` a timing tolerance (it fails
+     17/30 runs on Windows, D23);
+   - switch `kiln-alloc` to mimalloc v2 and re-run its benchmarks (D26).
+2. **Windows builds from WSL2:**
+   - a setup script that downloads a pinned llvm-mingw outside the repo;
+   - the `x86_64-pc-windows-gnullvm` target in `.cargo/config.toml`, with a
+     runner, so `cargo run --target x86_64-pc-windows-gnullvm -p sandbox`
+     opens the window on Windows;
+   - a short alias, and the whole test suite run there.
+3. **`kiln-render` GPU core:**
+   - a `Gpu` (instance, adapter, device, queue) and a window `Surface`
+     (configure, resize, the first `*Srgb` format, pre-acquire, present);
+   - an offscreen target for headless tests;
+   - one pipeline drawing instanced triangles from a `#[repr(C)]` +
+     `bytemuck` instance buffer.
+   - It never imports winit.
+4. **`kiln-platform`:**
+   - winit `ApplicationHandler`, with the window created in `resumed`;
+   - winit keys translated to `kiln_input::Key` (Escape and the arrows for
+     now; Escape quits);
+   - a `FrameHandler` trait the runtime will implement;
+   - the D25 frame order: pre-acquired texture, input, frame, present,
+     acquire the next;
+   - `Fifo` by default and an "uncapped" switch.
+5. **`kiln-alloc` renderer scope (D22):** allocations inside wgpu calls are
+   counted apart from kiln's. Measure what the scope costs.
+6. **Sandbox:** opens a window, clears to a colour that drifts over time,
+   and draws a few thousand instanced triangles while the Phase 3 fake
+   work keeps running.
+7. Zones: `platform::acquire`, `render::encode`, `render::submit`,
+   `platform::present`.
 
-**WSL2 note:** windows appear through WSLg. If no window shows up, or it has
-no title bar, try forcing X11: `WAYLAND_DISPLAY= cargo run -p sandbox`.
+**Measure it:**
+- A Windows trace (Perfetto) of the sandbox at vsync: where the frame
+  waits, and the input age.
+- `cargo bench -p kiln-render`: per-draw, bundle and instanced submission
+  costs, as in D21's table.
 
-**Measure it:** export a trace and compare upscale vs present at 1080p.
-Then try the naive upscale (compute every destination pixel independently)
-and compare. You should see the row-copy version win clearly.
-
-**Done when:** a window shows a colour you choose, scales cleanly when
-resized, and closes with Escape.
+**Done when:**
+- `cargo run --target x86_64-pc-windows-gnullvm -p sandbox --release`
+  opens a 60 fps vsynced window on the RTX that resizes cleanly and closes
+  with Escape.
+- It also runs in WSL2 through OpenGL.
+- A headless test renders offscreen (llvmpipe is enough) and reads back the
+  exact expected pixels.
+- The end-to-end test shows 0 kiln allocations per frame and a steady
+  renderer count.
+- All tests pass on Linux and Windows.
 
 ---
 
@@ -760,4 +784,3 @@ Each is a new crate, or a module inside an existing one.
 | Frame arena | `kiln-alloc` | A bump allocator reset each frame (more `unsafe`) | none |
 | Hot reload | `kiln-runtime` | Loading the game as a dynamic library, changing code without restarting | none |
 | External profiler | `kiln-trace` | Sending zones to the Tracy profiler as well | `tracy-client` |
-| GPU rendering | `kiln-gpu` | Shaders, buffers, render passes: the same pipeline, done by hardware | `wgpu` |
