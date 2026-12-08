@@ -293,23 +293,28 @@ batches them into a few GPU draws.
 - **GPU time is separate from CPU time.** Zones time the CPU; GPU timestamp
   queries time the GPU's own work.
 
-**Research first:**
-- Line drawing: instanced quads vs the GPU's line primitive (width,
-  quality, cost).
-- Text: a bitmap font atlas now; what real fonts will need later (Phase 18).
-- Shader loading: files plus a watcher in development, embedded in the
-  program for shipped builds; validating every shader in `cargo test`.
-- GPU timestamp queries on DX12 and Vulkan: cost, and how to show them in
-  the Perfetto export.
-- Colour types: a linear `f32` RGBA type in `kiln-math` beside the 8-bit
-  sRGB `Color`, and alpha (D14).
+**Research (done, D37–D41):**
+- Lines are quads, not the GPU's line primitive. Rects, lines and glyphs
+  share **one 32-byte instance, one pipeline, one draw**, so draw order is
+  kept. Upload through `StagingBelt`. Physical pixels, top-left origin
+  (D37).
+- `Color` gains alpha (sRGB bytes, what the 2D calls take); `LinearRgba`
+  joins it, with exact table-based conversions, no `powf` (D38).
+- Text: Spleen 5×8 (BSD-2-Clause) as a `const` array and an R8 atlas
+  (D39).
+- Shaders: `.wgsl` files embedded with `include_str!`; in development a
+  background thread polls them (file watchers can't see WSL edits from a
+  Windows program); errors keep the old pipeline; naga checks every
+  shader in `cargo test` (D40).
+- GPU timestamps per pass, a ring of 3 readbacks, never waiting: shown as
+  counters and a "GPU" track in the Perfetto export (D41).
 
 **Steps:**
 1. A 2D command list: `rect`, `line`, `text`, with colour and alpha, in
    pixel coordinates, in reused buffers.
-2. One instanced pipeline for quads (rects and glyphs share it), one for
-   lines if research says so. Alpha blending.
-3. The 8x8 bitmap font as a small texture atlas.
+2. One instanced pipeline for every 2D primitive (D37). Premultiplied
+   alpha blending; anti-aliased line edges.
+3. The Spleen 5×8 font as a small texture atlas (D39).
 4. Shader files, hot reload, and a test that compiles every shader.
 5. 3D lines through a camera matrix: a spinning wireframe cube.
 6. GPU timestamps as trace counters or a GPU track.

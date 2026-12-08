@@ -1048,9 +1048,9 @@ build, on the sandbox.
     warnings as errors;
   - Windows: the tests with all features, on GitHub's MSVC toolchain. That
     also exercises mimalloc built by MSVC, which D26 never ran.
-- **Not verified yet:** the workflow itself has not run (it runs on the
-  first push). GitHub's machines are shared, so the timing-based tests may
-  need wider margins there.
+- **Verified:** its first run (the Phase 4 push, c88cbfb) passed on both
+  Linux and Windows. GitHub's machines are shared, so the timing-based tests
+  may still need wider margins there if one flakes.
 - **Later:** run Miri (Rust's undefined-behaviour checker; it needs a nightly
   compiler) over `kiln-alloc` with the system allocator, to check its
   `unsafe` code; add `cargo-deny` (licence and security-advisory checks)
@@ -1318,7 +1318,8 @@ even with the window forced on top. Earlier runs on the same code, while the
 user was at the machine, paced at 16.67 ms (60 Hz) and once at 6.98 ms
 (144 Hz). The window's monitor reported ~139–144 Hz while WMI listed the
 RTX driving a 59 Hz 4K display. The likely cause is a second monitor that
-was asleep or off: with no vblank, the driver doesn't wait. Not confirmed.
+was asleep or off: with no vblank, the driver doesn't wait. The user has
+since confirmed a second (~144 Hz) monitor is attached, which fits.
 Whatever the cause, a vsynced loop that stops being paced must not burn a
 CPU core and the GPU. So, in vsync mode only:
 - a frame that ends (after the acquire) in under half a refresh is
@@ -1404,3 +1405,311 @@ costs no more than Linux's.
 
 **Startup:** the first frame lasts 0.5–0.8 s, from opening the window and
 the GPU to the first present (`worst` in the sandbox's frame stats).
+
+---
+
+## D37. 2D drawing: one instance format, one pipeline, one draw
+
+*2026-12-08, Phase 5 research.* Extends D21 (batch draws) to 2D.
+
+**Question:** how should rects, lines and text reach the GPU? One format
+or several, lines as the GPU's line primitive or as quads, colours as
+bytes or floats, and how to upload them?
+
+**Evidence:** a scratch benchmark drew into a 1920×1080 `Rgba8UnormSrgb`
+target. Each frame turns a command list into instances, uploads them,
+records and submits; then it waits for the GPU (not timed). "CPU" is that
+work; "GPU" is the render pass's own time from timestamp queries (D41).
+p50 of 300 frames after 30 warm-up, three runs (the spread is shown).
+Native Windows on the RTX 5070 Ti:
+
+| Case (formats below) | CPU Vulkan | CPU DX12 | GPU (both) |
+|---|---|---|---|
+| 10k rects 16×16, `fat48` (f32 colour) | 55–59 µs | 69–76 µs | 34.4 µs |
+| 10k rects, `packed28` (u8 colour) | 43–49 µs | 58–65 µs | 34.4 µs |
+| 10k rects, **`seg32`** (u8 colour) | 48–52 µs | 63–70 µs | 34.5 µs |
+| 10k rects, `seg32`, no texture sample | 49 µs | 63 µs | 34.1 µs |
+| 10k rects, `seg44` (f32 colour) | 57–62 µs | 72–74 µs | 34.5 µs |
+| 10k lines ~28 px, `LineList` primitive (1 px, no AA) | 43 µs | 58 µs | 10.4–10.8 µs |
+| 10k lines, `seg32` quads 1 px | 48 µs | 64 µs | 12.0–12.6 µs |
+| 10k lines, `seg32` quads 3 px | 50 µs | 64 µs | 14.9–15.4 µs |
+| 5k glyphs 16×16, `seg32` | 43 µs | 58 µs | 13.8 µs |
+| **Phase 5 load** (10k rects + 10k lines + 5k glyphs), `seg32`, one draw, `write_buffer` | 96–99 µs | 113–115 µs | 52.1 µs |
+| same, **`StagingBelt` upload** | 95–96 µs | **105 µs** | 52.1 µs |
+| same, `seg44` (f32 colour) | 118–120 µs | 134–136 µs | 52.3 µs |
+| same, `packed28` + `LineList`, two pipelines | 93–95 µs | 110 µs | 50.4 µs |
+
+Formats: `fat48` = position, size, uv (all f32), colour f32×4: 48 bytes.
+`packed28` = position, size (f32), uv `Unorm16x4`, colour `Unorm8x4`.
+`seg32` = endpoints `a`, `b`, half-width (f32), uv `Unorm16x4`, colour
+`Unorm8x4`: 32 bytes. `seg44` = `seg32` with an f32×4 colour. llvmpipe
+(WSL2) ran every case too, but it rasterizes on the CPU (5–14 ms of "GPU"
+per case), so its numbers don't decide anything.
+
+**What the numbers say:**
+- **The GPU side doesn't care** about the format, the texture sample or
+  the colour encoding: the cost is pixels. All of Phase 5's load is
+  52 µs of GPU time, 0.3% of a 60 Hz frame.
+- **CPU cost is bytes.** f32 colours cost 20 µs more per 25k instances
+  than u8 colours on both APIs (`seg44` against `seg32`). `packed28` is
+  4 µs per 10k cheaper than `seg32`, but can't draw a line.
+- **The `LineList` primitive** is 1.8 µs (GPU) cheaper per 10k lines than
+  quads, but it is always 1 pixel wide, has no anti-aliasing, and its
+  exact pixels are left to each driver (WebGPU §23.2.5.2). The two-pipeline
+  version is 2–5 µs faster on the CPU, but then every line draws over
+  (or under) every rect, whatever order the game drew them in. Keeping
+  order would mean a new draw at every switch between lines and rects.
+- **`StagingBelt`** (wgpu's reusable staging buffers) is 9–10 µs faster
+  than `queue.write_buffer` on DX12 in every run, and ties on Vulkan.
+  `write_buffer` makes a new staging buffer each call (its docs say so).
+
+**What others do** (research summary): egui and Dear ImGui send 20-byte
+vertices with u8 colours; glyphon sends 28-byte instances with u8
+colours; Bevy UI sends 104-byte vertices with f32 colours. All keep
+submission order as draw order and break a batch only when the texture
+or clip changes; egui and ImGui keep a white texel in the font atlas so
+solid shapes need no texture switch.
+
+**Decision:**
+- **Every 2D primitive is one 32-byte "segment" instance:** a quad from
+  `a` to `b`, `half_width` either side, a uv rectangle (`Unorm16x4`) and
+  a colour (`Unorm8x4`, sRGB bytes plus alpha; D38). A rect is a
+  horizontal segment through its middle, a glyph is a rect with the font's
+  uv, a line is a segment. Four vertices as a triangle strip, built in the
+  vertex shader from `vertex_index`.
+- **One pipeline, one instanced draw** for the whole 2D layer. The order
+  the game draws in is the order on screen. Solid shapes sample a white
+  texel in the font atlas, so text and shapes share a texture. When
+  sprites arrive, a texture change will break the batch.
+- **Lines are quads, never `LineList`:** any width, the same pixels on
+  every API, and anti-aliased edges (the coverage is computed from the
+  distance to the line's centre in the fragment shader; the build measures
+  it). Rects stay hard-edged so integer rects stay pixel-exact.
+- **Upload through `StagingBelt`**, made once and reused.
+- **Coordinates are physical pixels, origin at the top-left, y down.**
+  That is WebGPU's framebuffer convention, CSS's and every UI toolkit's.
+  It differs from the world's +Y up (which still holds for 3D). Pixel
+  centres sit at +0.5, so a rect with integer edges covers exactly its
+  pixels on every API (D3D12's top-left rule and Vulkan's both agree
+  there), and a headless test can check exact pixels. The window's DPI
+  scale factor is passed to the game, which decides how big to draw (Dear
+  ImGui does the same on Windows).
+- **Alpha:** the API takes straight (ordinary) alpha. The shader outputs
+  premultiplied colour and blends with `One, OneMinusSrcAlpha`, the
+  form that stays correct when textures are filtered (sprites later) and
+  that allows additive blending in the same pipeline. It costs nothing
+  extra.
+- **3D lines** (the wireframe cube; later debug draw) use the same idea
+  with `vec3` endpoints: 32 bytes (`a`, `b`, width, colour), their own
+  pipeline with the camera's view-projection matrix. Each endpoint is
+  projected; if one is behind the near plane (`z > w` with D5's reversed
+  depth) it is moved onto the plane in clip space before the perspective
+  divide (Bevy gizmos' method); then the quad is widened in screen
+  space, so the width is in pixels.
+
+**Sources:** <https://gpuweb.github.io/gpuweb/#line-rasterization>;
+<https://gpuweb.github.io/gpuweb/#coordinate-systems>;
+<https://wwwtyro.net/2019/11/18/instanced-lines.html>;
+<https://github.com/bevyengine/bevy/blob/main/crates/bevy_gizmos_render/src/lines.wesl>;
+<https://github.com/emilk/egui/blob/main/crates/epaint/src/mesh.rs>;
+<https://github.com/ocornut/imgui/blob/master/backends/imgui_impl_wgpu.cpp>;
+<https://github.com/grovesNL/glyphon/blob/main/src/lib.rs>;
+<https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-rasterizer-stage-rules>;
+<https://docs.rs/wgpu/31.0.1/wgpu/struct.Queue.html#method.write_buffer_with>.
+
+---
+
+## D38. Colour types: `Color` gains alpha, `LinearRgba` joins it
+
+*2026-12-08, Phase 5 research.* Carries out D14's plan.
+
+**Question:** what colour do the 2D calls take, and how does kiln convert
+between sRGB bytes and linear floats when `powf` is banned (D30)?
+
+**Evidence** (Linux, 1M random values, best of 7; exactness checked
+against an f64 reference over **every** f32 from 0 to 1, 1.07 billion
+values):
+
+| Conversion | Method | ns each | Wrong results |
+|---|---|---|---|
+| sRGB u8 → linear f32 | `powf` | 2.85 | |
+| | **256-entry table** | **0.20** | 0 of 256 |
+| linear f32 → sRGB u8 | f32 `powf` and round | 3.11 | **218** |
+| | **binary search over 255 thresholds** | **1.70** | **0** |
+| | bucketed table (exponent + 3 mantissa bits, then step) | 12.9 | 0 |
+| f32 → u8 unorm (no sRGB) | `x * 255 + 0.5` | 0.38 | |
+
+The thresholds are the linear values halfway between neighbouring sRGB
+bytes, each stored as the smallest f32 at or above the exact value, so
+the search returns the correctly rounded byte. The bucketed version loses
+to its unpredictable loop. ryg's table method (used by stb and the
+`fast-srgb8` crate) is not exact: its error reaches 0.544 of a byte step.
+
+**Decision:**
+- **`Color` becomes sRGB bytes with alpha**, packed `0xAARRGGBB`.
+  `Color::rgb` gives alpha 255; `Color::rgba`, `a()` and `with_alpha` are
+  added. Nothing else uses `Color` yet. In memory (little-endian) it is
+  the bytes B, G, R, A, which the 2D shader reads as `Unorm8x4` and
+  swizzles. This is what the 2D calls take: a game passes colours
+  straight through, with no conversion per instance (D37: f32 colours cost
+  20 µs per 25k instances).
+- **`LinearRgba { r, g, b, a: f32 }`** joins kiln-math, for maths on
+  colour (blends, fades, lighting). The name follows bevy_color
+  (`LinearRgba`), the most used Rust colour type. Conversions:
+  `LinearRgba::from(Color)` via the table, `LinearRgba::to_color()` via
+  the binary search. Both exact, and deterministic, since they use only
+  comparisons and table reads.
+- **The tables are constants in the source** (256 + 255 f32 bit
+  patterns). A test regenerates them with f64 maths and checks every
+  entry; generating them at run time would need `powf`.
+- The shader decodes sRGB bytes to linear with its own `pow`. GPU maths
+  doesn't need to be deterministic (D6 covers the simulation, not the
+  pixels).
+
+**Sources:** <https://gist.github.com/rygorous/2203834>;
+<https://docs.rs/bevy_color>; <https://docs.rs/fast-srgb8>.
+
+---
+
+## D39. Text: Spleen 5×8 as the built-in bitmap font
+
+*2026-12-08, Phase 5 research.*
+
+**Candidates**, rendered side by side at 3× and compared by eye:
+- **font8x8** (dhepper): 8×8, the bold IBM VGA look. Its header says
+  "Public Domain", derived from Marcel Sondaar's data and "IBM (public
+  domain VGA fonts)". There is no licence file, and the IBM origin makes
+  "public domain" a claim rather than a grant.
+- **Spleen 5×8** (Frederic Cambus): 5×8 glyphs on a 6-pixel advance.
+  BSD-2-Clause, actively maintained. A third more characters fit on a line,
+  and its zero is slashed, which helps in an overlay full of numbers.
+
+**Decision:**
+- **Spleen 5×8**, characters 32–126 (all of printable ASCII). Its
+  BSD-2-Clause licence only asks that its copyright notice travel with it:
+  the notice goes in the font's source file and in a `THIRD-PARTY.md` at
+  the root. That is clean if kiln goes public.
+- The font is a `const` array of 95 × 8 bytes in kiln-render, converted
+  once from Spleen's BDF file (the conversion script is in the commit
+  message, not the repo). At startup it becomes a 128×64 `R8Unorm` atlas
+  with an all-white cell for solid shapes (D37).
+- Text is drawn at whole-number scales (1×, 2×, 3×…), so pixels stay
+  sharp. The sampler uses nearest filtering.
+
+**Later (Phase 18, real fonts):** shaping and layout, a rasterizer, and a
+glyph cache in an atlas with least-recently-used eviction. UI text is
+usually rasterized as coverage at the exact pixel size; SDF/MSDF is for
+text that scales or sits in 3D. The Rust options moved recently: egui uses
+skrifa + vello_cpu, Bevy parley + swash, glyphon cosmic-text. D32 keeps
+font *importers* in the baker, so Phase 18 must decide whether glyphs are
+baked ahead or rasterized at run time.
+
+**Sources:** <https://github.com/fcambus/spleen>;
+<https://github.com/dhepper/font8x8>;
+<https://faultlore.com/blah/text-hates-you/>.
+
+---
+
+## D40. Shaders are files, reloaded by polling
+
+*2026-12-08, Phase 5 research.* Carries out D28 (shader edits need no
+Rust build).
+
+**Evidence** (native Windows `.exe` unless noted):
+
+| Measurement | Result |
+|---|---|
+| `notify` (ReadDirectoryChangesW) watching a WSL folder from the Windows `.exe`; the file appended to from WSL | **0 events** in 8 s; the modification time did change |
+| the same, saved by writing a copy and renaming it over (how many editors save) | **0 events** |
+| `notify` (inotify), Linux program, same edit | 3 events, at once |
+| `metadata().modified()` per file, Windows `.exe` reading `\\wsl.localhost\…` | **1,075 µs** |
+| the same on `C:\` | 16 µs |
+| the same on Linux | 0.9 µs |
+| `read_to_string` of a 4 KB file over `\\wsl.localhost` / `C:\` / Linux | 4,049 / 23 / 3.3 µs |
+| naga parse + validate, 87-line shader (no GPU) | 240 µs |
+| `create_shader_module` | 0.3 ms (both APIs) |
+| `create_render_pipeline` (new source each time) | **9.2 ms** Vulkan, **11.3 ms** DX12 (NVIDIA compiles here); 0.5 ms llvmpipe |
+| a broken shader inside `push_error_scope(Validation)` | caught in 0.5 ms, no panic |
+
+A wgpu error caught by the scope only says "parsing error";
+`ShaderModule::get_compilation_info()` has the real message with line and
+column, and naga's own error prints the line with the mistake underlined.
+
+**Decision:**
+- **Shaders are `.wgsl` files** in each crate's `shaders/` folder, always
+  built into the program with `include_str!`, so a shipped game reads no
+  files.
+- **Hot reload in development polls modification times on a background
+  thread**, every 250 ms. No `notify`: it never sees an edit made in WSL
+  while the game runs on Windows, which is kiln's everyday setup (D23).
+  The poll costs ~1 ms per file there, which is why it can't run on the
+  frame thread.
+- When a file changes, the frame thread rebuilds that pipeline inside an
+  error scope. On an error it **keeps the old pipeline** and prints the
+  compilation message with file and line, so a typo never crashes the
+  game. A rebuild costs ~10 ms on NVIDIA: a one-frame hitch, only when a
+  file changes.
+- **Finding the files:** the source path is known at build time
+  (`CARGO_MANIFEST_DIR`). A Windows `.exe` built in WSL reaches the same
+  folder as `\\wsl.localhost\<distro>\…`, with the distro name passed in
+  by `scripts/win-runner.sh` (`WSL_DISTRO_NAME`). If the folder isn't
+  there (a shipped build on another machine), reloading switches itself
+  off.
+- **`cargo test` checks every `.wgsl` file in the repository** with naga
+  (parse plus validation, no GPU needed, so it runs everywhere). The GPU
+  test also builds every pipeline.
+
+**Sources:** <https://github.com/notify-rs/notify/blob/main/notify/src/lib.rs>
+(WSL2 cross-filesystem events "may not be produced");
+<https://github.com/bevyengine/bevy/blob/main/crates/bevy_asset/src/io/file/file_watcher.rs>;
+<https://docs.rs/wgpu/31.0.1/wgpu/struct.Device.html#method.push_error_scope>.
+
+---
+
+## D41. GPU timing: timestamps per pass, a GPU track in the trace
+
+*2026-12-08, Phase 5 research.*
+
+**Evidence:**
+- **Support:** `TIMESTAMP_QUERY`, `TIMESTAMP_QUERY_INSIDE_ENCODERS` and
+  `_INSIDE_PASSES` are all available on the RTX (Vulkan and DX12) and on
+  llvmpipe. The timestamp period is 1 ns on all three.
+- **Cost** (4 render passes per frame, a timestamp at the start and end
+  of each, resolved and read back through a ring of 3 buffers mapped with
+  `map_buffer_on_submit`, never waiting; p50 of 1,800 frames, two runs
+  each): **+1.8 µs** CPU per frame on Vulkan (21.9 → 23.7 µs; the very
+  first run was still warming up), **+8.1–9.0 µs** on DX12 (29.6 →
+  37.7–38.6 µs). 1,997 of 2,000 frames were read back.
+- **Matching the GPU clock to the CPU's:** wgpu's
+  `Adapter::get_presentation_timestamp` returned an invalid value on
+  Windows Vulkan (it reads a CPU clock; it doesn't calibrate). Calibrated
+  timestamps (`VK_KHR_calibrated_timestamps`,
+  `ID3D12CommandQueue::GetClockCalibration`) are only reachable through
+  wgpu's `unsafe` `as_hal`, which kiln denies. A manual sync works: write
+  a timestamp, wait, read it, and it must lie between the CPU times
+  before submit and after the wait. Taking the tightest of 20 such
+  windows pins the offset to **±25 µs**. Repeated every 2 s, the offset
+  **drifted 13 µs per second** (13 ppm) on both APIs.
+
+**Decision:**
+- **Timestamps at the start and end of each render pass**
+  (`timestamp_writes`, the portable feature). Use them when the adapter
+  has `TIMESTAMP_QUERY`, and skip GPU timing when it doesn't.
+- **A ring of 3 readback buffers; never wait.** A frame's GPU times
+  arrive 1–2 frames later.
+- **Each frame's GPU time becomes trace counters** ("gpu µs" per pass
+  and for the frame), and **slices on a "GPU" track** in the Perfetto
+  export, so GPU work shows up under the CPU frame that submitted it.
+  Times are converted to kiln-trace's clock before writing (plain
+  timestamps on a separate track; no custom Perfetto clock needed).
+- **The offset:** measured once at startup (20 round trips, about 1 ms),
+  then corrected every frame by one fact: a pass can't start before it
+  was submitted. That correction keeps up with the 13 ppm drift without
+  ever waiting for the GPU. Durations are exact either way (one clock).
+  The build checks the placement against real traces.
+
+**Sources:** <https://github.com/Wumpf/wgpu-profiler>;
+<https://docs.rs/wgpu/31.0.1/wgpu/struct.Features.html>;
+<https://perfetto.dev/docs/reference/synthetic-track-event>;
+<https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_calibrated_timestamps.html>;
+<https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-getclockcalibration>.
