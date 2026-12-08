@@ -398,15 +398,48 @@ D49–D50 (the build and its measurements).
 
 ## Phase 7: `kiln-debug`: the overlay
 
+See where the time goes while the game runs, and draw what the code is
+thinking. Research and evidence: `docs/DECISIONS.md`, D51–D54.
+
+**Engine ideas:**
+- **Percentiles, not averages.** One 40 ms frame in a hundred is a
+  visible stutter that an average hides; p99 and "worst" show it.
+- **Immediate-mode debug drawing.** Game code says "draw a line here"
+  whenever it likes; the engine collects the requests and draws them
+  later. Like `console.log`, but in the 3D world.
+
+**Research decided (D51–D54):**
+- **One frame encoder a frame, made by the runtime** (D51). The game
+  draws into the encoder it is lent; the overlay adds its pass after it;
+  the runtime submits once. A second submit measured +11 µs (Vulkan),
+  +18 µs (DX12), +50 wgpu allocations. The runtime owns the `GpuTimer`.
+- **The overlay** (D52): a 240-frame graph (bars of frame time coloured
+  against the display's refresh, lines for CPU and GPU time), p50 / p99 /
+  worst rebuilt 4 times a second, a flame chart of the slowest frame of
+  each second, counters. A realistic overlay builds in ~11 µs. Floats are
+  formatted by hand (5× faster than `write!`). `last_frame_zones` stops
+  sorting (90% of its cost).
+- **Debug draw** (D53): free functions on per-thread queues (as cheap as
+  a `&mut Vec`; a shared lock is 3× slower, 15–35× under contention).
+  Shapes from a tick last until the next tick (Bevy's rule, no flicker at
+  144 Hz). Compiled out with a feature.
+- **F12** (D54): copy the trace under its lock, encode and write it on a
+  background thread. Encoding took up to 110 ms and the write up to
+  320 ms on Windows: too long for the frame's thread.
+
 **Steps:**
-1. Frame graph: one bar per recent frame, green / yellow / red against the
-   budget, with p50 / p99 / worst as text. CPU and GPU time.
-2. Flame chart of the last frame's zones.
-3. Counters: kiln allocations per frame (must be 0), renderer allocations
-   (D22), draw calls, instances, ticks this frame.
-4. `DebugDraw`: lines, boxes, spheres and text in 2D and 3D, queued from
-   anywhere during `update`, drawn last, cleared each frame. An axis gizmo.
-5. F1 toggles the overlay. F12 exports a Perfetto trace of the last ~4 s.
+1. The runtime makes the frame's `FrameEncoder` and owns the `GpuTimer`;
+   `RenderCtx` lends the encoder; the sandbox draws through it. `Pass`
+   counts draw calls and instances.
+2. `kiln-trace`: `last_frame_zones` without the sort; the platform
+   reports each frame's CPU time without its waits; the history copy for
+   background export.
+3. `kiln-debug`'s overlay: frame graph, numbers, flame chart (F2
+   freezes), counters, a fixed-point number writer.
+4. `DebugDraw`: 2D and 3D shapes, text at a world point, the axis gizmo;
+   per-thread queues; tick and frame lifetimes; the `kiln-debug` feature.
+5. F1 toggles the overlay, F12 exports; the runtime takes these keys
+   from the game's input.
 6. Turn the `unused_dependencies` lint back on (root `Cargo.toml`).
 
 **Measure it:** the overlay's own zone: well under 0.2 ms CPU.

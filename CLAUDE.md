@@ -105,7 +105,7 @@ only while the user is at the machine.
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D48)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D54)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -255,8 +255,27 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
 - Hand test done (D50): resizing by the corner 80–95 fps (was 31–40),
   minimized keeps ticking, 144 Hz monitor 140 fps at exactly 60 ticks/s.
 
-**Next session: Phase 7 research** (`kiln-debug`, the overlay; ROADMAP
-Phase 7).
+**Phase 7 research decided** (D51–D54; numbers in DECISIONS):
+- D51: the **runtime makes the frame's `FrameEncoder`** and owns the
+  `GpuTimer`; the game draws into the encoder `RenderCtx` lends it, the
+  overlay adds a pass, one submit. A second submit: +11 µs Vulkan,
+  +18 µs DX12, +50 wgpu allocs, ~2 ms on llvmpipe.
+- D52: overlay = 240-frame graph (frame bars vs display refresh; CPU
+  and GPU lines, GPU filled in 1–2 frames late by frame number),
+  p50/p99/worst rebuilt 4×/s, flame chart of each second's slowest frame
+  (F2 freezes), counters (allocs, draws, instances, ticks, `counter!`s).
+  Hand-written float formatting (47 → 10 ns). `last_frame_zones` drops
+  its sort (90% of its cost). F1/F2/F12 are taken from the game's input.
+- D53: `kiln::debug::line(..)` etc. are free functions on **per-thread
+  queues** (3.9 ns a line; a `static Mutex` is 11.7 ns and 15–35× worse
+  contended). Tick shapes last until the next tick (Bevy 0.14's rule);
+  render shapes one frame. Compiled out by a feature. Drawn on top until
+  Phase 10's depth buffer. 3D needs the game's camera from `RenderCtx`.
+- D54: F12 copies the trace under the lock and **encodes and writes on a
+  background thread** (encode up to 110 ms; writing into the WSL folder
+  from Windows up to 320 ms).
+
+**Next session: Phase 7 build** (ROADMAP Phase 7, steps 1–6).
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in

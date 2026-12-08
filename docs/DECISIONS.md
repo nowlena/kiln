@@ -2419,3 +2419,289 @@ then fly on the 144 Hz monitor.
 While resizing, frames run faster than the monitor: after each
 reconfigure the first acquire doesn't wait for vsync. The animation kept
 running throughout.
+
+---
+
+## D51. One frame encoder per frame, owned by the runtime
+
+*2026-12-08, Phase 7 research.*
+
+**Question:** the overlay is drawn by the engine, after the game. Does it
+record into the game's `FrameEncoder` (one submit a frame), or make its
+own encoder and submit again (two)? Today the game makes the encoder and
+the `GpuTimer` itself, so the engine can't reach either.
+
+**Evidence** (scratch program, 1920×1080 offscreen; a scene pass of 1,200
+3D lines and an overlay pass of 2,078 canvas instances; the two ways
+alternate frame by frame, so a slow or cold core (D43) hits both alike;
+CPU time to record and submit, waiting for the GPU between frames; p50 of
+400 frames each, two runs):
+
+| | Vulkan (RTX) | DX12 (RTX) | llvmpipe (WSL2) |
+|---|---|---|---|
+| One encoder, one submit | 30.6–30.8 µs | 45.9–46.7 µs | 54.8 µs |
+| Overlay in its own encoder, second submit | 41.3–41.5 µs | 63.5–64.3 µs | **1,913 µs** |
+| wgpu allocations a frame (one / two) | 100 / 151 | 89 / 137 | 100 / 152 |
+
+The p99s are noisy both ways (90–222 µs). A second encoder also needs its
+own staging belt from the pool, and its passes miss the game's
+`GpuTimer` unless it gets a timer of its own.
+
+**Decision:** **one encoder a frame, made by the runtime.** The runtime
+owns the `GpuTimer`, starts a `FrameEncoder` before `Game::render`, lends
+it to the game in `RenderCtx`, adds the overlay's pass (keeping what is
+drawn) after the game's passes, and submits. The game no longer makes a
+`FrameEncoder` or a `GpuTimer`; it opens passes on the one it is lent.
+The second submit would cost 11 µs (Vulkan) or 18 µs (DX12) and ~50 wgpu
+allocations a frame, and nearly 2 ms on llvmpipe. Owning the timer also
+gives the engine the GPU time per frame for the overlay's graph (D52).
+The runtime rebuilds the timer after a lost GPU (D46), as the game
+rebuilds its renderers. (Lifetimes: `RenderCtx` borrows the encoder,
+which borrows the timer; settled in the build.)
+
+---
+
+## D52. The overlay: what it shows, how often, and what it costs
+
+*2026-12-08, Phase 7 research.*
+
+**Question:** what goes on the overlay (ROADMAP Phase 7), how it reads
+kiln-trace each frame, and how it keeps under its 0.2 ms budget.
+
+**Evidence, reading the trace** (scratch program; main thread plus a
+worker recording nested zones, 1,100 frames of history; p50 per call,
+Linux / Windows; 0 allocations in every case):
+
+| Zones a frame | `frame_stats` | `last_frame_zones` | `last_frame_counters` (10) |
+|---|---|---|---|
+| 30 | 0.94 / 0.80 µs | 0.2 / 0.2 µs | 41 / 100 ns |
+| 300 | 0.67 / 0.70 µs | 3.2 / 3.2 µs | 41 / 100 ns |
+| 3,000 | 0.79 / 0.80 µs | 44 / 44 µs | 41 / 100 ns |
+| 15,000 | 0.95 / 0.80 µs | 292 / 284 µs | 41 / 100 ns |
+
+**`last_frame_zones` is mostly its sort.** Sorting the frame's zones by
+(thread, start) alone takes 2.6 / 37 / 267 µs for 300 / 3,000 / 15,000
+zones, the same on both systems: about 90% of the call. A stable sort
+(Rust's driftsort, which uses runs already in order) is no faster on zones
+in the order the rings hold them (2.9 / 43 / 279 µs); sorting on one
+`u64` key, 2.4 / 35 / 228 µs.
+
+**Evidence, formatting numbers** (into a reused `String`, ns per number;
+Linux / Windows; 0 allocations):
+
+| | p50 | p99 |
+|---|---|---|
+| `write!(s, "{:.2}", x)`, `f32` | 47.4 / 46.9 | 95 / 91 |
+| hand-written fixed point (scale, round to an integer, write digits) | 10.2 / 9.4 | 11 / 13 |
+| `write!(s, "{}", n)`, `u64` | 10.6 / 9.4 | 12 / 13 |
+| hand-written `u64` | 7.7 / 6.2 | 8 / 9 |
+
+The hand-written version gave the same text for every value tested.
+
+**Evidence, a whole overlay** (the D51 program's overlay pass: two
+240-bar graphs, a 100-zone flame chart with a label on each zone, a
+20-line text panel, all of it re-formatted every frame with `write!`;
+2,078 instances): building the `Canvas` takes **10.9–11.3 µs** on Windows
+and 14.3 µs on Linux. The GPU draws scene and overlay together in 9.4 µs
+(DX12) to 15.8 µs (Vulkan). D43 measured the sandbox's overlay pass at
+8.4 µs of GPU.
+
+**How others do it:**
+- Unreal's `stat unit` shows Frame, Game, Draw and GPU, as running
+  averages ("stat Raw" for unfiltered numbers), and `stat unitgraph`
+  plots them
+  ([docs](https://dev.epicgames.com/documentation/en-us/unreal-engine/stat-commands-in-unreal-engine)).
+- Bevy's FPS overlay refreshes its text every 100 ms, shows a smoothed
+  value, and colours graph bars from green at the target to red at the
+  minimum frame rate
+  ([fps_overlay.rs](https://github.com/bevyengine/bevy/blob/main/crates/bevy_dev_tools/src/fps_overlay.rs),
+  [frame_time_graph.wesl](https://github.com/bevyengine/bevy/blob/main/crates/bevy_dev_tools/src/frame_time_graph/frame_time_graph.wesl)).
+- puffin's flame chart shows the latest frame, keeps the 256 slowest
+  frames as well, and pauses on Space
+  ([profile_view.rs](https://github.com/EmbarkStudios/puffin/blob/main/puffin/src/profile_view.rs)).
+  microprofile's old in-game view had a "freeze"
+  ([microprofileui.h](https://github.com/jonasmr/microprofile/blob/bafde894/microprofileui.h)).
+- GPU times arrive late everywhere. Unity's `FrameTimingManager` holds
+  back each frame's whole record four frames so its CPU and GPU numbers
+  come out together
+  ([manual](https://docs.unity.com/en-us/engine/current/manual/analysis/graphics-performance-profiling/profile-rendering/frame-timing-manager/manager)).
+  wgpu-profiler keeps up to 3 frames in flight
+  ([profiler_settings.rs](https://github.com/Wumpf/wgpu-profiler/blob/main/src/profiler_settings.rs)).
+  kiln's `GpuTimer` reads back 1–2 frames late (D41).
+
+**Decision:**
+- **Where:** `kiln-debug` holds the overlay, its renderers and the debug
+  draw (D53). `kiln-runtime` owns one overlay, feeds it each frame and
+  draws it in the frame's encoder after the game (D51).
+- **Frame graph:** the last 240 frames, one bar each: the frame's time
+  (end to end). Its colour is set against the **budget**, which is the
+  display's refresh interval with vsync and otherwise 1/60 s, unless
+  `Config` sets one: green within the budget, yellow up to twice it, red
+  beyond. Two lines over the bars: **CPU** (the frame minus the
+  platform's waits for vsync, the surface and the frame-rate limiter) and
+  **GPU** (the `GpuTimer`, D51). The GPU value is stored by frame number
+  when it arrives, 1–2 frames late, so the newest bar or two have no GPU
+  line yet. That is simpler than holding the whole graph back as Unity
+  does, and shows the CPU at once.
+- **Numbers:** p50, p99 and worst for frame, CPU and GPU over the last
+  512 frames, as `frame_stats` gives them. Percentiles rather than
+  averages, because averages hide stutter. The text is rebuilt **4 times
+  a second**: numbers that change every frame can't be read (Bevy uses
+  10 a second). Between rebuilds each frame redraws the kept text, about
+  1.5 ns a glyph (D43).
+- **Formatting:** `kiln-debug` has a small fixed-point writer for floats,
+  measured 5× faster than `write!`'s `{:.2}`. Integers use `write!`,
+  which is as fast as hand-written code within 3 ns.
+- **Flame chart:** the zones of the **slowest frame of the last second**,
+  replaced once a second, so a spike stays on screen long enough to read.
+  F2 freezes it (puffin's pause). Each frame's duration is known before
+  its zones are read, so `last_frame_zones` is called only for a frame
+  that is the slowest so far in its second.
+- **`last_frame_zones` stops sorting:** zones come grouped by thread, in
+  the order they were recorded (by end time). A flame chart needs no
+  order, and the call gets about 10× cheaper with many zones (3,000
+  zones: 44 µs, of which the sort is 37 µs). The sandbox's printed list
+  sorts for itself.
+- **Counters:** allocations per frame for kiln (red unless 0), the
+  renderer and the platform; draw calls and instances, counted by `Pass`
+  (one addition per draw); ticks this frame and ticks dropped; and the
+  game's own `counter!` values (`last_frame_counters`, 41–100 ns).
+- **Keys:** F1 shows or hides the overlay, F2 freezes the flame chart,
+  F12 exports a trace (D54). The runtime takes these keys out of the
+  input the game sees; `Config` can change them. Phase 8 adds its keys
+  the same way.
+- **Expected cost:** about 11 µs to build, plus 1–5 µs reading the trace,
+  plus its draw in the shared encoder: well under the 0.2 ms budget. The
+  build measures it in the "debug overlay" zone.
+
+---
+
+## D53. Debug draw: per-thread queues, kept until the next tick, compiled out
+
+*2026-12-08, Phase 7 research.*
+
+**Question:** `debug::line(a, b, color)` and friends must be callable
+from anywhere during `update` (ROADMAP Phase 7). How are they queued,
+how long does a shape stay, and what does a shipping build pay?
+
+**Evidence, queueing** (10,000 lines of 32 bytes; ns per line, p50
+(p99); Linux / Windows; 0 allocations once warm):
+
+| Queue | One thread | 4 threads, 2,500 lines each: slowest thread |
+|---|---|---|
+| `&mut Vec` passed in a context | 3.72 (7.4) / 3.63 (7.3) | |
+| `thread_local!` `RefCell<Vec>` | 3.91 (11.2) / 3.82 (7.7) | **15 µs / 77 µs** |
+| `static Mutex<Vec>` | 11.7 (29) / 11.7 (23) | **527 µs / 1,105 µs** |
+
+A thread-local queue costs the same as a `&mut Vec` passed around. One
+shared lock costs 3× as much on one thread and 15–35× under contention.
+
+**The fixed-tick problem.** Ticks run at 60 a second and frames at any
+rate. If shapes from `update` were cleared every frame, a 144 Hz frame
+that runs no tick would draw none: they would flicker. If they were never
+cleared until drawn, a frame running three ticks would draw three copies.
+
+**How others do it:**
+- **Bevy 0.14** ([PR #10973](https://github.com/bevyengine/bevy/pull/10973)):
+  "Gizmos drawn in `FixedMain` now last until the next `FixedMain`
+  iteration runs." Each fixed tick clears a separate buffer and refills
+  it, and every frame draws that buffer plus the frame's own.
+- **Unity** `Debug.DrawLine` takes a duration in seconds; 0 (the default)
+  shows a line for one frame
+  ([docs](https://docs.unity3d.com/ScriptReference/Debug.DrawLine.html)).
+  Lines from `FixedUpdate` blink unless given `Time.fixedDeltaTime`, a
+  common forum fix.
+- **Unreal** `DrawDebugLine(World, Start, End, Color, bPersistentLines,
+  LifeTime, DepthPriority, Thickness)`. It is compiled out of shipping
+  builds (`ENABLE_DRAW_DEBUG`). Its Chaos physics keeps a debug-draw
+  "timeline" per loop, and warns that a global one "will be flickery"
+  ([FChaosDDGlobalFrame](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Chaos/FChaosDDGlobalFrame)).
+- **Threads:** Im3d gives each thread its own context and merges them
+  before drawing ([im3d](https://github.com/john-chapman/im3d)). glampert's
+  debug-draw has a per-thread context or an explicit one
+  ([debug_draw.hpp](https://github.com/glampert/debug-draw/blob/master/debug_draw.hpp)).
+  Bevy 0.18's global `gizmo()` uses one `static Mutex`
+  ([global.rs](https://github.com/bevyengine/bevy/blob/main/crates/bevy_gizmos/src/global.rs)),
+  the slow row in the table.
+- **Shapes:** spheres are 32 segments a circle in Bevy, one every 15°
+  in glampert's, and 8–48 picked by screen size in Im3d. 3D text:
+  glampert projects the world point to the screen and draws 2D glyphs
+  there.
+
+**Decision:**
+- **Free functions, per-thread queues:** `kiln::debug::line(a, b,
+  color)` and the rest, callable from anywhere, like `zone!`. Each thread
+  queues into its own buffer (as kiln-trace and Im3d do). A worker
+  thread hands its batch over once, under one lock, when it flushes
+  (Phase 9's jobs will do it for them); the main thread's batch is taken
+  by the runtime. No per-shape lock.
+- **How long a shape lasts (Bevy's rule):** shapes queued during a tick
+  stay until the next tick runs, so frames with no tick keep showing
+  them and a frame with three ticks shows only the last tick's. Shapes
+  queued anywhere else (in `render`) last one frame. No durations for
+  now: Unity and Unreal have them; add them when a game needs one.
+- **Compiled out:** behind a `kiln-debug` feature (on by default through
+  the `kiln` crate, like tracing). Off, the calls compile to nothing and
+  their arguments aren't evaluated, as with `zone!` and Unreal's
+  `ENABLE_DRAW_DEBUG`.
+- **Shapes:** 2D in pixels: line, rect, rect outline, text. 3D: line,
+  arrow, box (an `Aabb`, or a `Mat4` for an oriented one), sphere (three
+  circles of 24 segments, one every 15°), cross, axes at a transform, and
+  text at a world point (projected, then drawn as 2D glyphs; skipped
+  behind the camera). Plus an **axis gizmo** in a screen corner that
+  turns with the camera.
+- **The camera:** 3D shapes need the game's view and projection. The game
+  passes them each frame from `render` (a `RenderCtx` call). Until it
+  does, 3D shapes are skipped.
+- **On top:** drawn over everything, without depth. Phase 10 adds a depth
+  buffer; then shapes are depth-tested by default, with "on top" as an
+  option (Unreal's `DepthPriority`).
+- **Memory:** fixed capacities, reserved when a thread first queues a
+  shape. Shapes beyond them are dropped and counted on the overlay, never
+  allocated for.
+- Shapes are drawn whether or not F1 shows the overlay's panels.
+
+---
+
+## D54. F12: copy the trace under the lock, encode and write on a thread
+
+*2026-12-08, Phase 7 research.*
+
+**Question:** `export_perfetto` encodes while holding the trace's lock,
+on the calling thread. Is that fast enough for a key press during play?
+
+**Evidence** (`write_perfetto` into memory with the history the D52 runs
+left, then the file written; Linux / Windows):
+
+| Zones held | Encode | Size | Write to the working folder | Write to the temp folder |
+|---|---|---|---|---|
+| 33,000 | 5.0 / 5.3 ms | 1.7 MB | 0.5 / 10 ms | 0.3 / 0.8 ms |
+| 330,000 | 75 / 58 ms | 15 MB | 14 / **148 ms** | 2.7 / 3.7 ms |
+| 524,288 (both rings full) | 87–112 / 88–89 ms | 22 MB | 6–9 / **288–321 ms** | 9–18 ms |
+
+The Windows `.exe` runs in a WSL folder (`\\wsl.localhost\...`, D23,
+D40), which is slow to write. Encoding costs 150–230 ns a zone, mostly a
+global sort of every begin and end. Copying two full zone rings (2 × 4 MB)
+took 0.12 ms (Linux) and 0.28 ms (Windows) into reused memory. Into new
+memory it took the same at p50, and up to 4.5 ms (Linux p99) or 0.74 ms
+(Windows p99) when the pages were fresh.
+
+**How others do it:** microprofile writes its dump inside `Flip`, holding
+its lock, and hides the spike from its own statistics
+([microprofile.cpp](https://github.com/jonasmr/microprofile/blob/master/microprofile.cpp)).
+Unreal's `Trace.SnapshotFile` writes the ring of recent events to a file
+([docs](https://dev.epicgames.com/documentation/en-us/unreal-engine/trace-in-unreal-engine-5)).
+No source found describes copying and then encoding on another thread,
+so this part is kiln's own design.
+
+**Decision:** **copy under the lock, encode and write on a background
+thread.** F12 takes the lock just long enough to copy the history (at
+most ~1 ms, a few ms the first time), then a thread encodes and writes
+it and prints the path. Encoding on the frame's thread would be a 5–110
+ms hitch, and the write up to 320 ms more on Windows. One export at a
+time: F12 during an export is ignored. The export allocates. That is
+allowed for an on-demand action (the zero-allocation rule is for steady
+frames); the overlay marks the frame. Everything the rings hold is
+exported: at least 4 s at 1,000 zones a frame and 60 fps, and longer with
+fewer zones. A faster encoder (no global sort) can wait: once off the
+frame, its speed only delays the file.
