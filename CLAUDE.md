@@ -244,7 +244,6 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   polls on a thread every 8 ms.
 - WSLg minimize: no resize event, frames slow to ~115 ms, and a program
   can't un-minimize itself.
-
 - Hand test on Windows (D47): capture (`Locked`, `Confined`) holds,
   Alt+Tab frees it and refocus relocks; raw motion only while focused; a
   1,000 Hz mouse costs ~110–150 µs/frame of winit time captured, ~400 µs
