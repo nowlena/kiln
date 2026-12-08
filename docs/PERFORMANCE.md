@@ -275,7 +275,7 @@ does for free: they compile to the same loop you'd write by hand.
 | Tool | What for | How |
 |---|---|---|
 | The overlay (Phase 7) | Per-frame zones, allocs, frame times | F1 in game |
-| Perfetto | Timeline of many frames | F12 export, open at ui.perfetto.dev |
+| Perfetto | Timeline of many frames | `kiln::trace::export_perfetto(path)` (F12 in game from Phase 7), open at ui.perfetto.dev |
 | `cargo clippy` | Lints for slow or suspicious code | `cargo clippy --workspace` |
 | `samply` | Whole-program sampling profiler | `cargo install samply`, `cargo build --profile profiling`, `samply record target/profiling/sandbox` |
 | `perf` | The Linux kernel profiler | May need extra setup under WSL2; try samply first |

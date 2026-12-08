@@ -15,3 +15,18 @@ enabled = []
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+# These need the `enabled` feature (zones compile to nothing without it).
+# `cargo test --workspace` turns it on through the `kiln` crate; alone:
+# `cargo test -p kiln-trace --features enabled`.
+[[test]]
+name = "recording"
+required-features = ["enabled"]
+
+[[bench]]
+name = "trace"
+harness = false
+required-features = ["enabled"]

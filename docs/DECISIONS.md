@@ -212,3 +212,131 @@ Interval" (ACM TOMACS 2019).
 | `Rng::below(6)` | 0.89 |
 
 Rerun after any change to `kiln-math`. A slowdown here is a bug.
+
+---
+
+## D9. Read time from the CPU's cycle counter (`rdtsc`)
+
+*Phase 2 research.*
+
+**Evidence** (development machine, under WSL2):
+
+| | Cost |
+|---|---|
+| `Instant::now()` (the OS clock, via the kernel's vDSO) | 18.1 ns |
+| `rdtsc` (the CPU's time-stamp counter) | 7.9 ns |
+| `rdtscp` (waits for earlier instructions to finish) | 14.7 ns |
+| Complete zone, `Instant`-based | 39.8 ns |
+| Complete zone, `rdtsc`-based | **15.8 ns** |
+
+The `rdtsc` zone costs exactly its two clock reads, so there is no
+overhead left to remove. Tracy, the leading game profiler, also uses plain
+`rdtsc`, not `rdtscp`, because waiting for earlier instructions would skew
+the measurements of the enclosing zones. The CPU reports `constant_tsc`,
+`nonstop_tsc` and `tsc_reliable`: the counter ticks at a fixed rate whatever
+the CPU's speed or power state, and Linux under WSL2 uses it as its clock
+source. Across 8 threads, tick-derived times matched `Instant` within 0.25 µs.
+
+**Decision:** zones read `rdtsc` on x86-64 and fall back to `Instant`
+elsewhere. `_rdtsc` requires `unsafe` in Rust (checked by compiling it), so
+`kiln-trace` holds the workspace's second `unsafe` block: one line, with a
+`// SAFETY:` comment, in `crates/trace/src/clock.rs`.
+
+**Sources:** Tracy's switch from `rdtscp` to `rdtsc` (commit discussion,
+mirrored at <https://gitea.hak8or.com/mirrors/tracy/commit/c774534b47756544802b87b69673217a1769d5d6>);
+<https://en.wikipedia.org/wiki/Time_Stamp_Counter>.
+
+---
+
+## D10. Measure the tick rate continuously; never assume it
+
+*Phase 2 research.*
+
+**Evidence:** the kernel reports a 4.6999 GHz processor, but the counter
+measured against `Instant` runs at **4.4657 GHz**, so assuming the reported
+frequency would make every timing 5% wrong. The measured rate is stable to 6
+digits across 10 ms to 1 s windows. Over 3 s it reads 0.1% lower, because
+WSL2 continually adjusts `Instant`'s clock to stay in sync with Windows.
+
+**Decision:** `Calibration` records a tick/`Instant` pair at startup and
+re-derives the rate from the full span at every `end_frame` (one `Instant`
+read per frame). Timings are accurate to about 0.1%, which is plenty for
+profiling. Raw ticks are stored; conversion happens only when reading or
+exporting.
+
+---
+
+## D11. Recording design: per-thread buffers, flushed once per frame
+
+*Phase 2 design, informed by Tracy and puffin.*
+
+- **Hot path:** a zone opens with one atomic load (its name id, a plain `mov`
+  on x86) and a thread-local depth increment. Then the clock is read. On
+  close, the clock is read first, then 16 bytes are appended to the
+  thread's own buffer. No locks, no allocation, no shared cache lines.
+  Measured: **15.5 ns per zone**, flat with nesting depth.
+- **Records are 16 bytes:** a 64-bit start tick plus 40 bits of duration
+  (about 4 minutes, so long loading hitches still fit), a 16-bit interned
+  name and an 8-bit depth.
+- **Names** are interned to `u16` ids once per call site (a `static` inside
+  the `zone!` expansion), deduplicated by string.
+- **Flush:** each thread hands its batch to a global collector once per frame
+  (the main thread inside `end_frame`, which measured **0.17 µs** for 1,000
+  zones). The collector keeps fixed-size rings: 262,144 zones per thread
+  (about 4 s at 1,000 zones per frame) and 1,024 frames. Memory never grows.
+- **Short-lived threads:** a thread's slot is freed when the thread exits,
+  and reused by the next thread with the same name. Without this, a game
+  starting a fresh worker each frame would leak 4 MB per frame (caught
+  while writing the sandbox).
+- **Overflow:** if a thread records more than 65,536 zones between flushes,
+  extra zones are counted as dropped (`FrameStats::dropped_zones`), never
+  allocated.
+
+---
+
+## D12. Export: Perfetto's native protobuf format, hand-written
+
+*Phase 2 research.*
+
+**Evidence:** Perfetto's documentation calls the Chrome JSON format legacy,
+supported "best effort", and recommends its native `TrackEvent` protobuf
+format. The same synthetic capture (70,080 zones, 240 counter samples) was
+written both ways:
+
+| Format | Size | Time to encode |
+|---|---|---|
+| Chrome JSON | 5.37 MB | 7.45 ms |
+| Perfetto protobuf | **2.63 MB** | **3.72 ms** |
+
+Both loaded in Perfetto's `trace_processor` (v59.1) with identical slice
+counts, depths and durations. Protobuf also keeps exact integer
+nanoseconds, where JSON uses floating-point microseconds.
+
+**Decision:** export Perfetto protobuf, written by hand (about 250 lines,
+no dependency). Field numbers come from Perfetto's `.proto` files. Every
+export was checked with `trace_processor`: the sandbox's 300-frame trace
+loads with 0 import errors and correct zones, depths, threads and counters.
+The integration test decodes the output with a small protobuf reader, so
+`cargo test` checks the format without the external tool.
+
+**Sources:** <https://perfetto.dev/docs/getting-started/other-formats>;
+<https://perfetto.dev/docs/getting-started/converting>.
+
+---
+
+## D13. Phase 2 baseline benchmarks
+
+*Phase 2 result. `cargo bench -p kiln-trace --features enabled`.*
+
+| Operation | Cost |
+|---|---|
+| Empty zone | 15.5 ns |
+| Zone nested 3 deep (per zone) | 15.5 ns |
+| `counter!` | 7.9 ns |
+| `end_frame` (handing over 1,000 zones) | 0.17 µs |
+| `frame_stats` (512 frames) | 0.98 µs |
+| `last_frame_zones` (1,000 zones) | 3.4 µs |
+| Export everything kept (262k zones, 11 MB) | 40 ms |
+
+With the `enabled` feature off, `zone!` and `counter!` expand to nothing:
+zero cost.

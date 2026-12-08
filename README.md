@@ -4,7 +4,7 @@ A 3D game engine built from the ground up in Rust.
 It renders in software: every pixel is computed on the CPU by code written
 here, with no GPU API in between.
 
-**Status:** Phase 1 of 15 done (`kiln-math`). See [docs/ROADMAP.md](docs/ROADMAP.md).
+**Status:** Phases 1–2 of 15 done (`kiln-math`, `kiln-trace`). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Goals:
 
@@ -26,7 +26,8 @@ Goals:
    `sudo apt install build-essential`
 2. `cargo test --workspace`: every test should pass
 3. `cargo bench -p kiln-math`: speed of the math layer on your machine
-4. `cargo run -p sandbox`: should print a hello message
+4. `cargo run -p sandbox --release`: profiles 300 frames of fake work and
+   writes `sandbox.pftrace`; open it at <https://ui.perfetto.dev>
 
 Builds target the machine's own CPU (`.cargo/config.toml`, decision D2).
 

@@ -93,8 +93,10 @@ index or handle, not a reference. `docs/RUST_PRIMER.md` explains why.
   file) returns `Result`. Per-frame code does not fail. It uses
   `debug_assert!` for "this should never happen" checks, which are removed
   in release builds.
-- **`unsafe` lives only in `kiln-alloc`** unless reviewed and given a
-  `// SAFETY:` comment. The workspace denies it everywhere else.
+- **`unsafe` is fenced.** The workspace denies it. The exceptions, each
+  reviewed and commented with `// SAFETY:`, are `kiln-alloc` (an allocator
+  is unsafe by nature) and one line in `kiln-trace` that reads the CPU's
+  cycle counter (docs/DECISIONS.md, D9).
 - **Size assertions on hot structs:**
   `const _: () = assert!(size_of::<ZoneEvent>() == 12);` makes the build fail
   if a struct grows by accident.

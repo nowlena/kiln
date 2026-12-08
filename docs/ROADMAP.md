@@ -40,7 +40,7 @@ walk through a concept. Pasting the whole error message helps the most.
 |---|---|---|
 | 0 | Rust basics | Optional now: Claude writes the code |
 | 1 | `kiln-math` | Vectors, matrices, the camera math. **Done** |
-| 2 | `kiln-trace` | Zones, frame stats, Perfetto timelines |
+| 2 | `kiln-trace` | Zones, frame stats, Perfetto timelines. **Done** |
 | 3 | `kiln-alloc` | Allocation counting |
 | 4 | `kiln-platform` | A window with pixels |
 | 5 | `kiln-render` part 1 | 2D drawing, text, and a spinning wireframe cube |
@@ -133,79 +133,38 @@ evidence for every choice: `docs/DECISIONS.md`, entries D2–D8.
 
 ---
 
-## Phase 2: `kiln-trace`, observability before pixels (1–2 weeks)
+## Phase 2: `kiln-trace` (done)
 
-The heart of "measurement from the start". Build it before there's anything
-to draw, and test it on a busy loop in the sandbox.
+Observability before pixels: profiling zones, counters, frame statistics,
+and export to Perfetto. Research and evidence: `docs/DECISIONS.md`, D9–D13.
 
-**Rust you'll learn:** `std::time::Instant`, the `Drop` trait (ch. 15.3),
-`thread_local!` with `RefCell` (ch. 15.5), `macro_rules!` (ch. 20 "Macros"), cargo
-features, fixed-size ring buffers, writing files (`std::fs::File`,
-`std::io::Write`).
+**Built:**
+- `zone!("name")`: times the rest of the block. 15.5 ns, no locks, no
+  allocation, any thread. Compiles to nothing without the `enabled` feature.
+- `counter!("name", value)`: a per-frame number, graphed in Perfetto.
+- `end_frame()`: closes a frame and hands the main thread's zones over.
+  `flush_thread()` does the same for worker threads.
+- `frame_stats()`: last / p50 / p99 / worst frame time over 512 frames, plus
+  dropped zones.
+- `last_frame_zones(&mut vec)` and `last_frame_counters(&mut vec)`: what
+  the Phase 7 overlay will draw. They reuse the caller's buffer.
+- `export_perfetto(path)`: the last ~4 seconds as a Perfetto protobuf trace,
+  with one row per thread, a frames row, and counter graphs.
+- Thread naming with `set_thread_name`, and slot reuse for short-lived threads.
 
-**Engine ideas:**
-- A **zone** is a named span of time. Zones nest: `frame > update > physics`.
-- A **ring buffer** keeps the last N items in a fixed array, overwriting the
-  oldest. Memory stays bounded forever.
-- **p99 frame time** means "99% of frames were faster than this". It catches
-  the stutters averages hide.
+**How it works:** the CPU cycle counter (`rdtsc`), calibrated against the
+OS clock every frame. 16-byte records go into per-thread buffers, which are
+flushed once per frame into fixed-size rings. See `crates/trace/src/lib.rs`.
 
-**Steps:**
-1. **Frame stats.** `FrameStats` holding `[f32; 512]` frame times plus a
-   write index. Methods: `push(ms)`, `p50()`, `p99()`, `worst()`. For the
-   percentiles, copy into a preallocated scratch array and sort it (no
-   allocation).
-2. **Name interning.** Zone names are `&'static str`. Keep a small table
-   (`Vec<&'static str>`, allocated once) and give each name a `u16` id, so a
-   recorded zone stores 2 bytes instead of a 16-byte string reference.
-3. **The zone event.** About 12 bytes:
-   ```rust
-   #[derive(Clone, Copy)]
-   struct ZoneEvent { name: u16, depth: u8, _pad: u8, start_ns: u32, end_ns: u32 }
-   ```
-   Times are nanoseconds since the frame started, so `u32` is enough.
-4. **The tracer.** Owns a ring of the last ~240 frames, each with room for a
-   fixed number of zones (e.g. 256). Store it in a `thread_local!` so
-   `zone!` works from anywhere without passing it around.
-5. **The guard.** `ZoneGuard::begin(name)` records the start and nesting
-   depth. Its `Drop` impl records the end. Rust runs `Drop` automatically at
-   the end of the scope.
-6. **The macro.** Define it twice, once per feature setting:
-   ```rust
-   #[cfg(feature = "enabled")]
-   #[macro_export]
-   macro_rules! zone {
-       ($name:expr) => { let _zone = $crate::ZoneGuard::begin($name); };
-   }
-   #[cfg(not(feature = "enabled"))]
-   #[macro_export]
-   macro_rules! zone { ($name:expr) => {}; }
-   ```
-   Two traps hide in those lines:
-   - It must be `let _zone`, **not** `let _`. `let _ = x` drops `x`
-     immediately, so the zone would measure nothing.
-   - The `#[cfg]` must be on the macro *definitions*. A `#[cfg]` written
-     *inside* the macro body would check the features of the crate that
-     *calls* it.
-7. **Counters.** `counter("allocs", value)` stores a per-frame number next to
-   the zones.
-8. **Export.** `export_chrome_trace(path)` writes the recorded frames as JSON
-   in the Chrome Trace Event format, by hand with `write!`:
-   ```json
-   {"traceEvents":[
-     {"name":"update","ph":"X","ts":1200.5,"dur":310.2,"pid":1,"tid":1}
-   ]}
-   ```
-   `ts` and `dur` are microseconds. `"ph":"X"` means "complete event".
-9. **Try it in the sandbox:** loop 300 times, with zones around some fake
-   work (summing a big array, sorting), end a frame each loop, export, and
-   open the file at <https://ui.perfetto.dev>.
+**Try it:** `cargo run -p sandbox --release` profiles 300 frames of fake work
+on two threads, prints statistics and the last frame's zones, and writes
+`sandbox.pftrace`. Open that file at <https://ui.perfetto.dev>.
 
-**Measure it:** time 1,000,000 empty zones and divide. Aim for under ~50 ns
-per zone in release (`Instant::now()` is roughly 20 ns on Linux). Then build
-with the feature off and check the cost drops to zero.
-
-**Done when:** you can see your sandbox's zones as a timeline in Perfetto.
+**Checked by:** 10 tests, including an end-to-end test (nested zones, worker
+threads, counters, statistics, and decoding the exported protobuf), plus
+validation of real exports with Perfetto's `trace_processor` v59.1 (0 import
+errors). `cargo bench -p kiln-trace --features enabled` measures tracing's
+own cost.
 
 ---
 
