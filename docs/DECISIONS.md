@@ -2192,3 +2192,230 @@ the phase that takes gamepads up starts here:
 
 **Sources:** <https://docs.rs/gilrs/0.11.2/gilrs/>;
 <https://gitlab.com/gilrs-project/gilrs> (README: libudev, WGI focus).
+
+---
+
+## D49. Phase 6's game loop, input and failure policy, as built
+
+*2026-12-08, Phase 6 build.* Carries out D44–D48.
+
+**The shape.** A game implements `Game` (`setup_gpu`, `update`,
+`render`) and calls `kiln::run(config, &mut game)`. The platform owns
+winit's loop and calls a `FrameHandler`; the runtime's `Runner` is that
+handler and calls the game through `&mut dyn Game` (D44).
+
+```text
+platform  OS events → a fresh InputState per frame; a resize is only noted
+platform  GPU lost? rebuild (D46). Resize noted? reconfigure once.
+runtime   fold the frame's input into the ticks' input
+runtime   clock.advance(dt) → 0..=8 ticks; each: actions.evaluate, game.update, end_tick
+runtime   game.render(alpha) if there is a target
+platform  present, acquire (the vsync wait), limiter, counters
+```
+
+**`kiln-input`** (D47):
+- `Key`: 105 keys by physical position (letters, digits, F1–F12, the
+  editing block, modifiers, punctuation, the keypad, Intl `\`), from one
+  table that also gives `Key::ALL` and English names. The first five
+  numbers (Escape and the arrows) are unchanged.
+- `MouseButton` (left, right, middle, back, forward) in a `ButtonSet`;
+  `InputState` adds mouse down / pressed / released, the cursor
+  (`Option<Vec2>`, physical pixels), `motion` and `wheel` (notches).
+  80 bytes, `Copy`.
+- **Input arrives per frame and is folded per tick.** The platform fills
+  a fresh `InputState` each frame; the runtime `accumulate`s it into the
+  ticks' state (held keys and the cursor replaced; presses, releases,
+  motion and wheel added). A press during a frame that runs no tick (144
+  Hz, 60 ticks/s) is seen by the next tick, once. A property test checks
+  that folding frames gives exactly what feeding every event straight in
+  gives, over random events and 0–3 ticks a frame. `render` gets the
+  frame's own input, for view-only things.
+- **Actions:** `Action(u8)` (≤ 64) and `Axis(u8)` (≤ 8); `ActionMap`
+  is a `Vec` of bindings (`bind(action, key or button)`,
+  `bind_axis(axis, negative, positive)`), evaluated once per tick into an
+  `ActionState` (three 64-bit sets and 8 axis values). An action is
+  *pressed* when it goes from up to down or is tapped within a tick;
+  pressing a second bound key while the first is held is not a new press.
+  `axis_pair` gives a direction no longer than 1 (diagonals aren't
+  faster).
+
+**`kiln-render`:**
+- `Camera`: position, yaw (positive turns left), pitch, `fov_y` (70°),
+  `near`; `forward`, `right`, `up`, `view`, `proj`, `view_proj`, `lerp`
+  (no angle wrapping, so interpolation never takes the long way round).
+  Its view matrix matches `Mat4::look_to_rh` within 1e-4 over 1,000
+  random cameras.
+- `Gpu::is_lost()`: a flag the device-lost callback sets.
+  `Gpu::simulate_loss()` destroys the device. **Finding:** wgpu calls the
+  lost callback for a *destroyed* device only at a poll once its queue is
+  empty (a real loss calls it at once). D46's probe polled an idle device;
+  after a frame's submit the queue isn't empty, and once frames stop
+  drawing nothing polls again, so the loss was never noticed (found by
+  the window test). `simulate_loss` now waits for the queue.
+- A wgpu error nothing caught panics in debug builds (a test checks it)
+  and is printed, at most 10 times, in release (D46).
+- The shader watcher drops files whose renderer is gone. Without that,
+  each GPU rebuild added every shader file to the poll list again, at
+  about 1 ms per file per poll on Windows (D40).
+
+**`kiln-platform`** (D46, D47):
+- `Frame`: `input` (since the last frame), `gpu: Option` (only `None`
+  while a lost GPU is being rebuilt), `target: Option`, `window`
+  (`WindowState`: size, scale factor, focused, minimized, mouse
+  captured), `dt: Duration`, `index`, `allocs`; requests `quit`,
+  `capture_mouse`, `request_size`, `set_minimized`. `Frame::headless`
+  builds one by hand, so tests and benchmarks run the real `Runner` with
+  no window.
+- **Merged resizes:** `Resized` only stores the size; the next frame
+  reconfigures once.
+- **Lost GPU:** checked at each frame's start, before anything touches the
+  GPU: drop the surface, then the GPU (`Gfx`'s field order), open both
+  again, call `start` (the game's `setup_gpu`) again. Retried every
+  second; `PlatformError::DeviceLost` after 10 s. Ticks keep running.
+- **Wayland finding:** a frame that presents nothing (minimized, lost GPU)
+  is retried, but winit on Wayland delivers `RedrawRequested` only after
+  the compositor's "frame done", which never comes when nothing was
+  presented. The loop then spun at 100% CPU and never drew again. Now
+  `about_to_wait` runs paused retries itself (every 16 ms), and any
+  requested redraw that hasn't arrived within 250 ms.
+- **Mouse:** buttons, cursor, wheel (a touchpad's pixels count 40 to the
+  notch). Capture is `Locked`, else `Confined`, plus a hidden cursor.
+  Losing focus frees it and releases every key and button; the first
+  click back captures it again and isn't passed to the game. Raw motion
+  counts only while captured; otherwise motion is the cursor's movement
+  (D47's absolute-device bug can't reach it).
+- `WindowConfig::max_fps`: sleeps out the rest of a frame (`KILN_MAX_FPS`).
+- The keyboard table is generated from `kiln-input`'s key list; a test
+  checks every `Key` has exactly one winit `KeyCode`.
+
+**`kiln-runtime`** (D45): `FixedClock` keeps the leftover in ns × rate
+(`u64`), runs a tick per 10⁹, at most 8 a frame, and counts the rest as
+dropped; `alpha` is the leftover over 10⁹. `Config` (window, ticks per
+second, max ticks per frame, actions, max frames; `with_env` reads
+`KILN_FRAMES`, `KILN_UNCAPPED`, `KILN_MAX_FPS`). `UpdateCtx`: tick input,
+actions, `dt = 1/60`, tick number, window, `quit`, `capture_mouse`.
+`RenderCtx`: GPU, target, `alpha`, real `dt`, frame input, window, frame
+number, ticks, allocations. `run` returns ticks run and dropped and the
+time covered.
+
+**Sandbox:** fly through a 10×10 grid of spinning wireframe cubes (1,264
+line segments): WASD, Q/E or Ctrl/Space, Shift, arrows; click for
+mouse-look, Escape frees the mouse, then quits. Camera and spin are
+interpolated between ticks. Phase 3's fake work now runs per tick; Phase
+4's triangle swarm is behind T. `KILN_LOSE_GPU_AT=n` destroys the GPU
+after frame `n`.
+
+**Tests:** clock (exact counts at 30/60/144 Hz and uncapped; a random
+property test that ticks run plus dropped always equal the whole ticks
+owed; the cap), the runner (the same distance at 30, 60, 144 Hz and
+uncapped; a press between ticks seen once; quit, capture and max frames),
+input and actions (random-event models), the camera, the key table, the
+lost-GPU flag with work in flight, a GPU rebuilt and drawing the same
+pixels, a validation error panicking. End to end: `zero_alloc` now runs
+the sandbox through the real `Runner` (flying, mouse captured, 144 Hz
+frames, 0 or 1 ticks each) and checks 0 kiln allocations, the exact tick
+count and the distance flown. `crates/platform/tests/window.rs` (opt-in,
+`KILN_WINDOW_TEST=1`: it opens a window) drives the real loop through a
+resize every frame, a lost GPU, capture on and off, and on Windows
+minimize and restore.
+
+**Known gaps:**
+- The frame that rebuilds a lost GPU allocates (~43 kiln allocations:
+  new renderers), as setup does.
+- `kiln-trace`'s frame statistics count everything before the first
+  frame as frame 0, so a short run's "worst" shows startup (601 ms in a
+  300-frame run).
+- WSLg ignored `request_size` (the window stayed 1280×720).
+
+---
+
+## D50. Phase 6 measurements
+
+*2026-12-08.* Windows: native `.exe`, release, RTX 5070 Ti (Vulkan unless
+noted), the 60 Hz monitor. Linux: WSL2.
+
+**Ticks per second** (`KILN_FRAMES` runs of the sandbox; "owed" is the
+time covered × 60):
+
+| Pacing | Frames/s | Ticks run | Time | Owed | Dropped |
+|---|---|---|---|---|---|
+| Vsync (Fifo, 60 Hz) | 60.1 | 898 | 14.974 s | 898.42 | 0 |
+| Uncapped (Immediate) | 5,011 | 143 | 2.395 s | 143.67 | 0 |
+| `KILN_MAX_FPS=30` | 29.8 | 604 | 10.081 s | 604.87 | 0 |
+
+Every run ran exactly the whole ticks owed. The runner's own test does
+10 simulated seconds at 30, 60, 144 Hz and ~1,400 fps: 600 ticks each and
+the same position to the bit.
+
+**Input age** (D25; counter "input age ms", from the frame's start to the
+present, 900 vsync frames): **p50 1.10 ms**, p99 2.30 ms, max 6.25 ms.
+That is the frame's own work (ticks p50 786 µs, of which the sort is most;
+drawing 182 µs), so the vsync wait still falls between frames.
+
+**Lost GPU** (`KILN_LOSE_GPU_AT=300`, release):
+
+| | Rebuild (GPU + surface + `setup_gpu`) | of which `setup_gpu` | Longest frame | Ticks dropped |
+|---|---|---|---|---|
+| Vulkan | 194 ms | 57 ms | 210 ms | 4 |
+| DX12 | 229 ms | 87 ms | 248 ms | 6 |
+| WSLg (llvmpipe, debug) | 25 ms | | | |
+
+D46 estimated 180–215 ms. The window test's debug build took 584 ms
+(Vulkan) and 394 ms (DX12).
+
+**Window test** (`KILN_WINDOW_TEST=1`; Vulkan and DX12 on Windows, WSLg):
+all cases pass. A resize requested every frame: p50 18.0 ms on Windows
+(both APIs), 35 ms on WSLg. Minimized: 31 frames ran in 0.5 s (one every
+16 ms), none drew. Capture with focus worked and was freed.
+
+**Benchmarks** (`cargo bench -p kiln-input`, `cargo bench -p
+kiln-runtime`; Linux / Windows):
+
+| Case | Linux | Windows |
+|---|---|---|
+| `ActionMap::evaluate`, 8 bindings | 11.4 ns | 11.0 ns |
+| … 32 bindings | 39.9 ns | 39.1 ns |
+| … 64 bindings | 78.1 ns | 76.5 ns |
+| … 128 bindings | 161 ns | 157 ns |
+| `InputState::key_event` | 2.40 ns | 2.34 ns |
+| `InputState::accumulate` | 2.35 ns | 2.29 ns |
+| `FixedClock::advance` | 2.3 ns | 2.2 ns |
+| `Runner::frame`, idle game, 24 bindings, 60 Hz (1 tick) | 37.6 ns | 37.4 ns |
+| … 144 Hz (0 or 1 ticks) | 20.4 ns | 20.4 ns |
+| … 30 Hz (2 ticks) | 69.7 ns | 68.9 ns |
+
+The engine's own cost around a game is under 0.1 µs a frame; D47's
+"well under a microsecond" for a few dozen bindings holds.
+
+**Allocations:** kiln 0 per frame (window and `zero_alloc`, llvmpipe and
+the RTX). wgpu 140–157 per frame in the window (Vulkan); the Phase 5
+sandbox, measured the same way, made 142–160. `zero_alloc`: 102–104.
+winit 0.
+
+**Edit-to-run** (D28; best of 3, launch excluded):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.46 s | 0.45 s | 0.46 s | 0.48 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.55 s | 0.55 s | 0.54 s | 0.58 s | 5 s |
+| Engine (`crates/platform/src/lib.rs`) | 0.67 s | 0.62 s | 0.63 s | 0.59 s | 5 s |
+
+The game edit is 0.07 s slower than Phase 5's (the sandbox grew); D44's
+`dyn Game` keeps the loop out of the game's build.
+
+**Hand test** (the user at the machine; release, Vulkan, one 140 s run,
+read from the Perfetto export): fly with mouse-look, Alt+Tab while
+captured, free the mouse, resize by the corner, minimize and restore,
+then fly on the 144 Hz monitor.
+
+| Part | Frames | Ticks | Notes |
+|---|---|---|---|
+| Flying, 60 Hz monitor | 60/s | 60/s | |
+| **Resizing by the corner, 17.4 s** | **80–95/s** (avg 86.8; gap p50 10.2 ms, worst 52 ms) | 60/s | 1,430 resizes, one reconfigure per frame, p50 7.6 ms, worst 32.6 ms. D47 measured **31–40 fps** before merged resizes |
+| Minimized, ~5 s | none drawn | 60/s | frames kept ticking |
+| 144 Hz monitor, 21 s | 133–144/s | 60.00/s (1,260 in 21 s) | |
+| Whole run | 10,674 | 8,420 = the 8,420.13 owed | 0 dropped, kiln 0 allocations |
+
+While resizing, frames run faster than the monitor: after each
+reconfigure the first acquire doesn't wait for vsync. The animation kept
+running throughout.

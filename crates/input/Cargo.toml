@@ -1,15 +1,21 @@
 [package]
 name = "kiln-input"
-description = "Keyboard/mouse state as bitsets, plus input recording and replay."
+description = "Keyboard and mouse state as bitsets, actions, and (later) input recording and replay."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[dependencies]
+[lib]
+bench = false
 
-[dev-dependencies]
-# The seeded RNG for the randomized tests.
+[dependencies]
+# Vec2 for the cursor, motion and the wheel.
 kiln-math.workspace = true
+
+# `cargo bench -p kiln-input`: what a tick's input work costs.
+[[bench]]
+name = "input"
+harness = false
 
 [lints]
 workspace = true

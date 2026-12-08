@@ -16,3 +16,11 @@ kiln-debug.workspace = true
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+# `cargo bench -p kiln-runtime`: the loop's own cost per frame.
+[[bench]]
+name = "runtime"
+harness = false

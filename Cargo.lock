@@ -747,6 +747,7 @@ version = "0.1.0"
 dependencies = [
  "kiln-alloc",
  "kiln-input",
+ "kiln-math",
  "kiln-render",
  "kiln-trace",
  "winit",

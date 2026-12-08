@@ -11,14 +11,14 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
-| 1 | `kiln-input` | Keyboard and mouse state, actions (D47); record and replay (Phase 8) | nothing | none |
-| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, shader hot reload, GPU timing; offscreen targets for tests (D21, D27, D35, D37–D42) | math, trace, alloc | `wgpu`, `bytemuck` |
+| 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); record and replay (Phase 8) | math | none |
+| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49) | math, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
-| 2 | `kiln-platform` | Window, OS events, the paced frame loop (D24, D25, D35) | input, render, trace, alloc | `winit` |
+| 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-debug` | Overlay, flame chart, debug draw | math, render, trace | none |
-| 3 | `kiln-runtime` | Main loop, fixed timestep, `Game` trait | everything above | none |
+| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick (D44, D45) | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
@@ -44,13 +44,18 @@ discipline:
 
 ```
 platform   (screen buffer already acquired at the end of the last frame, D25)
-platform   OS events ─────────────► InputState (keys down / pressed / released)
-runtime    measure frame time, add it to the accumulator
-runtime    while accumulator >= 1/60 s:            zone "update"
+platform   OS events ─────────────► this frame's InputState; a resize is only noted
+platform   GPU lost? drop surface + GPU, open them again, game.setup_gpu()   (D46)
+platform   resize noted? reconfigure the surface once                          (D46)
+runtime    fold the frame's input into the ticks' input
+runtime    clock.advance(frame time) → 0 to 8 ticks (60 a second, exact)      (D45)
+runtime    each tick:                              zone "update"
+               actions.evaluate(input)               (bindings → bits, D47)
                game.update(&mut ctx)                 (fixed step, deterministic)
-               record input (if recording), clear pressed/released
-runtime    game.render(&mut ctx)                   zone "render"
+               record input (Phase 8), clear pressed/released/motion
+runtime    game.render(&mut ctx), with alpha       zone "render" (skipped while minimized)
 game           fill Canvas / Lines3d / triangles   (plain data, no GPU)
+game           camera = previous.lerp(current, alpha)   (draw between ticks)
 render         FrameEncoder: one per frame         (D42)
 render           pass "scene": renderers record    "render::triangles", "render::lines3d", ...
 render           (batched: one instanced draw each; D21, D37)
@@ -60,7 +65,7 @@ render         (GPU timestamps per pass, read back frames later: "GPU" track, D4
 platform   present, then acquire the next buffer   zones "platform::present", "platform::acquire"
                                                    (the vsync wait happens here, between frames;
                                                    "platform::limit" if vsync stops pacing, D35)
-platform   push alloc counts as counters; trace.end_frame()   (AllocCounters; the runtime from Phase 6)
+platform   push alloc counts as counters; trace.end_frame()   (AllocCounters)
 ```
 
 Simulation (`update`) and drawing (`render`) are separate. The simulation
@@ -78,7 +83,7 @@ engine design more than anything else, so it is decided up front:
 | GPU device, surface, pipelines, GPU buffers | `render` (a `Gpu` value the platform creates at startup) | handles (`MeshHandle`, ...) and a command recorder during render |
 | Meshes and textures | an asset store (`Vec`s) | handles: an index plus a generation, so a stale handle is detected (Phase 10) |
 | Camera | the game | `&` passed to the renderer each frame |
-| InputState | `runtime` | `&` during update |
+| InputState | `platform` fills one per frame; `runtime` folds it into the ticks' | `&` during update (since the last tick) and render (since the last frame) |
 | Debug-draw queue | `runtime` | `&mut` during update and render |
 | The game's own state | the game (`impl Game`) | nothing |
 | Tracer | thread-local global | `zone!()` from anywhere |

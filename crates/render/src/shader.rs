@@ -168,7 +168,16 @@ fn poll_forever(files: &Mutex<Vec<Arc<Watched>>>) {
     let mut list: Vec<Arc<Watched>> = Vec::new();
     loop {
         std::thread::sleep(POLL);
-        list.clone_from(&files.lock().unwrap_or_else(PoisonError::into_inner));
+        // Let go of last round's references first, so the count below is
+        // only the list's and the renderers'.
+        list.clear();
+        {
+            let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+            // A file whose renderer is gone (dropped, or rebuilt after a lost
+            // GPU, D46) is held by this list alone: stop watching it.
+            files.retain(|w| Arc::strong_count(w) > 1);
+            list.clone_from(&files);
+        }
         for w in &list {
             let now = modified(&w.path);
             let mut last = w.modified.lock().unwrap_or_else(PoisonError::into_inner);

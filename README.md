@@ -3,8 +3,10 @@
 A production-grade 3D game engine built from the ground up in Rust. It
 renders on the GPU through wgpu (Vulkan and DirectX 12).
 
-**Status:** Phases 1–3 done (`kiln-math`, `kiln-trace`, `kiln-alloc`), and
-the Phase 4 research. See [docs/ROADMAP.md](docs/ROADMAP.md).
+**Status:** Phases 1–6 done: maths, profiling, allocation counting, a
+window and the GPU, 2D and 3D-line drawing with live shader reload, and
+the game loop (fixed ticks, keyboard and mouse, recovery from a lost GPU).
+See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Goals:
 
@@ -29,8 +31,11 @@ Goals:
    `sudo apt install build-essential`
 2. `cargo test --workspace`: every test should pass
 3. `cargo bench -p kiln-math`: speed of the math layer on your machine
-4. `cargo run -p sandbox --release`: profiles 300 frames of fake work and
-   writes `sandbox.pftrace`; open it at <https://ui.perfetto.dev>
+4. `cargo run -p sandbox --release`: fly through a grid of wireframe cubes
+   (WASD, click for mouse-look, Escape to quit); on exit it prints the
+   frame timings and writes `sandbox.pftrace`; open it at
+   <https://ui.perfetto.dev>. On Windows from WSL: `cargo win -p sandbox
+   --release` (see CLAUDE.md)
 
 `--profile fast` instead of `--release` builds in a fraction of the time
 and runs nearly as fast: use it day to day, and `--release` to measure.
@@ -60,9 +65,9 @@ crates/
   math/             Vec2/3/4, Mat4, Quat, Aabb, Color, Rng    (Phase 1)
   trace/            frame timing, zones, counters, export     (Phase 2)
   alloc/            counting allocator                        (Phase 3)
-  platform/         window, OS events, frame pacing (winit)   (Phase 4)
+  platform/         window, OS events, frame pacing (winit)   (Phases 4, 6)
   render/           the GPU renderer (wgpu)                   (Phases 4, 5, 10, 16)
-  input/            input state, record/replay                (Phase 6)
+  input/            keyboard, mouse, actions; record/replay   (Phases 6, 8)
   runtime/          main loop, fixed timestep, Game trait     (Phase 6)
   debug/            overlay, flame chart, debug draw          (Phase 7)
   kiln/             re-exports everything; games depend on this

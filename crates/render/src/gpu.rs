@@ -6,7 +6,8 @@ use kiln_alloc::Scope;
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake};
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
@@ -75,6 +76,8 @@ pub struct Gpu {
     pub(crate) frames: AtomicU64,
     /// The device has `TIMESTAMP_QUERY` (D41).
     pub(crate) timestamps: bool,
+    /// Set by wgpu's device-lost callback, from whatever thread noticed.
+    lost: Arc<AtomicBool>,
     info: GpuInfo,
 }
 
@@ -169,6 +172,12 @@ impl Gpu {
         .map_err(|e| RenderError::Device(e.to_string()))?;
         let info = info_of(&adapter.get_info());
         let belts = Mutex::new(Vec::with_capacity(4));
+        // D46: a lost device only sets a flag; the frame loop checks it
+        // before touching the GPU and rebuilds everything.
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_reason, _message| flag.store(true, Relaxed));
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| uncaptured_error(&e)));
         Ok(Gpu {
             instance,
             adapter,
@@ -177,8 +186,32 @@ impl Gpu {
             belts,
             frames: AtomicU64::new(0),
             timestamps: !features.is_empty(),
+            lost,
             info,
         })
+    }
+
+    /// True once the GPU device is lost: the driver crashed or was updated,
+    /// the GPU was reset or removed, or [`simulate_loss`](Gpu::simulate_loss)
+    /// was called. Nothing made from this `Gpu` works any more: drop every
+    /// GPU object, then the `Gpu` (after its window's [`Surface`]), and open
+    /// a new one (D46). `kiln-platform` does this by itself.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Relaxed)
+    }
+
+    /// Destroys the device as a driver crash would, to test recovery.
+    /// [`is_lost`](Gpu::is_lost) is true when this returns.
+    pub fn simulate_loss(&self) {
+        let _scope = kiln_alloc::enter(Scope::Renderer);
+        self.device.destroy();
+        // wgpu calls the lost-device callback for a destroyed device only
+        // once its queue is empty, at a poll; a real loss calls it at once.
+        // Without this wait, a loss after a submit would go unnoticed until
+        // something else polled, and nothing does while no frame draws.
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Which GPU this is.
@@ -200,6 +233,26 @@ impl Gpu {
         // An error here means the device is lost; there is nothing left to
         // wait for.
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+/// What wgpu calls for an error nothing caught (D46). Errors from a lost
+/// device never get here. What does is a bug in kiln (a validation error):
+/// it panics in debug builds and tests, so it is found and fixed. A
+/// player's release build reports the first few on stderr and carries on:
+/// a wrong picture beats a crash.
+fn uncaptured_error(e: &wgpu::Error) {
+    /// Errors reported so far, and how many to report.
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+    const REPORT: u32 = 10;
+    if cfg!(debug_assertions) {
+        panic!("wgpu error (a bug in kiln): {e}");
+    }
+    let n = REPORTED.fetch_add(1, Relaxed);
+    if n < REPORT {
+        eprintln!("kiln: wgpu error (a bug in kiln), carrying on: {e}");
+    } else if n == REPORT {
+        eprintln!("kiln: wgpu errors: no more will be reported");
     }
 }
 
@@ -290,6 +343,59 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU of the test's own (these tests break it on purpose), or `None`
+    /// on a machine with none.
+    fn own_gpu() -> Option<Gpu> {
+        match Gpu::headless() {
+            Ok(g) => Some(g),
+            Err(e) if std::env::var_os("KILN_REQUIRE_GPU").is_none() => {
+                eprintln!("skipping: {e}");
+                None
+            }
+            Err(e) => panic!("KILN_REQUIRE_GPU is set, but {e}"),
+        }
+    }
+
+    #[test]
+    fn simulate_loss_sets_the_flag_at_once() {
+        let Some(gpu) = own_gpu() else { return };
+        assert!(!gpu.is_lost());
+        // With work still in flight, as after a frame's submit.
+        let target = crate::Offscreen::new(&gpu, 64, 64);
+        let mut frame = crate::FrameEncoder::new(&gpu, None);
+        drop(frame.pass(target.target(), Some(kiln_math::LinearRgba::WHITE), "t"));
+        frame.submit();
+        gpu.simulate_loss();
+        assert!(gpu.is_lost());
+        // Waiting on a lost device returns instead of hanging.
+        gpu.wait_idle();
+    }
+
+    /// A validation error (a kiln bug) panics in debug builds and tests
+    /// (D46), naming the error.
+    #[test]
+    fn a_wgpu_error_panics_in_debug_builds() {
+        let Some(gpu) = own_gpu() else { return };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = kiln_alloc::enter(Scope::Renderer);
+            // Mapped at creation, a size must be a multiple of 4.
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("invalid on purpose"),
+                size: 3,
+                usage: wgpu::BufferUsages::MAP_WRITE,
+                mapped_at_creation: true,
+            })
+        }));
+        if cfg!(debug_assertions) {
+            let err = result.expect_err("should have panicked");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or_default();
+            assert!(msg.starts_with("wgpu error (a bug in kiln)"), "{msg}");
+        }
+    }
 
     #[test]
     fn block_on_runs_ready_futures() {

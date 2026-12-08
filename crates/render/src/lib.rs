@@ -20,6 +20,12 @@
 //!   through a camera, a fixed number of pixels wide.
 //! - [`TriangleRenderer`]: Phase 4's instanced triangles.
 //! - [`GpuTimer`]: GPU time per pass, on the trace's "GPU" track (D41).
+//! - [`Camera`] (Phase 6): a first-person camera (position, yaw, pitch,
+//!   field of view) giving the view and projection matrices.
+//! - Device loss (D46): [`Gpu::is_lost`] turns true when the driver drops
+//!   the GPU; `kiln-platform` then rebuilds the GPU, the surface and every
+//!   renderer. [`Gpu::simulate_loss`] tests that. A wgpu error that nothing
+//!   caught (a kiln bug) panics in debug builds and is reported in release.
 //!
 //! Shaders are `.wgsl` files in `src/shaders/`, built in, and reloaded
 //! while the program runs when they change on disk (D40).
@@ -48,7 +54,6 @@
 //! ```
 //!
 //! ## Still to come
-//! - `Camera` (Phase 6): position, yaw, pitch, `view()`, `proj(aspect)`
 //! - A depth buffer, meshes, materials and instances behind handles;
 //!   culling, sorting and batched submission (Phase 10); lighting and
 //!   shadows (Phase 16)
@@ -76,6 +81,7 @@
 //! - Zones: `render::canvas`, `render::lines3d`, `render::triangles` and
 //!   `render::submit`; the platform wraps acquire and present in its own.
 
+mod camera;
 mod canvas;
 mod frame;
 mod gpu;
@@ -88,6 +94,7 @@ mod timer;
 mod triangles;
 mod upload;
 
+pub use camera::Camera;
 pub use canvas::{Canvas, CanvasRenderer, GLYPH_ADVANCE, GLYPH_HEIGHT, LINE_HEIGHT};
 pub use frame::{FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};

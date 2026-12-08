@@ -596,3 +596,33 @@ fn frames_on_several_threads_at_once() {
         }
     });
 }
+
+/// D46's recovery, headless: after a loss, dropping every GPU object and
+/// the `Gpu`, then making them again, draws exactly as before.
+#[test]
+fn a_lost_gpu_is_rebuilt_and_draws_again() {
+    if gpu().is_none() {
+        return;
+    }
+    let mut canvas = Canvas::new();
+    canvas.rect(Vec2::new(4.0, 4.0), Vec2::new(8.0, 8.0), Color::WHITE);
+    let draw = |gpu: &Gpu, renderer: &mut CanvasRenderer, target: &Offscreen| {
+        let pixels = frame(gpu, target, BLACK, |pass| renderer.draw(pass, &canvas));
+        (px(&pixels, 16, 8, 8), px(&pixels, 16, 1, 1))
+    };
+
+    // This test breaks its GPU on purpose, so it opens its own.
+    let old = Gpu::headless().expect("a second GPU device");
+    let target = Offscreen::new(&old, 16, 16);
+    let mut renderer = CanvasRenderer::new(&old, target.format(), 16);
+    assert_eq!(draw(&old, &mut renderer, &target), (WHITE_PX, BLACK_PX));
+    old.simulate_loss();
+    assert!(old.is_lost());
+    drop((renderer, target, old));
+
+    let new = Gpu::headless().expect("a GPU again");
+    assert!(!new.is_lost());
+    let target = Offscreen::new(&new, 16, 16);
+    let mut renderer = CanvasRenderer::new(&new, target.format(), 16);
+    assert_eq!(draw(&new, &mut renderer, &target), (WHITE_PX, BLACK_PX));
+}

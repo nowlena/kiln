@@ -10,9 +10,10 @@
 Kiln is a **3D engine that renders on the GPU** through wgpu, a safe Rust
 library over Vulkan, DirectX 12 and Metal. Phases 1–3 built the foundations
 (maths, profiling, allocation counting), Phase 4 opened a window and drove
-the GPU, and Phase 5 added 2D drawing, text, 3D lines and live shader
-reloading. The phases after it build the renderer, the game loop and the
-tools on top.
+the GPU, Phase 5 added 2D drawing, text, 3D lines and live shader
+reloading, and Phase 6 the game loop: fixed ticks, keyboard and mouse,
+and recovery from a lost GPU. The phases after it build the renderer and
+the tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
@@ -43,8 +44,8 @@ edit-to-run time checked against its budget (D28).
 | 2 | `kiln-trace` | Zones, frame stats, Perfetto timelines. **Done** |
 | 3 | `kiln-alloc` | Allocation counting, "who allocated?". **Done** |
 | 4 | `kiln-platform` + `kiln-render` start | A window, the GPU, a paced frame loop, Windows builds. **Done** |
-| 5 | `kiln-render` 2D | Batched quads, lines, text; shaders that hot-reload; a wireframe cube |
-| 6 | `kiln-input` + `kiln-runtime` | The game loop, keyboard and mouse, a fly-through camera |
+| 5 | `kiln-render` 2D | Batched quads, lines, text; shaders that hot-reload; a wireframe cube. **Done** |
+| 6 | `kiln-input` + `kiln-runtime` | The game loop, keyboard and mouse, a fly-through camera. **Done** |
 | 7 | `kiln-debug` | The in-game overlay |
 | 8 | Determinism | Record, replay, single-step, identical on every OS |
 | 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing |
@@ -334,57 +335,64 @@ Worth a look when the frame budget gets tight.
 
 ---
 
-## Phase 6: `kiln-input` + `kiln-runtime`: the game loop
+## Phase 6: `kiln-input` + `kiln-runtime`: the game loop (done)
+
+The engine owns the loop and calls the game; the simulation runs at a
+fixed 60 ticks a second at any frame rate; input is the whole keyboard,
+the mouse, and actions; a lost GPU, a minimized window or a resize never
+crash. Research and evidence: `docs/DECISIONS.md`, D44–D48 (research) and
+D49–D50 (the build and its measurements).
 
 **Engine ideas:**
 - **Fixed timestep.** The simulation always advances in equal steps
-  whatever the frame rate, and drawing blends between the last two steps.
-  Read Glenn Fiedler's "Fix Your Timestep!" (gafferongames.com).
+  whatever the frame rate, and drawing blends between the last two steps
+  (Glenn Fiedler's "Fix Your Timestep!").
 - **The game is a plug-in.** The engine calls the game through a small
-  trait; the game never owns the loop.
-- **Actions, not keys.** Game code asks "is `Jump` down?"; a table maps
+  trait; the game never owns the loop. Like a web page's event handlers,
+  which the browser calls.
+- **Actions, not keys.** Game code asks "is `JUMP` down?"; a table maps
   keys and mouse buttons (later gamepad buttons) to actions.
 
-**Research (done, D44–D48):**
-- D44: the engine calls the game as `dyn Game`. It measured the same as
-  generics for rebuild time (0.5–0.6 s) and call cost (1.6 ns a frame),
-  and it keeps hot reload of game code possible later.
-- D45: 60 ticks/s by default, counted exactly with integers; interpolation
-  always on (judder on a 144 Hz screen: 8.2 ms → 0.28 ms, at the price of
-  drawing one tick behind); at most 8 ticks a frame, the rest dropped and
-  counted. No vsync snapping (it measured no better).
-- D46: the failure policy. Resizes are merged into one reconfigure per
-  frame (2.4–6 ms each); a minimized window keeps ticking and skips
-  drawing; a lost device is noticed at the start of a frame and the GPU,
-  surface and renderers are rebuilt (a 180–215 ms hitch).
-- D47: the whole keyboard, the mouse (raw motion while captured, cursor
-  movement otherwise; `Locked` capture, `Confined` as the fallback),
-  actions as bits. Hand-tested on Windows: capture holds, Alt+Tab frees
-  it, a 1,000 Hz mouse costs ~0.1 ms a frame captured, and dragging or
-  resizing the window doesn't stop the loop.
-- D48: **gamepads moved to a later phase** (the user's choice). gilrs needs
-  `libudev-dev` to build on Linux and adds up to 8 ms of latency on
-  Windows; reading Windows.Gaming.Input directly is the likely route.
+**Built:**
+- **`kiln::run(config, &mut game)`** and the **`Game` trait** (D44):
+  `setup_gpu` (again after a lost GPU), `update` (one fixed tick, with
+  `UpdateCtx`: tick input, actions, `dt`, the window, `quit`,
+  `capture_mouse`), `render` (with `RenderCtx`: GPU, target, `alpha`,
+  the frame's real `dt` and input). Called as `dyn Game`.
+- **`FixedClock`** (D45): 60 ticks a second by default, counted exactly
+  in integers; at most 8 a frame, the rest dropped and counted;
+  interpolation `alpha`.
+- **`kiln-input`** (D47): 105 keys by physical position, five mouse
+  buttons, cursor, wheel and motion; bitsets for down / pressed /
+  released; input arrives per frame and is folded into each tick;
+  `ActionMap` / `ActionState` with button actions and key-pair axes.
+- **`Camera`** in `kiln-render`: position, yaw, pitch, field of view;
+  view and projection matrices; `lerp` for interpolation.
+- **The failure policy** (D46): resizes merged into one reconfigure per
+  frame; a minimized window keeps ticking and skips drawing; a lost GPU is
+  noticed at the next frame's start and rebuilt with every renderer; wgpu
+  validation errors panic in debug builds and are reported in release.
+  Mouse capture for mouse-look (`Locked`, else `Confined`), freed on
+  Alt+Tab and taken back by a click.
+- **Sandbox:** fly through a 10×10 grid of spinning wireframe cubes with
+  WASD and the mouse, drawn between ticks; the overlay shows ticks per
+  second; `KILN_LOSE_GPU_AT` destroys the GPU to watch it come back.
 
-**Steps:**
-1. `kiln-input`: the whole keyboard, mouse buttons, cursor, wheel and
-   motion; bitsets for down / pressed / released; an action map (D47).
-   Pure data, no winit.
-2. `kiln-runtime`: the `Game` trait (`update`, `render`), `UpdateCtx` and
-   `RenderCtx`, the fixed-timestep loop with interpolation alpha.
-3. `kiln::run(config, game)` as the one call a game makes.
-4. A `Camera` (position, yaw, pitch, field of view) in `kiln-render`.
-5. The failure policy (D46): merged resizes, minimized windows, device
-   loss and recovery, wgpu errors; each case tested.
-6. Sandbox: fly through a 10x10 grid of wireframe cubes with the keyboard
-   and mouse.
+**Measured (D50):**
+- Exactly the ticks owed at vsync (60 fps), uncapped (5,000 fps) and a
+  30 fps cap: 0 gained, 0 lost, 0 dropped. Same distance flown at any
+  frame rate.
+- Input age p50 1.1 ms at vsync: the frame's own work; the wait is still
+  between frames (D25).
+- A lost GPU comes back in 194 ms (Vulkan) / 229 ms (DX12): one long
+  frame, then normal frames.
+- The loop's own cost: 20–70 ns a frame; 32 bindings evaluate in 40 ns.
+- kiln 0 allocations per frame; edit-to-run 0.45–0.67 s (budgets 2 s and
+  5 s).
 
-**Measure it:** exactly 60 ticks per second at 30, 60 and uncapped frame
-rates; input age (D25); edit-to-run time; frame rate while resizing the
-window by hand (31–40 fps before merged resizes, D47).
-
-**Done when:** you can fly through the grid at the same speed at any frame
-rate, and resizing or minimizing the window never crashes.
+- By hand: resizing the window by its corner runs at 80–95 fps (31–40
+  before merged resizes); minimized, it keeps ticking; on the 144 Hz
+  monitor, 140 fps and still exactly 60 ticks a second.
 
 ---
 

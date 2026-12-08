@@ -1,16 +1,18 @@
 //! Sandbox: a scratch program for trying each engine piece as it is built.
 //!
-//! Right now (Phase 5) it:
+//! Right now (Phase 6) it:
 //! 1. shows which everyday Rust lines allocate and which don't;
-//! 2. opens a window and runs frames until you press Escape: fake game work
-//!    on two threads (see `lib.rs`), a drifting background, a few thousand
-//!    spinning triangles (Up / Down: twice as many / half), and a spinning
-//!    wireframe cube;
-//! 3. draws an overlay with live numbers: frame time, GPU time, allocations
-//!    per frame by scope (kiln's own must be 0) and a frame-time graph;
+//! 2. runs the sandbox game through `kiln::run`: fly through a 10×10 grid
+//!    of spinning wireframe cubes (WASD, Q/E, Shift; click for mouse-look,
+//!    Escape to free the mouse or quit; T for Phase 4's triangle swarm).
+//!    The simulation runs 60 ticks a second at any frame rate, and frames
+//!    draw between ticks (see `lib.rs`);
+//! 3. draws an overlay with live numbers: frame time, GPU time, ticks per
+//!    second, allocations per frame by scope (kiln's own must be 0), and a
+//!    frame-time graph;
 //! 4. reloads its shaders when you edit them: change a file in
 //!    `crates/render/src/shaders/` while it runs;
-//! 5. prints the GPU, the frame timings and the allocations at the end, and
+//! 5. prints the GPU, ticks, frame timings and allocations at the end, and
 //!    exports a Perfetto trace, with the GPU's own timings on a "GPU" track.
 //!
 //! Run it on Windows with `cargo win -p sandbox --profile fast` (or
@@ -19,7 +21,10 @@
 //!
 //! Environment variables:
 //! - `KILN_UNCAPPED=1`: no vsync, as many frames as the GPU can draw;
+//! - `KILN_MAX_FPS=30`: at most that many frames a second;
 //! - `KILN_FRAMES=600`: close by itself after that many frames;
+//! - `KILN_LOSE_GPU_AT=300`: destroy the GPU device after that frame, to
+//!   watch it be rebuilt (D46);
 //! - `KILN_SHADER_RELOAD=0`: don't watch the shader files;
 //! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!
@@ -27,10 +32,8 @@
 //! during the frames (kiln's own allocations only).
 
 use kiln::alloc::{AllocStats, CountingAlloc};
-use kiln::platform::WindowConfig;
-use kiln::render::{PresentMode, SurfaceSettings};
 use kiln::trace;
-use sandbox::{AllocSummary, Sandbox, Windowed};
+use sandbox::{AllocSummary, Sandbox};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
@@ -43,46 +46,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     trace::set_thread_name("main");
     habits();
 
-    let uncapped = std::env::var_os("KILN_UNCAPPED").is_some();
-    let config = WindowConfig {
-        title: "kiln sandbox (Up/Down: more/fewer triangles, Esc: quit)".into(),
-        surface: SurfaceSettings {
-            present_mode: if uncapped {
-                PresentMode::Uncapped
-            } else {
-                PresentMode::Vsync
-            },
-            ..SurfaceSettings::default()
-        },
-        ..WindowConfig::default()
-    };
-    let mut app = Windowed {
-        sandbox: Sandbox::new(),
-        allocs: AllocSummary::default(),
-    };
-    app.sandbox.max_frames = std::env::var("KILN_FRAMES")
+    let mut game = Sandbox::new();
+    game.lose_gpu_at = std::env::var("KILN_LOSE_GPU_AT")
         .ok()
         .and_then(|s| s.parse().ok());
     #[cfg(feature = "backtraces")]
     kiln::alloc::backtraces::arm();
-    let info = kiln::platform::run(config, &mut app)?;
+    let config = sandbox::config().with_env();
+    let rate = u128::from(config.ticks_per_second);
+    let run = kiln::run(config, &mut game)?;
     #[cfg(feature = "backtraces")]
     kiln::alloc::backtraces::disarm();
 
+    let info = &run.platform;
     println!("\nkiln sandbox: {} frames", info.frames);
     println!("  GPU         {}", info.gpu);
     println!("  surface     {}, {}", info.format, info.present_mode);
+    let secs = run.elapsed.as_secs_f64();
+    // The clock owes `elapsed × rate` ticks; it runs the whole ones (D45).
+    let owed = run.elapsed.as_nanos() * rate;
     println!(
-        "  triangles   {} at the end (one instanced draw)",
-        app.sandbox.triangle_count()
+        "  ticks       {} run + {} dropped in {:.3} s; {rate}/s owes {}.{:02}: {}",
+        run.ticks,
+        run.ticks_dropped,
+        secs,
+        owed / 1_000_000_000,
+        owed % 1_000_000_000 / 10_000_000,
+        if u128::from(run.ticks + run.ticks_dropped) == owed / 1_000_000_000 {
+            "exact"
+        } else {
+            "MISMATCH"
+        }
     );
-    let a = app.allocs;
+    println!(
+        "  frames      {:.1} a second; GPU rebuilt {} times",
+        info.frames as f64 / secs,
+        info.gpu_rebuilds
+    );
+    let cam = game.camera().position;
+    println!(
+        "  camera      ({:.2}, {:.2}, {:.2}) at the end",
+        cam.x, cam.y, cam.z
+    );
+    let a = game.allocs;
     println!(
         "  heap allocations per frame, after {} warm-up frames (heap: {} under kiln-alloc):",
         AllocSummary::WARM_UP,
         kiln::alloc::BASE_NAME
     );
-    println!("    kiln       worst {}", a.kiln_worst);
+    println!(
+        "    kiln       worst {}{}",
+        a.kiln_worst,
+        if info.gpu_rebuilds > 0 {
+            "  (rebuilding the GPU allocates, D46)"
+        } else {
+            ""
+        }
+    );
     println!(
         "    renderer   {}-{}  (wgpu, D22)",
         a.renderer.0, a.renderer.1

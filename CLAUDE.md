@@ -60,6 +60,9 @@ cargo bench -p kiln-math
 cargo bench -p kiln-trace --features enabled
 cargo bench -p kiln-alloc                       # --features backtraces for capture cost
 cargo bench -p kiln-render                      # draws + Phase 5 loads (CPU, GPU, allocs); needs a GPU
+cargo bench -p kiln-input                       # action bindings, input state
+cargo bench -p kiln-runtime                     # the loop's own cost per frame
+KILN_WINDOW_TEST=1 cargo wtest -p kiln-platform --test window   # D46's cases in a real window (opens one)
 cargo win -p sandbox --profile fast             # everyday run: the window on Windows, on the RTX
 cargo win -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
 cargo win -p sandbox --release --features backtraces   # + "who allocated?" report
@@ -68,9 +71,12 @@ cargo bench --target x86_64-pc-windows-gnullvm -p kiln-render   # benchmarks on 
 cargo run -p sandbox --profile fast             # in WSL2 (WSLg, Vulkan on llvmpipe): a quick look only
 ```
 
-The sandbox reads `KILN_FRAMES=n` (close after n frames; at 144 Hz, 900
-frames is only 6 s) and `KILN_UNCAPPED=1` (no vsync); `KILN_SHADER_RELOAD=0`
-stops the shader watcher; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`.
+Every game (`Config::with_env`) reads `KILN_FRAMES=n` (close after n
+frames; at 144 Hz, 900 frames is only 6 s), `KILN_UNCAPPED=1` (no vsync)
+and `KILN_MAX_FPS=n`; the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
+the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
+watcher; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
+variable holding several `A=1 B=2` with `env ${=v}`, not `env $v`.
 **Running the sandbox opens a window on the user's desktop:** always set
 `KILN_FRAMES` when running it yourself, and don't run it repeatedly
 without reason. The GPU tests skip without a GPU unless
@@ -108,9 +114,10 @@ only while the user is at the machine.
 
 **Done:** Phase 1 `kiln-math`, Phase 2 `kiln-trace`, Phase 3 `kiln-alloc`
 (D15–D20), Phase 4 `kiln-platform` + `kiln-render` (research D21–D27,
-build D33–D36), **Phase 5 2D, text, 3D lines, shader reload, GPU timing**
-(research D37–D41, build D42–D43). Phase 6 research is done (D44–D48).
-ROADMAP.md is the source of truth.
+build D33–D36), Phase 5 2D, text, 3D lines, shader reload, GPU timing
+(research D37–D41, build D42–D43), **Phase 6 the game loop: `Game`,
+fixed ticks, input and actions, `Camera`, the failure policy** (research
+D44–D48, build D49–D50). ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -217,57 +224,39 @@ Phase 5 notes worth knowing (D42, D43):
 CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
 2026-12-08).
 
-**Phase 6 research decided** (D44–D48; numbers in DECISIONS):
-- D44: `dyn Game`. Measured equal to generics in rebuild time (0.5–0.6 s)
-  and call cost (1.6 ns/frame); it keeps game-code hot reload possible.
-- D45: 60 ticks/s (a setting). Leftover time is kept as a `u64` of
-  ns × tick rate, so a tick runs at each 10⁹: exact, no drift. Interpolation
-  `alpha` always on (draws one tick behind). At most 8 ticks a frame;
-  the excess is dropped and counted. No vsync snapping.
-- D46, failure policy: `Resized` only records the size, and the surface is
-  reconfigured once at the next frame's start (2.4 ms Vulkan, 6 ms DX12
-  each). Minimized: keep ticking, skip drawing; the game gets
-  `minimized`/`focused`. Device lost: the callback sets a flag, checked
-  **before anything touches the GPU** (drawing after a loss panics in
-  `StagingBelt`). Then drop the Surface *before* making a new one (else
-  "Invalid surface"), recreate Gpu + Surface, and call the renderers'
-  setup again: a 180–215 ms hitch. Retry each second, give up after 10 s.
-  Other wgpu errors panic in debug, log in release.
-- D47: full keyboard (physical keys), mouse buttons / position / wheel /
-  motion per tick. Motion comes from raw `DeviceEvent::MouseMotion` while
-  captured, else from cursor deltas: winit's raw path mistakes absolute
-  devices (RDP, tablets) for motion. Capture is `Locked`, else `Confined`,
-  plus a hidden cursor. Actions: `Action(u8)`, bindings in a `Vec`,
-  evaluated per tick into a bitset.
-- D48: **gamepads deferred** (the user: keyboard only for now). gilrs
-  needs `libudev-dev` (sudo) to build on Linux, and its Windows backend
-  polls on a thread every 8 ms.
-- WSLg minimize: no resize event, frames slow to ~115 ms, and a program
-  can't un-minimize itself.
-- Hand test on Windows (D47): capture (`Locked`, `Confined`) holds,
-  Alt+Tab frees it and refocus relocks; raw motion only while focused; a
-  1,000 Hz mouse costs ~110–150 µs/frame of winit time captured, ~400 µs
-  with the cursor free; dragging the window keeps frames coming; resizing
-  by hand drops to 31–40 fps (reconfigure inside each `Resized`: D46's
-  merged resize fixes it, measure it again after).
-  Untested: WSLg capture, mice above 1,000 Hz.
+**Phase 6, as built** (D44–D50; details in DECISIONS):
+- A game implements `kiln::Game` (`setup_gpu`, `update`, `render`) and
+  calls `kiln::run(config, &mut game)`. The runtime's `Runner` is the
+  platform's `FrameHandler` and calls the game as `dyn Game` (D44).
+  `Frame::headless` builds a frame by hand: tests and benchmarks drive
+  the real `Runner` with no window (`zero_alloc` does).
+- `FixedClock` (D45): 60 ticks/s, leftover in ns × rate as a `u64`, at
+  most 8 a frame (the rest dropped and counted), `alpha` for drawing
+  between ticks. Every measured run ran exactly the ticks owed.
+- Input arrives per frame (the platform's `InputState`) and the runtime
+  `accumulate`s it into the ticks' state; `render` gets the frame's.
+  Actions: `ActionMap` (a `Vec`) evaluated once per tick into bits (D47).
+- `setup_gpu` runs again after a lost GPU: the game must rebuild every
+  GPU object there. The platform checks `Gpu::is_lost()` before touching
+  the GPU each frame; retries each second, gives up after 10 s (D46).
+- **wgpu fires the lost callback for a *destroyed* device only at a poll
+  with an empty queue**; `Gpu::simulate_loss` waits for the queue (D49).
+- **On Wayland (WSLg), `RedrawRequested` never comes after a frame that
+  presented nothing** (the compositor's frame callback): paused retries
+  and redraws stalled for 250 ms run from `about_to_wait` (D49).
+- Mouse capture: `ctx.capture_mouse(true)`; `Locked`, else `Confined`,
+  plus a hidden cursor. Alt+Tab frees it; the next click recaptures and
+  is swallowed. Raw motion only while captured (D47).
+- The lost-GPU rebuild takes ~200 ms in release (D50) and allocates
+  (new renderers): expected, not a zero-alloc failure.
+- `kiln-trace`'s frame stats count startup as frame 0: a short run's
+  "worst" frame is startup (D49).
+- Gamepads are still deferred (D48).
+- Hand test done (D50): resizing by the corner 80–95 fps (was 31–40),
+  minimized keeps ticking, 144 Hz monitor 140 fps at exactly 60 ticks/s.
 
-**Next session: the Phase 6 build** (ROADMAP Phase 6 steps).
-
-Starting points for the build (learned from the research probe):
-- `crates/runtime/src/lib.rs` and `crates/kiln/src/lib.rs` are stubs.
-  Today the sandbox implements `kiln_platform::FrameHandler` itself; the
-  runtime takes that role and the sandbox becomes a `Game`.
-- Simulate a device loss with `device.destroy()` followed by
-  `device.poll(PollType::Poll)`: the lost callback fires right away. It
-  needs a `pub(crate)`/test hook on `Gpu` (its device is private).
-- `Surface` and `Gpu` must be dropped (surface first) before
-  `Gpu::with_window` runs again for the same window.
-- Minimize can only be tested by a program on Windows: Wayland (WSLg)
-  can't un-minimize, and sends no zero size.
-- A Windows window resizes 2–5 times at startup (DPI, monitor), 5–9 ms
-  each: merged resizes (D46) fix that too.
-- New env vars a test reads must be added to `scripts/win-runner.sh`.
+**Next session: Phase 7 research** (`kiln-debug`, the overlay; ROADMAP
+Phase 7).
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in

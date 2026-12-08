@@ -1,40 +1,121 @@
-//! The sandbox's frames, as a library so that `tests/zero_alloc.rs` runs
+//! The sandbox game, as a library so that `tests/zero_alloc.rs` runs
 //! exactly what `main.rs` runs.
 //!
-//! Each frame:
-//! - does some fake game work on two threads (Phase 3): the main thread
-//!   sorts 100,000 numbers and transforms 20,000 points, while a worker
-//!   thread sums the numbers;
-//! - draws the scene (Phases 4 and 5): a drifting background, a few
-//!   thousand spinning triangles in one instanced draw (Up and Down double
-//!   or halve how many), and a spinning wireframe cube through a camera;
-//! - draws the overlay (Phase 5): live numbers (frame time, GPU time,
-//!   allocations per frame) and a frame-time graph, in one more draw.
+//! Phase 6: a [`Game`] that the engine runs. You fly through a 10×10 grid
+//! of spinning wireframe cubes:
+//! - WASD to move, Q/E (or Ctrl/Space) down/up, Shift to go faster;
+//! - click to capture the mouse and look around; Escape frees it, and
+//!   Escape again quits; the arrow keys turn too;
+//! - T shows Phase 4's swarm of 2D triangles (`=`/`-`: twice as many, half).
 //!
-//! Everything is allocated in [`Sandbox::new`] and [`Sandbox::start`];
-//! frames only reuse it, so once warmed up a frame makes **zero** heap
-//! allocations of kiln's own. wgpu's and winit's are counted apart (D22).
+//! Each tick (60 a second, whatever the frame rate) moves the camera and
+//! does Phase 3's fake game work on two threads: the main thread sorts
+//! 100,000 numbers and transforms 20,000 points while a worker thread sums
+//! the numbers. Each frame draws the world between the last two ticks
+//! (interpolation, D45), then an overlay of live numbers: frame time, GPU
+//! time, ticks, allocations per frame, a frame-time graph.
+//!
+//! Everything is allocated in [`Sandbox::new`] and
+//! [`Game::setup_gpu`]; ticks and frames only reuse it, so once warmed up a
+//! frame makes **zero** heap allocations of kiln's own. wgpu's and winit's
+//! are counted apart (D22).
 
 use kiln::alloc::{Scope, ScopedStats};
-use kiln::input::{InputState, Key};
+use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
 use kiln::math::{Color, LinearRgba, Mat4, Rng, Vec2, Vec3, Vec4, sin_cos};
-use kiln::platform::{Frame, FrameHandler};
 use kiln::render::{
-    Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Target,
+    Camera, Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Target,
     TargetFormat, Triangle, TriangleRenderer,
 };
 use kiln::trace::{self, counter, zone};
+use kiln::{Config, Game, RenderCtx, UpdateCtx};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
-/// Triangles drawn at the start.
+/// Triangles in the swarm at the start.
 pub const START_TRIANGLES: usize = 4_096;
-/// The most Up can ask for.
+/// The most `=` can ask for.
 pub const MAX_TRIANGLES: usize = 262_144;
 /// Frames shown in the overlay's frame-time graph.
 const GRAPH_FRAMES: usize = 120;
+/// Cubes along each side of the grid.
+pub const GRID: usize = 10;
+/// Metres between cube centres.
+const SPACING: f32 = 4.0;
+/// The most 3D line segments a frame draws: the cubes, the floor, the axes.
+const MAX_LINES: usize = GRID * GRID * 12 + 64;
+
+/// The sandbox's actions (D47).
+pub mod actions {
+    use super::{Action, Axis};
+    /// Go faster while held.
+    pub const FAST: Action = Action(0);
+    /// Show or hide the triangle swarm.
+    pub const TRIANGLES: Action = Action(1);
+    /// Twice as many triangles.
+    pub const MORE: Action = Action(2);
+    /// Half as many triangles.
+    pub const FEWER: Action = Action(3);
+    /// Free the mouse, or quit if it is free.
+    pub const BACK: Action = Action(4);
+    /// Capture the mouse.
+    pub const LOOK: Action = Action(5);
+    /// Strafe: -1 left, +1 right.
+    pub const MOVE_X: Axis = Axis(0);
+    /// Down / up.
+    pub const MOVE_Y: Axis = Axis(1);
+    /// Backward / forward.
+    pub const MOVE_Z: Axis = Axis(2);
+    /// Turn with the arrow keys: -1 right, +1 left.
+    pub const TURN: Axis = Axis(3);
+    /// Look down / up with the arrow keys.
+    pub const PITCH: Axis = Axis(4);
+}
+use actions::*;
+
+/// The sandbox's key bindings.
+#[must_use]
+pub fn bindings() -> ActionMap {
+    let mut m = ActionMap::new();
+    m.bind(FAST, Key::ShiftLeft)
+        .bind(FAST, Key::ShiftRight)
+        .bind(TRIANGLES, Key::T)
+        .bind(MORE, Key::Equal)
+        .bind(MORE, Key::NumpadAdd)
+        .bind(FEWER, Key::Minus)
+        .bind(FEWER, Key::NumpadSubtract)
+        .bind(BACK, Key::Escape)
+        .bind(LOOK, MouseButton::Left)
+        .bind_axis(MOVE_X, Key::A, Key::D)
+        .bind_axis(MOVE_Y, Key::Q, Key::E)
+        .bind_axis(MOVE_Y, Key::ControlLeft, Key::Space)
+        .bind_axis(MOVE_Z, Key::S, Key::W)
+        .bind_axis(TURN, Key::Right, Key::Left)
+        .bind_axis(PITCH, Key::Down, Key::Up);
+    m
+}
+
+/// The sandbox's [`Config`]: its title and bindings; Escape is the game's
+/// own (it frees the mouse first).
+#[must_use]
+pub fn config() -> Config {
+    let mut c = Config {
+        actions: bindings(),
+        ..Config::default()
+    };
+    c.window.title = "kiln sandbox: WASD fly, click to look, Esc to free the mouse or quit".into();
+    c.window.quit_on_escape = false;
+    c
+}
+
+/// Metres a second, normal and with Shift.
+const SPEED: (f32, f32) = (6.0, 24.0);
+/// Radians of turn per pixel of mouse motion.
+const MOUSE_TURN: f32 = 0.0025;
+/// Radians a second of turn from the arrow keys.
+const KEY_TURN: f32 = 2.0;
 
 /// How one triangle moves: fixed at startup, so a frame only evaluates it.
 #[derive(Clone, Copy)]
@@ -51,25 +132,28 @@ struct Orbit {
 /// The fake game: its data, one persistent worker thread, and what it
 /// draws.
 pub struct Sandbox {
-    frame: u32,
-    /// Seconds since the first frame.
+    /// The camera after the latest tick, and after the one before (D45).
+    camera: Camera,
+    prev_camera: Camera,
+    /// Simulated seconds, after the latest tick and the one before.
     time: f32,
+    prev_time: f32,
     data: Vec<u32>,
     sorted: Vec<u32>,
     points: Vec<Vec3>,
     clip: Vec<Vec4>,
-    view_proj: Mat4,
-    /// Hands the worker a job (the frame number) each frame.
-    jobs: Option<SyncSender<u32>>,
+    /// Hands the worker a job (the tick number) each tick.
+    jobs: Option<SyncSender<u64>>,
     /// The worker's answer.
     results: Receiver<u64>,
     worker: Option<JoinHandle<()>>,
     orbits: Vec<Orbit>,
     /// Rebuilt every frame from `orbits`; capacity reserved up front.
     triangles: Vec<Triangle>,
-    /// How many to draw.
+    /// How many to draw, and whether to.
     count: usize,
-    /// The wireframe cube and axes, rebuilt every frame.
+    show_triangles: bool,
+    /// The cubes, floor and axes, rebuilt every frame.
     lines: Lines3d,
     /// The overlay, rebuilt every frame.
     canvas: Canvas,
@@ -77,16 +161,22 @@ pub struct Sandbox {
     text: String,
     /// Recent frame times in ms, oldest overwritten first.
     graph: [f32; GRAPH_FRAMES],
+    frames: u64,
     /// Frame statistics, refreshed twice a second so they're readable.
     stats: trace::FrameStats,
+    /// Ticks per second over the last whole second, and its counting.
+    tick_rate: (f32, f32, u64),
     renderers: Option<Renderers>,
-    /// What the previous frame allocated, by scope (set by the frame loop).
-    pub last_allocs: ScopedStats,
-    /// Stop after this many frames (`KILN_FRAMES`), for measurements.
-    pub max_frames: Option<u64>,
+    /// Allocations per frame over the run.
+    pub allocs: AllocSummary,
+    /// Destroy the GPU device after this frame (`KILN_LOSE_GPU_AT`), to
+    /// test recovery (D46).
+    pub lose_gpu_at: Option<u64>,
+    /// GPU setups so far: 1, plus one per rebuild after a loss.
+    pub gpu_setups: u32,
 }
 
-/// The GPU side, made in [`Sandbox::start`].
+/// The GPU side, made in [`Game::setup_gpu`].
 struct Renderers {
     triangles: TriangleRenderer,
     lines: LineRenderer,
@@ -95,7 +185,8 @@ struct Renderers {
 }
 
 impl Sandbox {
-    /// Allocates everything the frames will use and starts the worker.
+    /// Allocates everything the ticks and frames will use and starts the
+    /// worker.
     ///
     /// # Panics
     /// If the OS can't start a thread.
@@ -112,15 +203,13 @@ impl Sandbox {
                 )
             })
             .collect();
-        let proj = Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1);
-        let view = Mat4::look_at_rh(Vec3::new(0.0, 5.0, 30.0), Vec3::ZERO, Vec3::Y);
         let orbits = (0..MAX_TRIANGLES).map(|_| random_orbit(&mut rng)).collect();
 
-        // One worker for the whole run. Starting a thread every frame would
-        // allocate every frame (docs/DECISIONS.md D19). A `sync_channel`
+        // One worker for the whole run. Starting a thread every tick would
+        // allocate every tick (docs/DECISIONS.md D19). A `sync_channel`
         // with room for one message each way never allocates after the first
         // use.
-        let (jobs, job_rx) = sync_channel::<u32>(1);
+        let (jobs, job_rx) = sync_channel::<u64>(1);
         let (result_tx, results) = sync_channel::<u64>(1);
         let worker_data = data.clone();
         let worker = std::thread::Builder::new()
@@ -128,86 +217,95 @@ impl Sandbox {
             .spawn(move || {
                 trace::set_thread_name("worker");
                 // Ends when the sandbox drops its sender.
-                for _frame in job_rx {
+                for _tick in job_rx {
                     let sum = {
                         zone!("physics (sum)");
-                        black_box(&worker_data).iter().map(|&x| u64::from(x)).sum()
+                        worker_data.iter().map(|&x| u64::from(x)).sum::<u64>()
                     };
-                    // Hand this frame's zones over before replying, so they
-                    // land in the frame the main thread is about to end.
-                    trace::flush_thread();
                     if result_tx.send(sum).is_err() {
                         break;
                     }
                 }
             })
             .expect("couldn't start the worker thread");
-        // The first time a thread *blocks* on a std channel, std allocates
-        // a small per-thread context. The main thread first blocks whenever
-        // the worker happens to be slow, which can be any frame, so block
-        // once here instead: nothing has been sent yet, so this waits out
-        // the timeout.
+        // A thread's first block on a channel allocates (D34): do it now, not
+        // in the first tick.
         let _ = results.recv_timeout(std::time::Duration::from_millis(1));
 
+        // Start south of the grid, a little up, looking at it.
+        let camera = Camera::new(Vec3::new(0.0, 3.0, 28.0), 0.0, -0.08);
         Sandbox {
-            frame: 0,
+            camera,
+            prev_camera: camera,
             time: 0.0,
+            prev_time: 0.0,
             sorted: data.clone(),
             clip: vec![Vec4::ZERO; points.len()],
             data,
             points,
-            view_proj: proj * view,
             jobs: Some(jobs),
             results,
             worker: Some(worker),
             orbits,
             triangles: Vec::with_capacity(MAX_TRIANGLES),
             count: START_TRIANGLES,
-            lines: Lines3d::with_capacity(64),
+            show_triangles: false,
+            lines: Lines3d::with_capacity(MAX_LINES),
             canvas: Canvas::with_capacity(4096),
             text: String::with_capacity(1024),
             graph: [0.0; GRAPH_FRAMES],
+            frames: 0,
             stats: trace::FrameStats::default(),
+            tick_rate: (0.0, 0.0, 0),
             renderers: None,
-            last_allocs: ScopedStats::default(),
-            max_frames: None,
+            allocs: AllocSummary::default(),
+            lose_gpu_at: None,
+            gpu_setups: 0,
         }
     }
 
-    /// Creates the GPU pipelines, for targets of `format`.
-    pub fn start(&mut self, gpu: &Gpu, format: TargetFormat) {
-        self.renderers = Some(Renderers {
-            triangles: TriangleRenderer::new(gpu, format, MAX_TRIANGLES),
-            lines: LineRenderer::new(gpu, format, 64),
-            canvas: CanvasRenderer::new(gpu, format, 4096),
-            timer: GpuTimer::new(gpu),
-        });
-    }
-
-    /// How many triangles each frame draws.
+    /// How many triangles the swarm has.
     #[must_use]
     pub fn triangle_count(&self) -> usize {
         self.count
     }
 
-    /// The first half of a frame: reads `input` and does the fake work,
-    /// `dt` seconds after the previous frame.
-    ///
-    /// # Panics
-    /// If the worker thread has died.
-    pub fn update(&mut self, input: &InputState, dt: f32) {
-        zone!("update");
-        if input.was_pressed(Key::Up) {
-            self.count = (self.count * 2).min(MAX_TRIANGLES);
-        }
-        if input.was_pressed(Key::Down) {
-            self.count = (self.count / 2).max(1);
-        }
-        self.time += dt;
-        self.graph[self.frame as usize % GRAPH_FRAMES] = dt * 1000.0;
+    /// Shows or hides the triangle swarm (T).
+    pub fn show_triangles(&mut self, show: bool) {
+        self.show_triangles = show;
+    }
 
+    /// The camera after the latest tick.
+    #[must_use]
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    /// Moves the camera one tick from the actions and the mouse.
+    fn fly(&mut self, ctx: &UpdateCtx<'_>) {
+        let a = ctx.actions;
+        let c = &mut self.camera;
+        if ctx.window.mouse_captured {
+            c.yaw -= ctx.input.motion.x * MOUSE_TURN;
+            c.pitch -= ctx.input.motion.y * MOUSE_TURN;
+        }
+        c.yaw += a.axis(TURN) * KEY_TURN * ctx.dt;
+        c.pitch += a.axis(PITCH) * KEY_TURN * ctx.dt;
+        c.clamp_pitch();
+        let speed = if a.is_down(FAST) { SPEED.1 } else { SPEED.0 };
+        // Walk on the level (like most games), not along the look.
+        let flat = a.axis_pair(MOVE_X, MOVE_Z);
+        let (s, co) = sin_cos(c.yaw);
+        let ahead = Vec3::new(-s, 0.0, -co);
+        let step = c.right() * flat.x + ahead * flat.y + Vec3::Y * a.axis(MOVE_Y);
+        c.position += step * (speed * ctx.dt);
+    }
+
+    /// Phase 3's fake work: a sort here while the worker sums, and a
+    /// transform of 20,000 points.
+    fn fake_work(&mut self, tick: u64) {
         let jobs = self.jobs.as_ref().expect("worker stopped");
-        jobs.send(self.frame).expect("worker died");
+        jobs.send(tick).expect("worker died");
         {
             zone!("ai (sort)");
             self.sorted.copy_from_slice(&self.data);
@@ -215,89 +313,93 @@ impl Sandbox {
         }
         let sum = self.results.recv().expect("worker died");
         black_box(sum);
-        {
-            zone!("transform points");
-            let model = Mat4::from_rotation_y(self.frame as f32 * 0.02);
-            let mvp = self.view_proj * model;
-            for (c, p) in self.clip.iter_mut().zip(&self.points) {
-                *c = mvp.mul_vec4(p.extend(1.0));
-            }
-            let visible = self.clip.iter().filter(|c| c.w > 0.1).count();
-            counter!("visible points", visible);
+        zone!("transform points");
+        #[allow(clippy::cast_precision_loss, reason = "a tick count")]
+        let model = Mat4::from_rotation_y(tick as f32 * 0.02);
+        let mvp = self.camera.view_proj(16.0 / 9.0) * model;
+        for (c, p) in self.clip.iter_mut().zip(&self.points) {
+            *c = mvp.mul_vec4(p.extend(1.0));
         }
-        self.frame += 1;
+        let visible = self.clip.iter().filter(|c| c.w > 0.1).count();
+        counter!("visible points", visible);
     }
 
-    /// The second half: draws the frame into `target`. `scale_factor` is
-    /// the window's DPI scale (1.0 at 100%), used to size the overlay.
-    ///
-    /// # Panics
-    /// If [`start`](Sandbox::start) wasn't called first.
-    pub fn draw(&mut self, gpu: &Gpu, target: Target<'_>, scale_factor: f32) {
-        zone!("render");
-        self.build_triangles();
-        counter!("triangles", self.triangles.len());
-        let (w, h) = target.size();
-        let view_proj = self.build_scene(w, h);
-        let gpu_us = self
-            .renderers
-            .as_ref()
-            .and_then(|r| r.timer.last_frame_us());
-        self.build_overlay(w, scale_factor, gpu_us);
-        let Renderers {
-            triangles,
-            lines,
-            canvas,
-            timer,
-        } = self
-            .renderers
-            .as_mut()
-            .expect("Sandbox::start wasn't called");
-        let mut frame = FrameEncoder::new(gpu, Some(timer));
-        {
-            let mut pass = frame.pass(target, Some(clear_color(self.time)), "scene");
-            triangles.draw(&mut pass, &self.triangles);
-            lines.draw(&mut pass, &self.lines, &view_proj);
-        }
-        {
-            let mut pass = frame.pass(target, None, "overlay");
-            canvas.draw(&mut pass, &self.canvas);
-        }
-        frame.submit();
-    }
-
-    /// The spinning cube and the axes; returns the camera's view-projection
-    /// matrix for a `w` × `h` target.
-    fn build_scene(&mut self, w: u32, h: u32) -> Mat4 {
+    /// The grid of cubes, the floor and the axes, at simulated time `t`.
+    fn build_scene(&mut self, t: f32) {
         zone!("render::scene");
-        #[allow(clippy::cast_precision_loss, reason = "window sizes")]
-        let aspect = w.max(1) as f32 / h.max(1) as f32;
-        let proj = Mat4::perspective_infinite_reverse_rh(0.9, aspect, 0.1);
-        let view = Mat4::look_at_rh(Vec3::new(0.0, 1.5, 6.0), Vec3::ZERO, Vec3::Y);
-        let t = self.time;
-        let spin = Mat4::from_rotation_y(t * 0.7) * Mat4::from_rotation_x(t * 0.45);
-        self.lines.clear();
-        self.lines.cube(
-            &(spin * Mat4::from_scale(Vec3::splat(1.2))),
-            3.0,
-            Color::WHITE,
-        );
-        self.lines.cube(
-            &(spin * Mat4::from_scale(Vec3::splat(0.6))),
-            1.5,
-            Color::rgb(255, 170, 40),
-        );
-        let axis = |l: &mut Lines3d, to: Vec3, c: Color| l.line(Vec3::ZERO, to * 2.0, 2.0, c);
-        axis(&mut self.lines, Vec3::X, Color::rgb(230, 60, 60));
-        axis(&mut self.lines, Vec3::Y, Color::rgb(60, 220, 90));
-        axis(&mut self.lines, Vec3::Z, Color::rgb(70, 130, 255));
-        proj * view
+        let l = &mut self.lines;
+        l.clear();
+        #[allow(clippy::cast_precision_loss, reason = "a small grid")]
+        let half = (GRID - 1) as f32 * SPACING / 2.0;
+        for i in 0..GRID {
+            for j in 0..GRID {
+                #[allow(clippy::cast_precision_loss, reason = "a small grid")]
+                let (x, z) = (i as f32 * SPACING - half, j as f32 * SPACING - half);
+                #[allow(clippy::cast_precision_loss, reason = "a small grid")]
+                let phase = (i * GRID + j) as f32 * 0.37;
+                let spin = Mat4::from_rotation_y(t * 0.6 + phase)
+                    * Mat4::from_rotation_x(t * 0.35 + phase * 0.5);
+                let m = Mat4::from_translation(Vec3::new(x, 1.0, z)) * spin;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "0..=255"
+                )]
+                let color = Color::rgb(
+                    (90 + i * 165 / GRID) as u8,
+                    (120 + (i + j) * 60 / GRID) as u8,
+                    (255 - j * 165 / GRID) as u8,
+                );
+                l.cube(&m, 2.0, color);
+            }
+        }
+        let edge = half + SPACING;
+        let floor = Color::rgba(120, 130, 150, 120);
+        let mut k = -edge;
+        while k <= edge + 0.01 {
+            l.line(
+                Vec3::new(k, 0.0, -edge),
+                Vec3::new(k, 0.0, edge),
+                1.0,
+                floor,
+            );
+            l.line(
+                Vec3::new(-edge, 0.0, k),
+                Vec3::new(edge, 0.0, k),
+                1.0,
+                floor,
+            );
+            k += SPACING;
+        }
+        let axis = |l: &mut Lines3d, to: Vec3, c: Color| l.line(Vec3::ZERO, to * 3.0, 3.0, c);
+        axis(l, Vec3::X, Color::rgb(230, 60, 60));
+        axis(l, Vec3::Y, Color::rgb(60, 220, 90));
+        axis(l, Vec3::Z, Color::rgb(70, 130, 255));
+    }
+
+    /// Fills `triangles` with this frame's swarm. Reuses the buffer.
+    fn build_triangles(&mut self, t: f32) {
+        zone!("render::build");
+        self.triangles.clear();
+        if !self.show_triangles {
+            return;
+        }
+        self.triangles
+            .extend(self.orbits[..self.count].iter().map(|o| {
+                let (s, c) = sin_cos(o.phase + t * o.speed);
+                Triangle {
+                    center: [o.center[0] + o.radius * c, o.center[1] + o.radius * s],
+                    size: o.size,
+                    rotation: t * o.spin,
+                    color: o.color,
+                }
+            }));
     }
 
     /// The overlay: a panel of live numbers and a frame-time graph.
-    fn build_overlay(&mut self, w: u32, scale_factor: f32, gpu_us: Option<f32>) {
+    fn build_overlay(&mut self, ctx: &RenderCtx<'_>, gpu_us: Option<f32>) {
         zone!("render::overlay");
-        if self.frame % 30 == 1 {
+        if self.frames % 30 == 1 {
             self.stats = trace::frame_stats();
         }
         #[allow(
@@ -305,13 +407,14 @@ impl Sandbox {
             clippy::cast_sign_loss,
             reason = "a small scale"
         )]
-        let scale = (2.0 * scale_factor).round().max(1.0) as u32;
+        let scale = (2.0 * ctx.window.scale_factor).round().max(1.0) as u32;
         #[allow(clippy::cast_precision_loss, reason = "a small scale")]
         let s = scale as f32;
-        let a = &self.last_allocs;
+        let a = &ctx.allocs;
+        let cam = self.camera;
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 5: 2D, text, 3D lines)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 6: the game loop)");
         let _ = writeln!(
             t,
             "frame  p50 {:.2} ms  p99 {:.2} ms",
@@ -319,12 +422,17 @@ impl Sandbox {
         );
         match gpu_us {
             Some(us) => {
-                let _ = writeln!(t, "gpu    {us:.1} us  (scene + overlay passes)");
+                let _ = writeln!(t, "gpu    {us:.1} us");
             }
             None => {
                 let _ = writeln!(t, "gpu    (no timestamps on this GPU)");
             }
         }
+        let _ = writeln!(
+            t,
+            "ticks  {:.0}/s  {} this frame  {} dropped  alpha {:.2}",
+            self.tick_rate.0, ctx.ticks, ctx.total_ticks.1, ctx.alpha
+        );
         let _ = writeln!(
             t,
             "allocs kiln {}  renderer {}  platform {}",
@@ -334,14 +442,28 @@ impl Sandbox {
         );
         let _ = writeln!(
             t,
-            "draws  {} triangles, {} lines, {} 2D quads",
-            self.count,
+            "camera ({:.1}, {:.1}, {:.1})  {} lines{}",
+            cam.position.x,
+            cam.position.y,
+            cam.position.z,
             self.lines.len(),
-            self.canvas.len()
+            if self.show_triangles {
+                "  + triangles"
+            } else {
+                ""
+            }
         );
+        if self.show_triangles {
+            let _ = writeln!(t, "       {} triangles (=/-)", self.count);
+        }
         let _ = write!(
             t,
-            "Up/Down: triangles   Esc: quit\nedit crates/render/src/shaders/*.wgsl: reloads live"
+            "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles\n{}",
+            if ctx.window.mouse_captured {
+                "mouse looks around   Esc: free the mouse"
+            } else {
+                "click: mouse-look   Esc: quit"
+            }
         );
 
         let c = &mut self.canvas;
@@ -349,17 +471,9 @@ impl Sandbox {
         let pad = 6.0 * s;
         let size = Canvas::text_size(t, scale);
         let origin = Vec2::new(10.0 * s, 10.0 * s);
-        c.rect(
-            origin,
-            size + Vec2::splat(2.0 * pad),
-            Color::rgba(8, 10, 16, 200),
-        );
-        c.rect_outline(
-            origin,
-            size + Vec2::splat(2.0 * pad),
-            1.0,
-            Color::rgba(255, 255, 255, 60),
-        );
+        let panel = size + Vec2::splat(2.0 * pad);
+        c.rect(origin, panel, Color::rgba(8, 10, 16, 200));
+        c.rect_outline(origin, panel, 1.0, Color::rgba(255, 255, 255, 60));
         c.text(
             origin + Vec2::splat(pad),
             scale,
@@ -372,6 +486,7 @@ impl Sandbox {
         #[allow(clippy::cast_precision_loss, reason = "a small count")]
         let graph_w = GRAPH_FRAMES as f32 * bar;
         let graph_h = 60.0 * s;
+        let (w, h) = ctx.target.size();
         #[allow(clippy::cast_precision_loss, reason = "window sizes")]
         let right = w as f32 - 10.0 * s;
         let min = Vec2::new(right - graph_w, 10.0 * s);
@@ -383,7 +498,7 @@ impl Sandbox {
         let ms_to_px = graph_h / 33.3;
         for i in 0..GRAPH_FRAMES {
             // Oldest on the left.
-            let ms = self.graph[(self.frame as usize + i) % GRAPH_FRAMES];
+            let ms = self.graph[(self.frames as usize + i) % GRAPH_FRAMES];
             let hgt = (ms * ms_to_px).min(graph_h);
             let color = if ms <= 17.5 {
                 Color::rgb(90, 200, 110)
@@ -413,30 +528,132 @@ impl Sandbox {
             Color::rgba(255, 255, 255, 170),
             "16.7 ms",
         );
+        // A crosshair while looking around.
+        if ctx.window.mouse_captured {
+            #[allow(clippy::cast_precision_loss, reason = "window sizes")]
+            let mid = Vec2::new(w as f32, h as f32) * 0.5;
+            let arm = 6.0 * s;
+            let white = Color::rgba(255, 255, 255, 200);
+            c.line(
+                mid - Vec2::new(arm, 0.0),
+                mid + Vec2::new(arm, 0.0),
+                s,
+                white,
+            );
+            c.line(
+                mid - Vec2::new(0.0, arm),
+                mid + Vec2::new(0.0, arm),
+                s,
+                white,
+            );
+        }
     }
 
-    /// Fills `triangles` with this frame's positions. Reuses the buffer.
-    fn build_triangles(&mut self) {
-        zone!("render::build");
-        let t = self.time;
-        self.triangles.clear();
-        self.triangles
-            .extend(self.orbits[..self.count].iter().map(|o| {
-                let (s, c) = sin_cos(o.phase + t * o.speed);
-                Triangle {
-                    center: [o.center[0] + o.radius * c, o.center[1] + o.radius * s],
-                    size: o.size,
-                    rotation: t * o.spin,
-                    color: o.color,
-                }
-            }));
+    /// Records the frame's GPU work into `target`.
+    fn draw(&mut self, gpu: &Gpu, target: Target<'_>, view_proj: &Mat4, t: f32) {
+        let Renderers {
+            triangles,
+            lines,
+            canvas,
+            timer,
+        } = self.renderers.as_mut().expect("setup_gpu wasn't called");
+        let mut frame = FrameEncoder::new(gpu, Some(timer));
+        {
+            let mut pass = frame.pass(target, Some(clear_color(t)), "scene");
+            triangles.draw(&mut pass, &self.triangles);
+            lines.draw(&mut pass, &self.lines, view_proj);
+        }
+        {
+            let mut pass = frame.pass(target, None, "overlay");
+            canvas.draw(&mut pass, &self.canvas);
+        }
+        frame.submit();
+    }
+}
+
+impl Game for Sandbox {
+    fn setup_gpu(&mut self, gpu: &Gpu, format: TargetFormat) {
+        self.gpu_setups += 1;
+        self.renderers = Some(Renderers {
+            triangles: TriangleRenderer::new(gpu, format, MAX_TRIANGLES),
+            lines: LineRenderer::new(gpu, format, MAX_LINES),
+            canvas: CanvasRenderer::new(gpu, format, 4096),
+            timer: GpuTimer::new(gpu),
+        });
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+        zone!("sandbox::update");
+        self.prev_camera = self.camera;
+        self.prev_time = self.time;
+        let a = ctx.actions;
+        if a.was_pressed(BACK) {
+            if ctx.window.mouse_captured {
+                ctx.capture_mouse(false);
+            } else {
+                ctx.quit();
+            }
+        }
+        if a.was_pressed(LOOK) && !ctx.window.mouse_captured {
+            ctx.capture_mouse(true);
+        }
+        if a.was_pressed(TRIANGLES) {
+            self.show_triangles = !self.show_triangles;
+        }
+        if a.was_pressed(MORE) {
+            self.count = (self.count * 2).min(MAX_TRIANGLES);
+        }
+        if a.was_pressed(FEWER) {
+            self.count = (self.count / 2).max(1);
+        }
+        self.fly(ctx);
+        self.time += ctx.dt;
+        self.fake_work(ctx.tick);
+    }
+
+    fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+        zone!("sandbox::render");
+        self.allocs.add(ctx.frame, &ctx.allocs);
+        self.graph[self.frames as usize % GRAPH_FRAMES] = ctx.dt * 1000.0;
+        self.frames += 1;
+        // Ticks per second, measured over each whole second of real time.
+        self.tick_rate.1 += ctx.dt;
+        if self.tick_rate.1 >= 1.0 {
+            #[allow(clippy::cast_precision_loss, reason = "a tick count")]
+            let ticks = (ctx.total_ticks.0 - self.tick_rate.2) as f32;
+            self.tick_rate = (ticks / self.tick_rate.1, 0.0, ctx.total_ticks.0);
+        }
+
+        // D45: draw between the last two ticks.
+        let camera = self.prev_camera.lerp(&self.camera, ctx.alpha);
+        let t = self.prev_time + (self.time - self.prev_time) * ctx.alpha;
+        let (w, h) = ctx.target.size();
+        #[allow(clippy::cast_precision_loss, reason = "window sizes")]
+        let aspect = w.max(1) as f32 / h.max(1) as f32;
+        let view_proj = camera.view_proj(aspect);
+
+        self.build_triangles(t);
+        counter!("triangles", self.triangles.len());
+        self.build_scene(t);
+        let gpu_us = self
+            .renderers
+            .as_ref()
+            .and_then(|r| r.timer.last_frame_us());
+        self.build_overlay(ctx, gpu_us);
+        self.draw(ctx.gpu, ctx.target, &view_proj, t);
+
+        // D46's test: lose the GPU after a frame is submitted, as a driver
+        // reset would. The next frame notices and rebuilds it.
+        if self.lose_gpu_at == Some(ctx.frame) {
+            ctx.gpu.simulate_loss();
+        }
     }
 }
 
 /// A dark colour that drifts slowly through the hues (linear RGB).
 fn clear_color(t: f32) -> LinearRgba {
     let (s, c) = sin_cos(t * 0.4);
-    LinearRgba::rgb(0.03 + 0.03 * s, 0.03 + 0.03 * c, 0.06 - 0.03 * s)
+    LinearRgba::rgb(0.02 + 0.015 * s, 0.02 + 0.015 * c, 0.04 - 0.015 * s)
 }
 
 fn random_orbit(rng: &mut Rng) -> Orbit {
@@ -492,10 +709,10 @@ impl AllocSummary {
     /// uploads).
     pub const WARM_UP: u64 = 3;
 
-    /// Adds frame `index`'s counts.
-    pub fn add(&mut self, index: u64, d: &kiln::alloc::ScopedStats) {
-        use kiln::alloc::Scope;
-        if index < Self::WARM_UP {
+    /// Adds the counts of the frame before frame `index` (what a frame's
+    /// `allocs` holds).
+    pub fn add(&mut self, index: u64, d: &ScopedStats) {
+        if index <= Self::WARM_UP {
             return;
         }
         let r = d.scope(Scope::Renderer).heap_requests();
@@ -508,34 +725,5 @@ impl AllocSummary {
         self.kiln_worst = self.kiln_worst.max(d.scope(Scope::Kiln).heap_requests());
         self.renderer = (self.renderer.0.min(r), self.renderer.1.max(r));
         self.platform = (self.platform.0.min(p), self.platform.1.max(p));
-    }
-}
-
-/// The windowed sandbox: [`Sandbox`] plus what the run collects.
-pub struct Windowed {
-    /// The game.
-    pub sandbox: Sandbox,
-    /// Allocations per frame.
-    pub allocs: AllocSummary,
-}
-
-impl FrameHandler for Windowed {
-    fn start(&mut self, gpu: &Gpu, format: TargetFormat) {
-        self.sandbox.start(gpu, format);
-    }
-
-    fn frame(&mut self, f: &mut Frame<'_>) {
-        // `f.allocs` is the previous frame's.
-        if f.index > 0 {
-            self.allocs.add(f.index - 1, &f.allocs);
-        }
-        self.sandbox.last_allocs = f.allocs;
-        self.sandbox.update(f.input, f.dt);
-        if let Some(target) = f.target {
-            self.sandbox.draw(f.gpu, target, f.scale_factor);
-        }
-        if self.sandbox.max_frames.is_some_and(|m| f.index + 1 >= m) {
-            f.quit();
-        }
     }
 }

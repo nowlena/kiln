@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 kiln-input.workspace = true
+# Vec2 for cursor positions and motion.
+kiln-math.workspace = true
 kiln-trace.workspace = true
 kiln-render.workspace = true
 # Frame allocation counters; winit's own allocations are counted apart (D22, D34).
@@ -16,3 +18,10 @@ winit = "0.30.13"
 
 [lints]
 workspace = true
+
+# The failure policy through a real window (D46). Opt-in: it opens a window,
+# so it runs only with KILN_WINDOW_TEST=1. No harness: winit needs the main
+# thread.
+[[test]]
+name = "window"
+harness = false
