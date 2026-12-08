@@ -6,10 +6,12 @@
 //! - **Frame graph:** one bar per recent frame, coloured green/yellow/red
 //!   against the 16.6 ms budget, with p50 / p99 / worst as text
 //! - **Flame chart:** the zones of the last (or a paused) frame as nested bars
-//! - **Counters:** allocs/frame, bytes/frame, entity count, ticks
+//! - **Counters:** allocs/frame, bytes/frame, ticks, and from Phase 9 the
+//!   renderer's triangles drawn/culled/clipped and overdraw
 //! - **Debug draw:** `debug.line(a, b, color)`, `debug.rect(..)`,
-//!   `debug.text(..)` callable during `update`, queued, drawn last, cleared
-//!   every frame
+//!   `debug.text(..)`, plus 3D `debug.line3(..)` and `debug.box3(..)` drawn
+//!   through the camera, callable during `update`, queued, drawn last,
+//!   cleared every frame
 //!
 //! ## Performance rules for this crate
 //! - The debug-draw queue is a `Vec` that is cleared and reused, never

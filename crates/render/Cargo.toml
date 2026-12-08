@@ -1,6 +1,6 @@
 [package]
 name = "kiln-render"
-description = "CPU software renderer: framebuffer, shapes, sprites, bitmap text."
+description = "CPU software renderer: 2D drawing and text, 3D triangles, depth buffer, clipping."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

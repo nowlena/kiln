@@ -54,6 +54,8 @@ trivially_copy_pass_by_ref = "warn"
 large_types_passed_by_value = "warn"
 # Big arrays on the stack can overflow it. Put them in a Vec, allocated once.
 large_stack_arrays = "warn"
+# Bans HashMap/HashSet (listed in clippy.toml). See docs/PERFORMANCE.md rule 4.
+disallowed_types = "warn"
 
 # Debug builds of Rust are very slow (often 10-50x). This keeps your own code
 # quick to compile but lightly optimized, and fully optimizes dependencies.

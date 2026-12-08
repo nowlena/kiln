@@ -12,6 +12,12 @@ because a rule you understand is one you can tell when to break.
 3. **Simple first.** Straightforward Rust is already fast. Most slowness
    comes from a few habits (allocating per frame, scattered memory, hashing
    in hot loops), not from missing clever tricks.
+4. **No hash lookups in per-frame code.** Not for memoizing, not for finding
+   assets, not for anything. Speed comes from not needing a lookup at all:
+   compute at build or load time, compute once per frame, recompute only on
+   change, step from the neighbour's result, or index a `Vec` with a handle
+   you already have (§4). `HashMap` is allowed only at startup and load
+   time, for example to turn a name into a handle once.
 
 ## 1. Rough costs worth knowing
 
@@ -104,7 +110,7 @@ let entities: Vec<Entity>;
 struct Entities { pos: Vec<Vec2>, vel: Vec<Vec2>, sprite: Vec<u16>, health: Vec<i32> }
 ```
 Start with array-of-structs: it's simpler. Switch a hot path when the
-profiler points at it (Phase 10, `kiln-world`).
+profiler points at it (`kiln-world`, in the roadmap's "Beyond" list).
 
 **Let iterators and slices remove bounds checks.** `v[i]` checks `i < len`
 every time. Iterating, or slicing once, proves the bounds up front:
@@ -132,7 +138,86 @@ frame.
 **Integer math for pixels.** Positions in the world can be `f32`; once you
 are drawing pixels, convert to integers once and stay in integers.
 
-## 4. Anti-patterns: when you're tempted, do this instead
+## 4. Caching, precomputing and pure functions
+
+A **pure function** returns the same output for the same inputs and changes
+nothing else. It's tempting to conclude that you can memoize everything that
+is pure: remember results in a table and skip the work next time, like
+`useMemo` or an HTTP cache. In a game engine that is usually a mistake,
+for one reason: **a modern CPU computes faster than it remembers.** A lookup
+has to build a key, hash it, and read memory. The maths it replaces often
+costs less than that.
+
+**Measured on this machine** (Ryzen 7 9800X3D, release build, 4,000,000
+calls, 4,096 different inputs, so every lookup hits):
+
+| Case | Approach | ns per call |
+|---|---|---|
+| Cheap: transform a point by a `Mat4` | recompute every time | **0.65** |
+| | memoize in `HashMap` (std hasher) | 7.2 (11x slower) |
+| | memoize in `HashMap` (fast hasher) | 2.1 (3x slower) |
+| | precomputed `Vec`, indexed by a known id | 0.40 |
+| Expensive: ~300 `sin` calls | recompute every time | 3,068 |
+| | memoize in `HashMap` (fast hasher) | **1.2** (2,600x faster) |
+| Hoisting: `proj * view` per vertex | rebuilt for every vertex | 3.7 |
+| | built once per frame, reused | **0.47** (8x faster) |
+
+The first version of this benchmark used a homemade "fast" hasher that mixed
+bits badly, and it came out *slower* than the default (27 ns). A cache is
+only as fast as its key handling, and float keys (`-0.0` vs `0.0`, `NaN`)
+have extra traps.
+
+**When caching pays: all three must be true.**
+1. Computing is much more expensive than looking up (hundreds of ns, not 1).
+2. The same inputs really do repeat.
+3. The cache is small enough to stay in CPU cache. A lookup that misses to
+   main memory costs ~80–100 ns, more than most of the maths it would save.
+
+Per-pixel and per-vertex maths almost never meets rule 1. Pathfinding,
+loading, or generating a level often does.
+
+**The kinds of caching that do pay in a 3D engine**, cheapest first. Most
+of them need no lookup at all, because you already know where the answer is:
+
+| Kind | When it runs | Examples in kiln |
+|---|---|---|
+| **Compile time** | Never at runtime | `const` tables, `const fn`, and the compiler folding pure code on constants. The 8x8 font is a `const` array |
+| **Load time** | Once per asset | Face/vertex normals, bounding spheres, decoded textures (Phases 10–14) |
+| **Once per frame (hoisting)** | Once, then reused thousands of times | `proj * view`, frustum planes, each mesh's vertices transformed once and shared by its triangles |
+| **Only when changed (dirty flags)** | When an object moves | World matrices of objects (Phase 11) |
+| **Incremental** | Reuse the neighbour's result | Edge functions and depth step by *adding a constant* per pixel instead of being recomputed (Phase 9): the biggest single speedup in a rasterizer |
+| **Small lookup tables** | Tiny domain, constant reuse | 256-entry fog or gamma table indexed by a byte: fits in L1 cache (Phase 13) |
+
+**What purity really buys in this engine is not memoization. It is:**
+- **Parallelism.** A function that reads shared inputs (`&`) and writes only
+  its own output (`&mut` slice) can run on 8 cores at once with no locks, and
+  the borrow checker proves it's safe. On this CPU that is up to 8x, far more
+  than memoization can ever give (Phase 15).
+- **Determinism.** Same inputs, same outputs, which is why record and replay
+  works (Phase 8).
+- **Compiler optimization.** In Rust, a `&mut` can't overlap anything else,
+  so the compiler can keep values in registers and use SIMD instructions
+  that would otherwise be unsafe.
+- **Testability.** A pure function needs no setup to test.
+
+**Take the functional ideas, not the functional data structures.** Returning
+a new copy of the state instead of changing it means an allocation each
+frame. Persistent trees mean pointer chasing and cache misses. The Rust
+version of "functional" for hot code is: **pure logic, caller-owned output
+buffers.**
+```rust
+// Pure in every way that matters: the output depends only on the inputs,
+// there is no hidden state, and it is safe to run on many threads.
+// But it writes into memory the caller reuses, so it never allocates.
+fn transform_into(m: &Mat4, points: &[Vec3], out: &mut Vec<Vec4>) {
+    out.clear();
+    out.extend(points.iter().map(|&p| *m * Vec4::from_point(p)));
+}
+```
+Iterator chains (`map`, `filter`, `zip`, `sum`) are the functional style Rust
+does for free: they compile to the same loop you'd write by hand.
+
+## 5. Anti-patterns: when you're tempted, do this instead
 
 | Tempted to… | Instead |
 |---|---|
@@ -144,8 +229,10 @@ are drawing pixels, convert to integers once and stay in integers.
 | `unsafe` to "make it faster" | Measure first; usually slices or iterators get the same speed safely |
 | Collecting into a new `Vec` per frame | `_into(&mut Vec)` with `.clear()` |
 | Optimizing code that isn't in a hot zone | Leave it simple |
+| Memoizing cheap maths in a `HashMap` | Recompute it; hoist it out of the loop; or step it incrementally |
+| Recomputing per-vertex what is fixed per frame or per asset | Compute once at that level and reuse (§4) |
 
-## 5. Tools
+## 6. Tools
 
 | Tool | What for | How |
 |---|---|---|
@@ -159,7 +246,7 @@ are drawing pixels, convert to integers once and stay in integers.
 The engine's own tracing shows **which zone** is slow. samply then shows
 **which line inside it**. Use them in that order.
 
-## 6. Checklist before calling a feature done
+## 7. Checklist before calling a feature done
 
 - [ ] Ran it in `--release` and looked at its zone time
 - [ ] Overlay still shows 0 allocs/frame in steady state
@@ -167,4 +254,5 @@ The engine's own tracing shows **which zone** is slow. samply then shows
 - [ ] `cargo clippy --workspace` is clean
 - [ ] No new `clone()`, `format!`, `collect()` or `Box` in per-frame code
       without a reason
+- [ ] No `HashMap`/`HashSet` in per-frame code (golden rule 4)
 - [ ] Deterministic replay test still passes (from Phase 8 on)

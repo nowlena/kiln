@@ -8,27 +8,32 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 
 | Layer | Crate | Job | Depends on | Outside crates |
 |---|---|---|---|---|
-| 0 | `kiln-math` | Vec2, Rect, Color, Rng | nothing | none |
+| 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation | nothing | none |
 | 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
-| 1 | `kiln-render` | CPU rasterizer: shapes, sprites, text | math, trace | none |
+| 1 | `kiln-render` | CPU rasterizer: 2D shapes and text, 3D triangles, depth buffer, camera, clipping | math, trace | none |
+| 1 | `kiln-assets` (Phase 11) | Load-time parsing: OBJ models, QOI images, precomputed normals and bounds | math | none |
 | 2 | `kiln-platform` | Window, OS events, presenting pixels | input, trace | `winit`, `softbuffer` |
 | 2 | `kiln-debug` | Overlay, flame chart, debug draw | math, render, trace | none |
 | 3 | `kiln-runtime` | Main loop, fixed timestep, `Game` trait | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
-| game | `games/sandbox`, later `games/pong` | Your games | `kiln` | none |
+| game | `games/sandbox`, later your first game (Phase 12) | Your games | `kiln` | none |
 
 **The one rule:** a crate may only depend on crates in a lower layer. Cargo
 refuses dependency cycles, so this is partly enforced for you. The rest is
 discipline:
 
-- `kiln-render` does not know windows exist. It fills a `Vec<u32>`.
+- `kiln-render` does not know windows exist. It fills a `Vec<u32>` (colour)
+  and a `Vec<f32>` (depth).
+- `kiln-assets` does not know rendering exists. It turns files into plain
+  arrays at load time, so nothing parses or allocates per frame.
 - `kiln-platform` does not know how to draw. It copies pixels to the screen.
 - `kiln-input` does not know winit exists, so input can be recorded,
   replayed and tested with no window.
-- Only `kiln-platform` touches OS or windowing crates. Replacing softbuffer
-  with a GPU backend later changes one crate.
+- Only `kiln-platform` touches OS or windowing crates.
+- If kiln ever moves to the GPU, the change stays in `kiln-render` and
+  `kiln-platform`. Everything above them keeps working.
 
 ## What happens in one frame
 
@@ -39,6 +44,10 @@ runtime    while accumulator >= 1/60 s:            zone "update"
                game.update(&mut ctx)                 (fixed step, deterministic)
                record input (if recording), clear pressed/released
 runtime    game.render(&mut ctx)                   zone "render"
+render         frustum-cull objects (bounding spheres)    "render::cull"
+render         transform each mesh's vertices once        "render::transform"
+render         backface-cull, clip to the frustum         "render::clip"
+render         rasterize triangles, depth-test, shade     "render::raster"
 debug      draw overlay + debug-draw queue         zone "debug_overlay"
 platform   upscale framebuffer → window, present   zone "present"
 runtime    push alloc counts as counters; trace.end_frame()
@@ -56,7 +65,9 @@ engine design more than anything else, so it is decided up front:
 | Data | Owner | Others get |
 |---|---|---|
 | Window and surface | `platform` | nothing |
-| Framebuffer | `runtime` | `&mut` during render, `&` during present |
+| Framebuffer and depth buffer | `runtime` | `&mut` during render, `&` (colour only) during present |
+| Meshes and textures | an asset store (`Vec`s) | `MeshHandle(u16)` / `TextureHandle(u16)` |
+| Camera | the game | `&` passed to the renderer each frame |
 | InputState | `runtime` | `&` during update |
 | Debug-draw queue | `runtime` | `&mut` during update and render |
 | The game's own state | the game (`impl Game`) | nothing |
@@ -72,6 +83,9 @@ index or handle, not a reference. `docs/RUST_PRIMER.md` explains why.
 
 - **No allocation in per-frame code.** Allocate at startup or level load and
   reuse with `.clear()`. The overlay's allocs/frame counter enforces this.
+- **No hashing in per-frame code.** Things are found by index or handle,
+  and repeated work is avoided by precomputing, hoisting or incremental
+  stepping, never by memoizing into a `HashMap`. See `docs/PERFORMANCE.md` §4.
 - **Every public hot function opens a zone:** `zone!("render::fill_rect");`
 - **Names are `&'static str`** (string literals) for zones, counters and
   assets. They cost nothing to pass around.

@@ -1,0 +1,12 @@
+# Settings for `cargo clippy`. See docs/PERFORMANCE.md, golden rule 4.
+#
+# Hash maps are banned from engine code: per-frame code finds things by index
+# or handle, and avoids repeated work by precomputing, hoisting or stepping
+# incrementally, never by memoizing into a hash map.
+# Load-time code that really needs one (e.g. turning asset names into handles
+# once) can opt out on that one item with `#[allow(clippy::disallowed_types)]`
+# and a comment saying why.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "no hash lookups in kiln: use a Vec indexed by a handle (docs/PERFORMANCE.md rule 4)" },
+    { path = "std::collections::HashSet", reason = "no hash lookups in kiln: use a bitset or a Vec indexed by a handle (docs/PERFORMANCE.md rule 4)" },
+]
