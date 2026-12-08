@@ -147,8 +147,12 @@ Phase 4 notes worth knowing:
 **Review of 2026-12-08** (D28–D32), done before the Phase 4 build:
 - D28: `dev` has line-table debug info only; a `fast` profile for everyday
   runs; edit-to-run time is budgeted and recorded each phase.
-- D29: Rust 1.100.1 pinned; CI on push. **CI has not run yet** (first push
-  will show it); its Windows job uses MSVC, never tried locally.
+- D29: Rust 1.100.1 pinned; CI on push. **CI first ran on the Phase 4 push
+  (c88cbfb); nobody has looked at the result yet.** The repo is private and
+  there is no `gh` here, so ask the user what the Actions tab shows. Likely
+  trouble spots: its Windows job (MSVC, never tried locally; GPU tests
+  skip there if WARP isn't found), timing tests on shared machines, and
+  `mesa-vulkan-drivers` on the Linux job.
 - D30: clippy bans every platform-dependent float function.
 - D31: mimalloc v2 is in, benches re-run. Both `recording.rs` flakes fixed
   (timing margin; scoped threads joined by hand): 100/100 passes.
@@ -159,11 +163,30 @@ Phase 4 notes worth knowing:
   physics (13), audio (14), first game (15), lighting (16), animation (17),
   UI (18). Each is an outline; its own research settles the details.
 
-**Next: Phase 5 research** (`kiln-render` 2D: batched quads, lines,
-text, hot-reloaded shaders, a wireframe cube; ROADMAP.md Phase 5). Open
-items from Phase 4: resizing has no automated test yet (the user should
-drag the window's edge once), and the D35 limiter's cause (a sleeping
-second monitor?) is unconfirmed.
+**Next session, in order:**
+1. **Ask the user** (questions left from Phase 4):
+   - what CI's first run showed, and fix whatever failed;
+   - whether resizing the sandbox window works (drag an edge during
+     `cargo win -p sandbox --profile fast`);
+   - whether they have a second monitor (~144 Hz) that may have been
+     asleep: the likely cause of vsync not pacing (D35).
+2. **Phase 5 research** (`kiln-render` 2D; ROADMAP.md Phase 5 lists the
+   questions). Starting points from Phase 4:
+   - `TriangleRenderer` (crates/render/src/triangles.rs) is the pattern
+     to generalize: a reused instance `Vec`, one `write_buffer`, one
+     instanced draw. Its "view units" coordinates were a placeholder;
+     Phase 5 decides pixel coordinates.
+   - Shaders are `include_str!` today; Phase 5 adds files plus hot reload.
+   - Colours are bare linear `[f32; 4]`; Phase 5 adds the linear colour
+     type to kiln-math (D14).
+   - `crates/render/benches/draws.rs` has the timing harness (p50/p99,
+     allocations per frame) to extend to rects, lines and glyphs; run it
+     on Windows with `cargo bench --target x86_64-pc-windows-gnullvm -p
+     kiln-render`, and both APIs via `WGPU_BACKEND`.
+   - For GPU timestamps, wgpu needs `Features::TIMESTAMP_QUERY`; check
+     support on DX12, Vulkan and llvmpipe.
+   - Measure edit-to-run with the scratch script approach in D36 (append
+     a line, rebuild, best of 3, both targets, `dev` and `fast`).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept
