@@ -71,25 +71,25 @@ earlier session's scratchpad copy won't exist any more.
 **Done:** Phase 1 `kiln-math` and Phase 2 `kiln-trace`. ROADMAP.md is the
 source of truth.
 
-**Next: Phase 3 research (`kiln-alloc`, counting allocations).** Questions to
-settle with benchmarks before building:
-- Cost of counting in a `GlobalAlloc`: a shared `AtomicU64` with `Relaxed`
-  ordering versus per-thread counters (a `const` `thread_local!` of `Cell`s,
-  which must not allocate inside the allocator), and contention when 8
-  threads allocate at once.
-- What to count: allocations, frees, reallocs, bytes, live bytes, peak; per
-  frame and in total. Feed allocs/frame into `kiln_trace::counter!`.
-- An optional "who allocated?" mode that captures call stacks. Capturing a
-  backtrace itself allocates, so it needs a re-entrancy guard; and what does
-  it cost?
-- Is the system allocator (glibc) the right base, or would mimalloc be
-  worth adding as a dependency? Measure before deciding.
-- **Prove 0 allocations per frame** in steady state, including inside
-  `kiln-trace`. The sandbox currently spawns a scoped thread every frame,
-  which allocates. Expect to find that, and decide what to do about it
-  (likely a persistent worker).
+**Phase 3 research is done** (`docs/DECISIONS.md` D15–D19). **Next: build
+Phase 3** to those decisions:
+- `kiln-alloc`: `CountingAlloc` over mimalloc v3 (`mimalloc` feature, on by
+  default; off = `System`). Per-thread counter slots (256, recycled at
+  thread exit, slot 0 = atomic overflow), `stats()` snapshot, sampled peak
+  (D15–D17). Forward `realloc` and `alloc_zeroed`.
+- Optional `backtraces` feature: `backtrace::trace_unsynchronized` into a
+  fixed table when armed, names resolved at report time (D18).
+- `kiln-trace`: recycle a dead thread's buffers through its collector slot.
+- Sandbox: persistent worker (`sync_channel` pair, `flush_thread()` after
+  each job), alloc counts fed to `counter!` each frame. An end-to-end test
+  asserts 0 allocations per frame in steady state (D19).
+- Update `docs/ARCHITECTURE.md`: `kiln-alloc` now has outside crates
+  (`mimalloc`, optional `backtrace`).
 
 **Pending decisions:**
+- Confirm with the user before building Phase 3: mimalloc adds a C
+  dependency (D16). It was proposed and not yet answered. The fallback is
+  glibc with the `mimalloc` feature off.
 - Phase 4 picks the renderer: `softbuffer` CPU pixels, `wgpu`, or raw Vulkan
   (D14). The user wants production grade, probably GPU. The dev GPU (RTX
   5070 Ti) is reachable in WSL2 only through D3D12: OpenGL works, but Vulkan

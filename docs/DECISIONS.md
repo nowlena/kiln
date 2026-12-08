@@ -387,3 +387,201 @@ driver. No Vulkan-on-D3D12 driver (`dzn`) is installed, so Vulkan in WSL2
 falls back to `llvmpipe`, which runs on the CPU. Native Windows builds would
 reach DirectX 12 and Vulkan directly. Phase 4 research decides the GPU
 development workflow (WSL2 vs native Windows).
+
+---
+
+## D15. Count allocations per thread, never in shared atomics
+
+*Phase 3 research.*
+
+**Question:** a counting `GlobalAlloc` must bump counters on every
+allocation and free. Where should those counters live?
+
+**Evidence:** a 64-byte allocate-and-free pair, on glibc. "8 threads" is
+the same loop on 8 threads at once, timed per thread (slowest thread).
+
+| Counting | 1 thread | 8 threads |
+|---|---|---|
+| None (baseline) | 3.9 ns | 4.4 ns |
+| **Per-thread slots** | **4.5 ns** (+0.6) | **5.2 ns** (+0.8) |
+| Per-thread + one shared "live bytes" atomic (for an exact peak) | 12.1 ns | 180 ns |
+| Every counter a shared `AtomicU64`, `Relaxed` | 28.1 ns | **410 ns** |
+
+The same pattern held on mimalloc (2.5 → 2.9 ns per-thread; 420 ns shared
+at 8 threads) and on a random-size churn workload. Even `Relaxed` atomics
+make every core fight over one cache line: at 8 threads, shared counters
+make allocation **100× slower**. One shared atomic is enough to cost 40×.
+
+**Design:**
+- A static table of 256 cache-line-sized slots. A thread claims a free slot
+  on its first allocation (a `const` `thread_local!` `Cell` holds the
+  index). Only the owner writes its slot, with a plain load and store, no
+  locked instruction. Readers add up all slots, which takes **0.1 µs**:
+  cheap enough to read every frame.
+- **Slots are recycled.** Without recycling, a program that keeps starting
+  threads ran out of slots within a second and fell back to the shared
+  path (caught while benchmarking). A second thread-local, which has a
+  destructor, hands the slot back when its thread exits. Registering that
+  destructor from inside the allocator is safe: std's destructor list
+  allocates through `System`, and glibc's `__cxa_thread_atexit_impl` through
+  its own `calloc`, so neither comes back into our allocator (checked in
+  std's source for Rust 1.100).
+- **Counts never reset.** A slot's totals carry over from one owner to the
+  next, so the sums only grow and frame-to-frame differences are always
+  exact. Checked: 2,000 short-lived threads gave 208,000 allocations,
+  208,000 frees, 0 net bytes, 0 overflows.
+- Slot 0 is a shared overflow slot, updated atomically, for threads beyond
+  255 running at once. That path is slow but still correct.
+- **Peak live bytes is sampled, not exact:** live bytes are computed each
+  time the stats are read (once per frame) and the peak is the highest value
+  seen. An exact peak needs the shared atomic measured above (40× slower).
+  A spike that starts and ends within one frame is missed. For the true
+  high-water mark of the process, the OS's peak resident memory is the
+  better source.
+
+---
+
+## D16. Base allocator: mimalloc v3
+
+*Phase 3 research.*
+
+**Evidence:** no counting, best of 15 runs. Per-operation times in ns.
+
+| Workload | glibc 2.39 | mimalloc v2.3.2 | **mimalloc v3.3.2** |
+|---|---|---|---|
+| 64-byte alloc + free pair | 3.9 | 4.2 | **2.5** |
+| Random sizes 8–1024 B, 4,096 live, 1 thread | 13.7 | **6.2** | 9.0 |
+| Same, 8 threads | 15.0 | **6.4** | 10.8 |
+| Allocate 200,000 blocks (heap growing) | 12.4–16.6 | 2.8 | **2.3** |
+| Free them on another thread | **6.7** | 7.3 | 12.2 |
+| `Vec<u64>` grown to 4M by `push` | 9.2 ms | **1.4 ms** | **1.4 ms** |
+| "Asset load": 8 threads build strings and meshes | 13.0 ms | **6.5 ms** | 7.0 ms |
+| Peak memory for that load | **~200 MB** | 280 MB | 240 MB |
+
+Both mimalloc versions are about **2× faster than glibc at loading**, and
+6.6× faster at growing large `Vec`s (glibc maps fresh pages from the OS
+each time a large block grows). Between the two mimalloc versions it is
+close: v2 wins random churn, v3 wins small pairs and heap growth, and they
+tie on loading. v3 uses a third less extra memory and is the mimalloc crate's
+default.
+
+**Cost:** a C dependency (`mimalloc` 0.1.52 → `libmimalloc-sys` → `cc`),
+built in **3 s**. It needs a C compiler, which Rust on Windows already
+requires through MSVC. Memory use is about 20% above glibc.
+
+**Decision:** `kiln-alloc` wraps mimalloc v3 behind a `mimalloc` feature
+that is on by default. With the feature off, it wraps `std::alloc::System`,
+so the two can always be compared. **Not measured:** native Windows, where
+the system allocator is typically slower than glibc. Re-measure there when
+Windows builds start (D14).
+
+**Sources:** <https://github.com/microsoft/mimalloc>;
+<https://github.com/purpleprotocol/mimalloc_rust> (the `v2` feature;
+v3 is the default from 0.1.49).
+
+---
+
+## D17. What `kiln-alloc` counts
+
+*Phase 3 design.*
+
+- **Totals since start:** allocations, frees, reallocations, bytes
+  allocated, bytes freed. Live bytes = allocated − freed. Peak live bytes is
+  sampled (D15).
+- **Bytes are the requested sizes** (`Layout::size()`), not what the
+  allocator actually reserved. Asking for the real size is an extra call
+  per allocation, and the requested size is what the code controls.
+- **`realloc` is its own event**, forwarded to the base allocator's
+  `realloc` (which can grow in place), never treated as an alloc plus a free.
+  Its byte change counts as allocated or freed.
+- **Per frame:** `stats()` returns a `Copy` snapshot. The frame loop keeps
+  last frame's snapshot and subtracts. The runtime (the sandbox until Phase
+  6) sends allocations, bytes and live bytes per frame to
+  `kiln_trace::counter!`, so they appear in Perfetto next to the zones.
+  `kiln-alloc` stays independent of `kiln-trace` (both are layer 0).
+
+---
+
+## D18. "Who allocated?": raw stack capture, names resolved later
+
+*Phase 3 research.*
+
+**Question:** when a frame allocates, which line of code did it? Capturing
+a call stack inside the allocator must not allocate itself, take a lock,
+or crash.
+
+**Evidence:** cost per capture, about 10 frames deep.
+
+| Method | Cost | Allocations it makes | Problem |
+|---|---|---|---|
+| `std::backtrace::Backtrace::force_capture()` | 2.0 µs | 1 | Takes std's global backtrace lock and allocates while holding it: if the allocator captures while a panic or an error library (such as `anyhow`) is capturing on the same thread, it **deadlocks**. Its frames can't be read in stable Rust (`frames()` is unstable). |
+| …and turning it into text | 19 µs | 104 | |
+| `_Unwind_Backtrace` called directly | 1.1 µs | 0 | Platform-specific `unsafe` FFI |
+| **`backtrace` crate, `trace_unsynchronized`** | **1.1 µs** | **0** | none |
+| Walking frame pointers | 0.01 µs | 0 | **Crashed** in a normal build: it needs `-C force-frame-pointers=yes` everywhere, or it reads garbage |
+
+Turning addresses into function names and lines (`backtrace::resolve`)
+allocates hundreds of times, so it runs only when a report is printed, never
+inside the allocator.
+
+**Decision:** an optional `backtraces` cargo feature (off by default; it
+adds the `backtrace` crate, which the Rust project maintains and std uses
+internally). Once armed at runtime, each allocation records its raw return
+addresses (up to 24 frames) into a fixed table of up to 128 distinct
+stacks, with a count and bytes for each. A thread-local re-entrancy flag
+skips nested captures. A report function resolves the names afterwards.
+Cost: 1.1 µs per allocation while armed. Compiled in but not armed:
+**+0.1 ns** per allocation.
+
+It worked first time on the sandbox: it named all six allocations made each
+frame (D19). Prior art: `assert_no_alloc` (thread-local flags, optional
+backtrace), Tracy's callstack allocation events (depth capped at 62),
+`dhat-rs` (uses the `backtrace` crate).
+
+**Sources:** <https://github.com/Windfisch/rust-assert-no-alloc>;
+<https://docs.rs/tracy-client>; <https://github.com/rust-lang/backtrace-rs>.
+
+---
+
+## D19. Zero allocations per frame: persistent worker threads
+
+*Phase 3 research.*
+
+**Evidence:** the sandbox's frame loop, run with the counting allocator and
+the "who allocated?" capture (D18):
+
+| Sandbox version | Allocations per frame (steady state) | Bytes per frame |
+|---|---|---|
+| Scoped thread spawned every frame (Phase 2) | 6 | 1.15 MB |
+| **One persistent worker** | **0** | **0** |
+
+The six allocations, by stack: four are std's thread machinery (scope data,
+result packet, thread handle, boxed closure). Two are `kiln-trace`'s
+per-thread buffers (`local.rs`, 1 MB of zones and 96 KB of counters),
+allocated afresh for every new thread. With a persistent worker, **kiln-trace
+allocates nothing per frame**: only frame 0 allocates (7 allocations, setup).
+
+Handing work to a thread each frame (p50 / p99, 20,000 rounds):
+
+| Method | Round trip | Allocations |
+|---|---|---|
+| `thread::scope` + `spawn` each frame | 94 / 272 µs | 4 |
+| Persistent worker, `Mutex` + `Condvar` | 54 / 109 µs | 0 |
+| Persistent worker, `sync_channel(1)` each way | 57 / 129 µs | 0 |
+| Persistent worker, unbounded `channel` | 57 / 121 µs | 0.06 (one block every 31 messages) |
+| Persistent worker, atomics + `park`/`unpark` | 54 / 110 µs | 0 |
+| Both threads spinning | 0.11 / 0.14 µs | 0 |
+
+**Waking a sleeping thread costs about 27 µs each way under WSL2** (native
+Linux is usually a few µs). So any handoff where a thread sleeps costs
+about 54 µs. That is fine once per frame, but a job system (Phase 15) must
+spin briefly before sleeping, as rayon and most engines do.
+
+**Decision:**
+- The sandbox uses **one persistent worker** (a `sync_channel` pair, in
+  safe Rust), which calls `kiln_trace::flush_thread()` after each job.
+- **`kiln-trace` recycles thread buffers.** When a thread exits, its
+  buffers go to the collector, and the next thread to reuse its slot takes
+  them over. Short-lived threads then cost no extra 1 MB allocation.
+- **An end-to-end test asserts 0 allocations per frame** in steady state,
+  so a regression fails `cargo test` instead of waiting to be noticed.
