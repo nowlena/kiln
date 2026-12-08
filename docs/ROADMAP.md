@@ -44,7 +44,7 @@ edit-to-run time checked against its budget (D28).
 | 3 | `kiln-alloc` | Allocation counting, "who allocated?". **Done** |
 | 4 | `kiln-platform` + `kiln-render` start | A window, the GPU, a paced frame loop, Windows builds. **Done** |
 | 5 | `kiln-render` 2D | Batched quads, lines, text; shaders that hot-reload; a wireframe cube |
-| 6 | `kiln-input` + `kiln-runtime` | The game loop, gamepads, a fly-through camera |
+| 6 | `kiln-input` + `kiln-runtime` | The game loop, keyboard and mouse, a fly-through camera |
 | 7 | `kiln-debug` | The in-game overlay |
 | 8 | Determinism | Record, replay, single-step, identical on every OS |
 | 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing |
@@ -343,35 +343,44 @@ Worth a look when the frame budget gets tight.
 - **The game is a plug-in.** The engine calls the game through a small
   trait; the game never owns the loop.
 - **Actions, not keys.** Game code asks "is `Jump` down?"; a table maps
-  keys, mouse buttons and gamepad buttons to actions.
+  keys and mouse buttons (later gamepad buttons) to actions.
 
-**Research first:**
-- `dyn Game` vs `run<G: Game>`: runtime cost of the indirect call (expect
-  nothing measurable at a few calls per frame) against rebuild time after a
-  game edit (D28).
-- Tick rate as a setting (60 by default), the spiral-of-death cap, and what
-  interpolation needs the game to keep (previous and current state).
-- Gamepads: which crate, or the OS APIs (`gilrs` is the usual one), and
-  whether it belongs in `kiln-platform`.
-- **Failure policy for per-frame code.** A lost surface, a lost GPU device
-  and a minimized window all happen mid-frame. Decide what each does
-  (reconfigure, recreate, skip the frame) and test it.
-- Raw mouse motion and cursor capture on Windows and under WSLg.
+**Research (done, D44–D48):**
+- D44: the engine calls the game as `dyn Game`. It measured the same as
+  generics for rebuild time (0.5–0.6 s) and call cost (1.6 ns a frame),
+  and it keeps hot reload of game code possible later.
+- D45: 60 ticks/s by default, counted exactly with integers; interpolation
+  always on (judder on a 144 Hz screen: 8.2 ms → 0.28 ms, at the price of
+  drawing one tick behind); at most 8 ticks a frame, the rest dropped and
+  counted. No vsync snapping (it measured no better).
+- D46: the failure policy. Resizes are merged into one reconfigure per
+  frame (2.4–6 ms each); a minimized window keeps ticking and skips
+  drawing; a lost device is noticed at the start of a frame and the GPU,
+  surface and renderers are rebuilt (a 180–215 ms hitch).
+- D47: the whole keyboard, the mouse (raw motion while captured, cursor
+  movement otherwise; `Locked` capture, `Confined` as the fallback),
+  actions as bits. Hand tests of the mouse are still to do.
+- D48: **gamepads moved to a later phase** (the user's choice). gilrs needs
+  `libudev-dev` to build on Linux and adds up to 8 ms of latency on
+  Windows; reading Windows.Gaming.Input directly is the likely route.
 
 **Steps:**
-1. `kiln-input`: `Key`, mouse buttons, gamepad buttons and axes; bitsets
-   for down / pressed / released; `mouse_delta`; an action map. Pure data,
-   no winit.
+1. `kiln-input`: the whole keyboard, mouse buttons, cursor, wheel and
+   motion; bitsets for down / pressed / released; an action map (D47).
+   Pure data, no winit.
 2. `kiln-runtime`: the `Game` trait (`update`, `render`), `UpdateCtx` and
    `RenderCtx`, the fixed-timestep loop with interpolation alpha.
 3. `kiln::run(config, game)` as the one call a game makes.
 4. A `Camera` (position, yaw, pitch, field of view) in `kiln-render`.
-5. Surface-lost and resize handling per the failure policy.
-6. Sandbox: fly through a 10x10 grid of wireframe cubes with keyboard,
-   mouse or gamepad.
+5. The failure policy (D46): merged resizes, minimized windows, device
+   loss and recovery, wgpu errors; each case tested.
+6. Sandbox: fly through a 10x10 grid of wireframe cubes with the keyboard
+   and mouse.
 
 **Measure it:** exactly 60 ticks per second at 30, 60 and uncapped frame
-rates; input age (D25); edit-to-run time.
+rates; input age (D25); edit-to-run time. With the user at the machine:
+raw mouse motion, cursor capture, and dragging and resizing the window by
+hand (D47).
 
 **Done when:** you can fly through the grid at the same speed at any frame
 rate, and resizing or minimizing the window never crashes.
@@ -686,6 +695,7 @@ scripts; gamepad and keyboard navigation.
 
 | Feature | Where | Notes |
 |---|---|---|
+| Gamepads | `kiln-platform`, `kiln-input` | Moved out of Phase 6 (D48): needed by Phase 15 if the first game uses one. Start from D48's findings |
 | Hot-reload game code | `kiln-runtime` | The game as a dynamic library, swapped while running. The `dyn Game` boundary (Phase 6) is what makes it possible |
 | Networking | `kiln-net` | Deterministic lockstep or rollback rides on Phase 8; client-server replication is a separate design |
 | Render thread | `kiln-render` | Uses the Phase 12 hand-off to render while the next tick simulates |

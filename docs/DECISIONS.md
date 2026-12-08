@@ -1880,3 +1880,283 @@ frames): kiln 0 on llvmpipe, Vulkan and DX12; wgpu's typical count 103
 
 Unchanged from Phase 4: the new renderer code costs nothing measurable to
 rebuild.
+
+---
+
+## D44. The engine calls the game through `dyn Game`
+
+*2026-12-08, Phase 6 research.* Checks the rule D28 set in advance.
+
+**Question:** should the loop take the game as `&mut dyn Game` (one
+compiled copy of the loop, in the engine) or as `run<G: Game>` (a copy
+compiled into each game)? D28 expected `dyn` to make game edits rebuild
+faster.
+
+**Evidence:**
+- **Rebuild after a one-line game edit** (`games/sandbox/src/lib.rs`, the
+  range of 4 rebuilds after a warm-up build): the real `kiln-platform::run` as it is (`&mut dyn
+  FrameHandler`) against a copy made generic over the handler, which
+  compiles winit's whole event loop and kiln's frame code into the
+  sandbox:
+
+  | Variant | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` |
+  |---|---|---|---|---|
+  | `dyn` | 0.51–0.58 s | 0.55–0.57 s | 0.55–0.56 s | 0.55–0.56 s |
+  | generic | 0.50–0.51 s | 0.55–0.59 s | 0.53–0.54 s | 0.56–0.58 s |
+
+- **Calling cost** (release, `target-cpu=native`, 10⁸ frames of one
+  `update` and one `render` call that can't be inlined): `dyn` **1.64
+  ns** per frame, generic 1.63–1.65 ns. The indirect call is always
+  correctly predicted.
+
+**Decision:** **`dyn Game`.** Neither speed nor rebuild time picks a side
+at this size: D28's expected saving didn't show up, because winit's own
+loop is already behind a `dyn` inside winit. `dyn` wins on everything
+else: the engine's types and error messages stay free of a game type
+parameter, and it is the only shape that allows loading the game as a
+dynamic library later, for hot reload of game code (ROADMAP "Beyond").
+Edit-to-run stays a per-phase measurement (D28): if a later phase grows
+the engine's generic surface, re-check.
+
+---
+
+## D45. Fixed timestep: 60 ticks a second, exact counting, interpolation, at most 8 ticks a frame
+
+*2026-12-08, Phase 6 research.*
+
+**Evidence:** a replay of frame timings through each strategy (scratch
+Python, the same arithmetic the loop will do). The 60 Hz series is the
+real sandbox (2,060 frames from the Phase 5 Perfetto export, vsync on the
+60 Hz monitor: 16.5–17 ms, with occasional 25 and 33 ms frames). The
+others reuse that series' jitter around their own refresh period, with 1%
+of frames missing a vsync. "Judder" is how far each frame's on-screen
+step of game time differs from the time it is actually on screen: RMS,
+and the share of frames off by more than 2 ms.
+
+| Display | Strategy | Ticks/s | Ticks per frame (0 / 1 / 2 / 3+) | Judder RMS | Frames > 2 ms off |
+|---|---|---|---|---|---|
+| 60 Hz (measured) | no interpolation | 59.994 | 0 / 97 / 3 / 0 % | 2.65 ms | 2.5% |
+| | **interpolation** | 59.994 | | **1.17 ms** | 1.9% |
+| | interpolation + vsync snapping | 59.938 | | 1.17 ms | 1.9% |
+| 144 Hz | no interpolation | 59.994 | 58 / 42 / 0 / 0 % | 8.20 ms | **100%** |
+| | **interpolation** | 59.994 | | **0.28 ms** | 0% |
+| 120 Hz | no interpolation | 59.985 | 50 / 50 / 0 / 0 % | 8.30 ms | 99% |
+| | **interpolation** | 59.985 | | **0.29 ms** | 0% |
+| 30 Hz | no interpolation | 59.998 | 0 / 0 / 98 / 2 % | 1.54 ms | 0.9% |
+| | **interpolation** | 59.998 | | **0.28 ms** | 0% |
+| uncapped (0.3–3 ms) | no interpolation | 59.991 | 90 / 10 / 0 / 0 % | 4.91 ms | 41% |
+| | **interpolation** | 59.991 | | **0.00 ms** | 0% |
+
+(At 60 Hz the frames still off by 2 ms are the missed vsyncs themselves.)
+
+**The spiral of death** (each tick costs `c` of CPU, render 2 ms, 60 Hz
+vsync, 600 frames):
+
+| Tick cost | No cap | Cap 4 | **Cap 8** | Cap 15 |
+|---|---|---|---|---|
+| 5 or 14 ms | fine | fine | fine | fine |
+| 20 ms (more than a tick) | runaway: a 31 s frame by frame 33 | worst frame 83 ms, game at 80% speed | 167 ms, 80% | 317 ms, 79% |
+| 40 ms | runaway by frame 8 | 167 ms, 40% | 333 ms, 40% | 617 ms, 41% |
+
+**Other engines:** Godot 60 ticks/s, at most 8 per frame; Unity 50/s
+(`fixedDeltaTime` 0.02), at most 1/3 s of catch-up; Bevy 64/s, at most
+250 ms; Fiedler clamps a frame to 0.25 s.
+
+**Decision:**
+- **60 ticks a second by default**, as a setting (`ticks_per_second`).
+  It matches the common 60 Hz display exactly (97% of frames run one
+  tick), and interpolation makes every other rate smooth.
+- **Exact counting with integers.** The loop keeps the leftover time in
+  nanoseconds × the tick rate, a `u64`, and runs a tick each time it
+  passes 10⁹. No rounding, no drift: 60/s means exactly 60/s, at any
+  frame rate. The game always sees `dt = 1/60` as a constant `f32`.
+- **Interpolation, always on.** `RenderCtx` carries `alpha` (0 to 1), how
+  far real time has gone into the next tick. A game draws moving things
+  at `previous.lerp(current, alpha)`, so it keeps the previous tick's
+  value of anything that moves (for the sandbox's flying camera: position,
+  yaw and pitch). It cuts judder from 8 ms to under 0.3 ms on 120 and
+  144 Hz screens.
+- **The price: drawing shows the world one tick (16.7 ms) behind the
+  newest simulated state**, always exactly one tick, since what is drawn
+  is `ticks − 1 + alpha` ticks in. A game that needs less (a mouse-look
+  camera) can raise the tick rate (120/s halves it), or move things that
+  only affect the view (not the simulation) in `render`, which also gets
+  the input state and the frame's real `dt`. Record and replay (Phase 8)
+  only covers `update`.
+- **At most 8 ticks per frame** (Godot's number), as a setting. Time owed
+  beyond that is dropped and counted (a "ticks dropped" counter), so a
+  game whose ticks are too slow runs slower instead of freezing, and a
+  long stall (a debugger break, a window dragged on Windows, a slow
+  Wayland frame: D46) costs at most 8 ticks of catch-up.
+- **No vsync snapping** (Tyler Glaiel's method): it changed nothing with
+  interpolation on (1.17 → 1.17 ms at 60 Hz, 0.28 → 0.27 ms at 144 Hz),
+  and snapping to an assumed 60.000 Hz lost 0.06 ticks a second against
+  the real clock. Frame time is read from `Instant` right after the
+  acquire that waited for vsync, which is as close to the display's own
+  rhythm as kiln can get without the `unsafe` presentation statistics.
+
+**Sources:** Glenn Fiedler, "Fix Your Timestep!",
+<https://gafferongames.com/post/fix_your_timestep/>; Tyler Glaiel's frame
+timer, <https://github.com/TylerGlaiel/FrameTimingControl/blob/master/frame_timer.cpp>;
+Godot `physics_ticks_per_second`, `max_physics_steps_per_frame`
+(<https://github.com/godotengine/godot/blob/master/doc/classes/ProjectSettings.xml>);
+Unity, <https://docs.unity3d.com/Manual/time-handling-variations.html>;
+Bevy `Time<Fixed>`, <https://docs.rs/bevy/latest/bevy/time/struct.Fixed.html>.
+
+---
+
+## D46. Failure policy for what happens mid-frame
+
+*2026-12-08, Phase 6 research.* Fills the gap ARCHITECTURE.md left
+("decided in Phase 6").
+
+**Evidence:** a probe built into a scratch copy of the sandbox drove the
+real window and renderers through each case: native Windows `.exe` on the
+RTX (DX12 and Vulkan), and WSLg (Vulkan on llvmpipe).
+
+| Case | Windows (DX12 / Vulkan) | WSLg (Wayland) |
+|---|---|---|
+| **Minimize** | `Resized(0×0)`, every acquire `Skipped`; frames keep coming every 20–23 ms (the 16 ms retry plus the timer's granularity); restore sends the real size and the next acquire is `Ready` | no resize at all; acquire keeps succeeding but each frame slows to ~115 ms (the compositor stops asking for frames); the program can't restore itself (Wayland has no "unminimize") |
+| **Resize** (120 frames, a new size each) | one `Resized` per request; reconfigure + acquire **6.0 ms** p50 (p90 6.9, max 18) on DX12, **2.4 ms** p50 (p90 3.1, max 4.3) on Vulkan. Startup also resizes 2–5 times as the window settles (5–9 ms each) | |
+| **Device destroyed** (`Device::destroy`, wgpu's way to test a loss) | the lost-device callback runs at once (`Destroyed`). The next frame **panicked** inside `StagingBelt` ("buffer has been destroyed") when the sandbox drew as usual | same |
+| …recreated at the start of the next frame instead | **works**: drop the old surface and GPU (1–16 ms), new `Gpu` + `Surface` 130–136 ms, renderers rebuilt (`start` again) 47–79 ms: a **180–215 ms** hitch, then normal frames | 19 ms + 6 ms |
+| …recreated while the old surface still existed | **panicked**: `Surface::configure: Invalid surface` (one swap chain per window) | |
+| Cursor grab (`Confined`, `Locked`, `None`) | all `Ok` (8–80 µs) | all `Ok`; whether they do anything over RDP needs a hand test (wslg#376 says they don't) |
+
+From wgpu 31's source: errors caused by a lost device are dropped (they
+reach neither error scopes nor the error handler), but any other
+uncaught wgpu error **panics** by default (`on_uncaptured_error`
+replaces that). `Occluded` is only returned on Metal; `Timeout` means
+skip and try again; `Outdated` and `Suboptimal` mean reconfigure; `Lost`
+means recreate the surface.
+
+**Decision (the policy):**
+- **Resize:** a `Resized` event only records the new size. The surface is
+  reconfigured once, at the start of the next frame, for the last size.
+  At 2.4–6 ms a reconfigure, several in one frame (a drag on Windows,
+  startup) would otherwise stack up.
+- **Minimized or zero-size:** keep ticking, skip drawing. Frames are
+  retried every 16 ms, so the simulation keeps real time (about one tick a
+  frame) while costing almost no CPU. The game is told
+  (`minimized`, `focused` in its context) and decides itself whether to
+  pause. On Wayland the slowed frames are absorbed by D45's 8-tick cap.
+- **Surface outdated, suboptimal or lost:** reconfigure, or recreate the
+  surface (as Phase 4 already does); `Timeout`: skip this frame's drawing.
+- **Device lost:** the lost-device callback sets a flag. **The frame loop
+  checks it before anything touches the GPU.** If set: skip the frame's
+  drawing, drop the surface and then the GPU, create both again, and call
+  the game's renderer setup again, so every GPU object is rebuilt. If
+  creating them fails, try again once a second, ticking meanwhile, and
+  give up with an error after 10 s. One known gap: a loss that happens
+  *during* a frame, after the check, can still panic inside wgpu's
+  `StagingBelt`. Losses are rare and are normally noticed at submit or
+  present, which is the end of the frame, so the next frame's check
+  catches them.
+- **Other wgpu errors** (validation errors: always a bug in kiln): panic
+  in debug builds and tests, so they're found; in release builds, log the
+  first few and keep running rather than crash a player's game.
+- Tests: the probe's cases become tests. Minimize, resize and device loss
+  through a hidden window and an offscreen GPU where possible, plus a
+  `KILN_FRAMES` sandbox run that destroys the device mid-run.
+
+**Sources:** <https://docs.rs/wgpu/31.0.1/wgpu/enum.CurrentSurfaceTexture.html>;
+<https://docs.rs/wgpu/31.0.1/wgpu/struct.Device.html> (`set_device_lost_callback`,
+`destroy`, `on_uncaptured_error`); <https://github.com/microsoft/wslg/issues/376>.
+
+---
+
+## D47. Input: the whole keyboard, the mouse, and actions
+
+*2026-12-08, Phase 6 research.* Gamepads: D48.
+
+**Evidence** (from winit 0.30.13's source, and the probe in D46):
+- **Raw mouse motion on Windows** (`DeviceEvent::MouseMotion`) comes from
+  Raw Input (`WM_INPUT`), before Windows' pointer acceleration: the right
+  input for a mouse-look camera. **A winit bug:** it tests
+  `usFlags & MOUSE_MOVE_RELATIVE == MOUSE_MOVE_RELATIVE`, and that flag is
+  0, so the test always passes. A device that reports absolute positions
+  (remote desktop, some VMs, pen tablets) then sends its 0–65,535
+  coordinates as if they were movements. Each raw event also becomes
+  three winit events (x, y, and both).
+- **Cursor capture:** on Windows both `Locked` (winit clips the cursor to
+  a 1×1 rectangle where it is) and `Confined` work (both returned `Ok`).
+  X11 has only `Confined`; Wayland has both if the compositor offers
+  pointer constraints; macOS only `Locked`. Neither hides the cursor:
+  `set_cursor_visible(false)` does that.
+- **Very fast mice** (4,000–8,000 reports a second) are known to slow
+  winit's Windows loop badly (winit #3689, Bevy #12679; Godot fixed its
+  own loop in 4.7.2 by reading raw input in batches). kiln can't change
+  that inside winit, and it can't be measured without a hand on the
+  mouse.
+- **WSLg:** both grab modes return `Ok`, but wslg#376 (open) reports
+  that the cursor is neither hidden nor locked, and RDP sends only
+  absolute positions. WSLg stays a "quick look" (D23).
+
+**Not measured (no hands-on test this session):** raw motion's event
+rate and cost with the user's mouse, whether capture really holds on
+Windows and WSLg, and dragging or resizing a window by hand on Windows
+(the OS runs its own loop meanwhile). These are checks for the Phase 6
+build, with the user at the machine.
+
+**Decision:**
+- **`Key` covers the whole keyboard** (letters, digits, F1–F12, modifiers,
+  arrows, the editing keys, the keypad), by physical position like
+  winit's `KeyCode` (W is where W is on a QWERTY keyboard, whatever the
+  layout), still `#[repr(u8)]` in the 128-bit `KeySet`. Numbers are fixed
+  once Phase 8 records them: new keys go at the end.
+- **The mouse in `InputState`:** buttons (left, right, middle, back,
+  forward) as a small bitset with down / pressed / released like keys;
+  the cursor position in physical pixels; the scroll wheel; and **motion
+  this tick** as an `f32` pair, summed from every event since the last
+  tick.
+- **Where motion comes from:** while the cursor is captured, raw motion
+  (no acceleration, works at the screen's edge); otherwise the change in
+  cursor position, which is also immune to the absolute-device bug above.
+- **Capture is `Locked` with `Confined` as the fallback**, plus a hidden
+  cursor. Losing focus releases it (and every held key, as now);
+  clicking back in captures it again if the game asked for capture.
+  The game asks through its context (`ctx.capture_mouse(true)`), never
+  through winit.
+- **Actions:** a game names its actions (a `u8` each, up to 64 per game,
+  e.g. `const JUMP: Action = Action(0)`) and lists bindings: a key or a
+  mouse button for a button action, a pair of keys for an axis. Each tick
+  the bindings are evaluated into an `ActionSet` bitset plus axis values,
+  so `is_down(JUMP)` is one bit test. Bindings are a `Vec` scanned
+  in order: no hashing (D1), and a few dozen entries cost well under a
+  microsecond a tick (measured in the build's benchmarks).
+
+**Sources:** winit 0.30.13 `src/platform_impl/windows/event_loop.rs`
+(`handle_raw_input`) and `window_state.rs`;
+<https://docs.rs/winit/0.30.13/winit/window/enum.CursorGrabMode.html>;
+<https://github.com/rust-windowing/winit/issues/3689>;
+<https://github.com/bevyengine/bevy/issues/12679>;
+<https://godotengine.org/article/fixing-high-polling-rate-mice-on-windows/>;
+<https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-rawmouse>.
+
+---
+
+## D48. Gamepads wait for a later phase
+
+*2026-12-08, Phase 6 research.* **The user chose keyboard (and mouse)
+only for now**; no gamepad is attached to test with. What was found, so
+the phase that takes gamepads up starts here:
+
+- **gilrs 0.11.2** (gilrs-core 0.6.8, May 2026) is the usual crate.
+  - **Linux:** it needs `pkg-config` and `libudev-dev` *to build*, with no
+    feature to avoid them. Neither is installed in this WSL2, and
+    installing needs `sudo`: as a Linux dependency it would break
+    `cargo test --workspace` here. WSL2 can't see USB gamepads anyway.
+  - **Windows:** its default backend (Windows.Gaming.Input) reads the
+    pads on its own thread **every 8 ms** and hands events over a
+    channel: up to 8 ms of extra input age, against the < 0.4 ms D25
+    worked for. It also only reports while the window has focus.
+- **The likely shape:** read Windows.Gaming.Input directly once per frame
+  on the main thread (the `windows` crate's WinRT calls are safe Rust, so
+  `unsafe` stays denied), in `kiln-platform`, with no extra thread or
+  latency; on Linux, gilrs (or reading evdev directly) once a Linux build
+  matters, after `libudev-dev` is installed.
+- **Kept open now:** `InputState`'s layout and Phase 8's recording format
+  must leave room for gamepad buttons and axes.
+
+**Sources:** <https://docs.rs/gilrs/0.11.2/gilrs/>;
+<https://gitlab.com/gilrs-project/gilrs> (README: libudev, WGI focus).

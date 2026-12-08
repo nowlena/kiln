@@ -99,7 +99,7 @@ only while the user is at the machine.
 ## Where things are
 
 - `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D43)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D48)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -109,7 +109,8 @@ only while the user is at the machine.
 **Done:** Phase 1 `kiln-math`, Phase 2 `kiln-trace`, Phase 3 `kiln-alloc`
 (D15–D20), Phase 4 `kiln-platform` + `kiln-render` (research D21–D27,
 build D33–D36), **Phase 5 2D, text, 3D lines, shader reload, GPU timing**
-(research D37–D41, build D42–D43). ROADMAP.md is the source of truth.
+(research D37–D41, build D42–D43). Phase 6 research is done (D44–D48).
+ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -216,12 +217,38 @@ Phase 5 notes worth knowing (D42, D43):
 CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
 2026-12-08).
 
-**Next session: Phase 6 research** (ROADMAP.md Phase 6): `dyn Game` cost
-against rebuild time, the fixed-timestep settings and interpolation, a
-gamepad crate (`gilrs`?) and where it lives, the failure policy for lost
-surfaces and devices and minimized windows, raw mouse motion and cursor
-capture on Windows and WSLg. Record D44+ before building. The Phase 6
-sandbox (fly through a grid of cubes) can reuse `Lines3d::cube`.
+**Phase 6 research decided** (D44–D48; numbers in DECISIONS):
+- D44: `dyn Game`. Measured equal to generics in rebuild time (0.5–0.6 s)
+  and call cost (1.6 ns/frame); it keeps game-code hot reload possible.
+- D45: 60 ticks/s (a setting). Leftover time is kept as a `u64` of
+  ns × tick rate, so a tick runs at each 10⁹: exact, no drift. Interpolation
+  `alpha` always on (draws one tick behind). At most 8 ticks a frame;
+  the excess is dropped and counted. No vsync snapping.
+- D46, failure policy: `Resized` only records the size, and the surface is
+  reconfigured once at the next frame's start (2.4 ms Vulkan, 6 ms DX12
+  each). Minimized: keep ticking, skip drawing; the game gets
+  `minimized`/`focused`. Device lost: the callback sets a flag, checked
+  **before anything touches the GPU** (drawing after a loss panics in
+  `StagingBelt`). Then drop the Surface *before* making a new one (else
+  "Invalid surface"), recreate Gpu + Surface, and call the renderers'
+  setup again: a 180–215 ms hitch. Retry each second, give up after 10 s.
+  Other wgpu errors panic in debug, log in release.
+- D47: full keyboard (physical keys), mouse buttons / position / wheel /
+  motion per tick. Motion comes from raw `DeviceEvent::MouseMotion` while
+  captured, else from cursor deltas: winit's raw path mistakes absolute
+  devices (RDP, tablets) for motion. Capture is `Locked`, else `Confined`,
+  plus a hidden cursor. Actions: `Action(u8)`, bindings in a `Vec`,
+  evaluated per tick into a bitset.
+- D48: **gamepads deferred** (the user: keyboard only for now). gilrs
+  needs `libudev-dev` (sudo) to build on Linux, and its Windows backend
+  polls on a thread every 8 ms.
+- WSLg minimize: no resize event, frames slow to ~115 ms, and a program
+  can't un-minimize itself.
+
+**Next session: the Phase 6 build** (ROADMAP Phase 6 steps). Hand tests
+still owed, with the user at the machine (they weren't this session): raw
+mouse motion and its cost, cursor capture on Windows and WSLg, and
+dragging/resizing the window by hand on Windows.
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in

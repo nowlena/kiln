@@ -11,7 +11,7 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
-| 1 | `kiln-input` | Key/mouse state, record and replay | nothing | none |
+| 1 | `kiln-input` | Keyboard and mouse state, actions (D47); record and replay (Phase 8) | nothing | none |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, shader hot reload, GPU timing; offscreen targets for tests (D21, D27, D35, D37–D42) | math, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
@@ -105,8 +105,8 @@ index or handle, not a reference. `docs/RUST_PRIMER.md` explains why.
   `debug_assert!` for "this should never happen" checks, which are removed
   in release builds. The exceptions are things the outside world does
   mid-frame (a lost surface or GPU device, an asset that fails to reload):
-  the engine handles those by a written policy, decided in Phase 6, and
-  never by panicking.
+  the engine handles those by a written policy (docs/DECISIONS.md D46),
+  and never by panicking.
 - **`unsafe` is fenced.** The workspace denies it. The exceptions, each
   reviewed and commented with `// SAFETY:`, are `kiln-alloc` (an allocator
   is unsafe by nature) and one line in `kiln-trace` that reads the CPU's
