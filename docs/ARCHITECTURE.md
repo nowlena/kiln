@@ -32,8 +32,10 @@ discipline:
 - `kiln-input` does not know winit exists, so input can be recorded,
   replayed and tested with no window.
 - Only `kiln-platform` touches OS or windowing crates.
-- If kiln ever moves to the GPU, the change stays in `kiln-render` and
-  `kiln-platform`. Everything above them keeps working.
+- The renderer may move to the GPU (decided in Phase 4, docs/DECISIONS.md
+  D14). Keep that change inside `kiln-render` and `kiln-platform`: game,
+  debug and runtime code submit drawing as **commands** (meshes, lines,
+  rects, text), never by writing pixels, so they work with either renderer.
 
 ## What happens in one frame
 

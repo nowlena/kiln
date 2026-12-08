@@ -340,3 +340,50 @@ The integration test decodes the output with a small protobuf reader, so
 
 With the `enabled` feature off, `zone!` and `counter!` expand to nothing:
 zero cost.
+
+---
+
+## D14. Rendering direction: production-grade, probably GPU
+
+*2026-12-07, after Phase 2.*
+
+**Change of goal:** kiln should become a production-grade engine, which in
+practice means GPU rendering. The software-rasterizer phases (9–15) are on
+hold. **The renderer is decided in the Phase 4 research**, because Phase 4
+is where the paths split: `softbuffer` (CPU pixels) or a GPU surface.
+Options to research then: `wgpu` (the standard cross-platform Rust GPU
+library, on Vulkan, DirectX 12, Metal and WebGPU; a large dependency), raw
+Vulkan (`ash`), or keeping the CPU renderer. A CPU renderer could still earn
+its place as a *reference renderer*, producing golden images for tests on
+machines without a GPU.
+
+**Already GPU-compatible** (checked against the decisions so far):
+- `Mat4` is `repr(C)` and column-major: the same memory layout as WGSL, GLSL
+  and HLSL (column-major) matrices, so it uploads as raw bytes.
+- Reversed depth with an infinite far plane (D5) and the 0..1 depth range are
+  the standard GPU setup: a `Depth32Float` buffer, compare `Greater`, clear
+  to 0.
+- Normalized device coordinates have +Y up, as in wgpu, DirectX and Metal.
+- `Vec3` (12 bytes) is exactly the `Float32x3` vertex format.
+- `Color`'s `0x00RRGGBB` is the byte order of the common `Bgra8Unorm`
+  surface format.
+- Simulation, tracing, input, determinism and replay never depended on the
+  renderer.
+
+**To design for from now on:**
+- **GPU-side structs are separate `repr(C)` types.** In WGSL uniform buffers a
+  `vec3` is aligned to 16 bytes, so `Vec3` fields need padding there. Use
+  dedicated GPU structs; don't change `Vec3`.
+- **Colour space.** `Color` is sRGB-encoded 8-bit, the format for storage and
+  display. Lighting maths must happen in *linear* `f32` and be encoded to
+  sRGB at the end (by the GPU, via an `*Srgb` surface format). This applies
+  to either renderer.
+- **Overlay, debug drawing and HUD are command queues** (lines, rects, text),
+  not direct pixel writes, so either renderer can draw them.
+
+**Development machine:** an NVIDIA RTX 5070 Ti (driver 621.40) is visible in
+WSL2 through `/dev/dxg`. OpenGL there runs on Direct3D 12 via Mesa's `d3d12`
+driver. No Vulkan-on-D3D12 driver (`dzn`) is installed, so Vulkan in WSL2
+falls back to `llvmpipe`, which runs on the CPU. Native Windows builds would
+reach DirectX 12 and Vulkan directly. Phase 4 research decides the GPU
+development workflow (WSL2 vs native Windows).

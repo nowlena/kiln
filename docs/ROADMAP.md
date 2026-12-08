@@ -1,5 +1,12 @@
 # Roadmap
 
+> **Direction update (D14):** the goal is now a production-grade engine,
+> which probably means **GPU rendering**. Phases 0–8 don't depend on the
+> renderer and go ahead as written. The renderer path is decided in the
+> **Phase 4 research**. If it's the GPU, Phases 5 and 9–15 below are rewritten
+> for it, and the software renderer may survive only as a reference renderer
+> for tests.
+
 Kiln is a **3D engine with a software renderer**: every pixel is computed on
 the CPU, by code you write. That is the from-scratch way to learn 3D. You end
 up knowing exactly what a GPU does, because you will have done it yourself.
@@ -226,6 +233,10 @@ allocates.
 ---
 
 ## Phase 4: `kiln-platform`, a window with pixels (1 week)
+
+> **Decision point (D14):** this phase's research picks the renderer
+> (`softbuffer` CPU pixels, `wgpu`, or raw Vulkan) and the GPU development
+> workflow (WSL2 or native Windows) before any code is written.
 
 **Rust you'll learn:** adding outside crates (`cargo add`), reading docs on
 docs.rs, implementing a library's trait, `Rc`, `NonZeroU32`, `Result` and
