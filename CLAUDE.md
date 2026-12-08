@@ -213,9 +213,10 @@ Phase 5 notes worth knowing (D42, D43):
 - Open question (D43): kiln's CPU submit time varies between runs by up to
   2× (about 50 or 110 µs), probably a sleeping core after each GPU wait.
 
-**Next session:** first ask the user what the Actions tab shows for
-4e9daca (the Phase 5 push; CI now runs the GPU timer burst test and the
-four-thread frames test on Windows). Then **Phase 6 research** (ROADMAP.md Phase 6): `dyn Game` cost
+CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
+2026-12-08).
+
+**Next session: Phase 6 research** (ROADMAP.md Phase 6): `dyn Game` cost
 against rebuild time, the fixed-timestep settings and interpolation, a
 gamepad crate (`gilrs`?) and where it lives, the failure policy for lost
 surfaces and devices and minimized windows, raw mouse motion and cursor
