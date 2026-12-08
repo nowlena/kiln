@@ -250,6 +250,21 @@ still owed, with the user at the machine (they weren't this session): raw
 mouse motion and its cost, cursor capture on Windows and WSLg, and
 dragging/resizing the window by hand on Windows.
 
+Starting points for the build (learned from the research probe):
+- `crates/runtime/src/lib.rs` and `crates/kiln/src/lib.rs` are stubs.
+  Today the sandbox implements `kiln_platform::FrameHandler` itself; the
+  runtime takes that role and the sandbox becomes a `Game`.
+- Simulate a device loss with `device.destroy()` followed by
+  `device.poll(PollType::Poll)`: the lost callback fires right away. It
+  needs a `pub(crate)`/test hook on `Gpu` (its device is private).
+- `Surface` and `Gpu` must be dropped (surface first) before
+  `Gpu::with_window` runs again for the same window.
+- Minimize can only be tested by a program on Windows: Wayland (WSLg)
+  can't un-minimize, and sends no zero size.
+- A Windows window resizes 2–5 times at startup (DPI, monitor), 5–9 ms
+  each: merged resizes (D46) fix that too.
+- New env vars a test reads must be added to `scripts/win-runner.sh`.
+
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in
 `crates/alloc/src/lib.rs` (the module exists only with that feature).
