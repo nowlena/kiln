@@ -3,5 +3,8 @@
 # Trace exports
 *.pftrace
 
+# Replays saved with F5 in a run (named kiln-<date>-<time>.replay)
+/kiln-*.replay
+
 # Links to toolchains kept outside the repository (scripts/setup-windows.sh)
 /.toolchains
