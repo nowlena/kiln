@@ -46,6 +46,11 @@
 //! - The overlay measures itself: zones "debug::record" and "debug overlay".
 
 mod draw;
+// Unit tests count their own thread's allocations (`thread_stats`), which
+// needs the counting allocator in the test program.
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: kiln_alloc::CountingAlloc = kiln_alloc::CountingAlloc;
 mod export;
 mod num;
 mod overlay;

@@ -126,6 +126,11 @@
 //!   `render::submit`; the platform wraps acquire and present in its own.
 
 mod camera;
+// Unit tests count their own thread's allocations (`thread_stats`), which
+// needs the counting allocator in the test program.
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: kiln_alloc::CountingAlloc = kiln_alloc::CountingAlloc;
 mod canvas;
 mod frame;
 mod gpu;

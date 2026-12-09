@@ -374,14 +374,18 @@ pub(crate) fn end_frame() {
     });
 }
 
-/// Reserves the calling thread's debug-draw queue now (about 0.5 MB), so
-/// that the first shape it queues doesn't allocate in the middle of a
+/// Reserves the calling thread's debug-draw queues now (about 1.1 MB:
+/// one batch for shapes queued while the main thread is in a tick, one
+/// for the rest), so that no shape it queues allocates in the middle of a
 /// frame. A worker thread calls it once when it starts, as it names
-/// itself for the trace; otherwise its queue is reserved by its first
+/// itself for the trace; otherwise each batch is reserved by its first
 /// shape. The runtime does the main thread's ([`reserve_main_thread`]).
 pub fn reserve_thread() {
     #[cfg(feature = "enabled")]
-    queue::with_queue(|q| q.frame.reserve());
+    queue::with_queue(|q| {
+        q.tick.reserve();
+        q.frame.reserve();
+    });
 }
 
 /// Reserves the main thread's queues (for ticks and for frames) and the
@@ -730,6 +734,49 @@ mod tests {
         step(1);
         end_tick();
         assert_eq!(counts(), (0, 0, 0), "an older tick's shapes are dropped");
+        frame_done();
+        drop(go);
+        worker.join().unwrap();
+    }
+
+    /// A worker that reserved its queue at start (the job pool's
+    /// `on_start` hook) queues tick shapes and frame shapes, and hands them
+    /// over, without touching the heap. Before this test, `reserve_thread`
+    /// reserved only the frame batch: a worker's first shape during a tick
+    /// allocated 0.5 MB mid-frame, on whichever frame that first happened
+    /// (CI's 4-core runners failed `zero_alloc` at frames 36 and 103).
+    #[test]
+    fn a_reserved_worker_never_allocates() {
+        let _serial = serial();
+        reserve_main_thread();
+        let (go, wait) = std::sync::mpsc::channel::<u8>();
+        let (done, finished) = std::sync::mpsc::channel::<u64>();
+        let worker = std::thread::spawn(move || {
+            reserve_thread();
+            while let Ok(step) = wait.recv() {
+                let before = kiln_alloc::thread_stats();
+                match step {
+                    0 => cross(Vec3::ZERO, 1.0, Color::GREEN),
+                    _ => flush_thread(),
+                }
+                let after = kiln_alloc::thread_stats();
+                done.send(after.heap_requests() - before.heap_requests())
+                    .unwrap();
+            }
+        });
+        let step = |n| {
+            go.send(n).unwrap();
+            finished.recv().unwrap()
+        };
+        begin_tick();
+        assert_eq!(step(0), 0, "a tick shape allocated");
+        end_tick();
+        assert_eq!(step(0), 0, "a frame shape allocated");
+        assert_eq!(step(1), 0, "handing over allocated");
+        assert_eq!(counts(), (6, 0, 0));
+        frame_done();
+        begin_tick();
+        end_tick();
         frame_done();
         drop(go);
         worker.join().unwrap();

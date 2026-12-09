@@ -528,7 +528,14 @@ keeps the findings). Things to know from it:
 - Under zsh, a command held in a variable runs with `${=cmd}`.
 - Checked by hand on Windows (2026-12-09): R2's held keys on focus
   return and R10's live resize. Committed as 4982aa3 (+ the repeat fix
-  after it): ask the user what CI showed.
+  after it). **CI failed `zero_alloc` on both jobs** (frames 36 and 103):
+  R7 gave other threads' debug queues a tick batch that
+  `reserve_thread` didn't reserve, so a worker's first shape during a
+  tick allocated 0.5 MB mid-frame. It shows only with few workers
+  (CI's 4 cores; here `KILN_WORKERS=1`). Fixed: both batches reserved,
+  plus a unit test that counts the worker's allocations (`kiln-debug`
+  and `kiln-render` unit tests now install the counting allocator;
+  before, `thread_stats()` there counted nothing).
 
 **Next: Phase 11 research** (assets: `kiln-bake`, the baked format,
 loading, hot reload; ROADMAP). Phase 10 left for it: `Name` (const
