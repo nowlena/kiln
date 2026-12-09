@@ -14,7 +14,7 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49) | math, trace, alloc | `wgpu`, `bytemuck` |
-| 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
+| 1 | `kiln-jobs` (Phase 9) | Worker threads (cores − 1) and the caller: ranges cut into chunks, results by chunk number, a scratch arena per worker (D66–D71) | trace, alloc, math | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |

@@ -36,9 +36,10 @@ something they can run at the end of each phase.
   version: add it there first (D30). `mul_add` is banned too.
 - CI (`.github/workflows/ci.yml`) fails on any warning, on Linux and
   Windows. The compiler is pinned in `rust-toolchain.toml` (D29).
-- `unsafe` is denied. The only exceptions: `kiln-alloc` (the allocator)
-  and the single `rdtsc` line in `crates/trace/src/clock.rs` (D9). Each
-  needs a `// SAFETY:` comment.
+- `unsafe` is denied. The only exceptions: `kiln-alloc` (the allocator),
+  `kiln-jobs` (the job pool's core, D68; once built) and the single
+  `rdtsc` line in `crates/trace/src/clock.rs` (D9). Each needs a
+  `// SAFETY:` comment.
 - `missing_docs` is on: document every public item.
 - Plain `f32` maths in hot code: no SIMD intrinsics, no `mul_add`, no
   alignment tricks; `.cargo/config.toml` sets `target-cpu=native` (D2, D3).
@@ -112,7 +113,7 @@ only while the user is at the machine.
 - `docs/ROADMAP.md`: the phases, which are done, and **the game kiln is
   heading for** (a 3D action RPG with decay, slow and drain effects;
   each phase's research checks it stays possible)
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D65)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D71)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -347,8 +348,49 @@ test is now a plain program that runs tests in turn, prints each name
 first and closes the GPU before exiting (D65's follow-up). If CI shows
 a crash there again, the last `gpu: <name> ...` line names the test.
 
-**Next session: Phase 9 research** (ROADMAP Phase 9: `kiln-jobs` and the
-frame arena). Research and benchmark first, record D66+, then build.
+**Phase 9 research decided** (D66–D71; numbers in DECISIONS):
+- D66: **kiln's own pool, no `rayon`.** Work is a range cut into
+  chunks; each thread claims the next chunk with one atomic add
+  (~10–15 ns). 100,000 light items at 8 threads: 6.2× (Linux) / 6.9×
+  (Windows), `rayon` 0.92–0.96×; heavy items 8× both. `rayon::spawn`
+  allocates per job; `std::thread::scope` costs ~270 µs and 25 allocs.
+  Asset loading (Phase 11) gets its own low-priority thread, not this
+  pool.
+- D67: **7 workers + the caller** (cores − 1). **Tree wake**: the
+  caller wakes one sleeper (`unpark`: 1.4 µs Windows, 15.7 µs WSL2),
+  each woken worker wakes two more. **Spin 10 µs**, then park: long
+  spins make the OS preempt our threads (p99 up to 7.5 ms). Aim for ≥ 4
+  chunks per thread; default chunk `max(n / 64, minimum)`.
+- D68: API: `ctx.jobs.for_each(&mut items, f)`, `for_each_chunk(items,
+  size, |job, chunk|)`, `map_into(&src, &mut dst, f)`; closures borrow
+  in place; nested jobs run inline; panics rethrown on the caller;
+  `job.arena`, `job.index`. **Needs `unsafe` in `kiln-jobs`** (lifetime
+  erasure as `std::thread::scope` does; disjoint `&mut` chunks): ~6
+  fenced blocks, tests also under Miri. **The user approved `unsafe`
+  in `kiln-jobs` (2026-12-09).**
+- D69: chunk boundaries depend only on item count and the caller's
+  chunk size, never thread count; results combined by chunk number
+  (a float sum: `rayon` 38–64 distinct answers in 200 runs, kiln's 1).
+  Workers check `denormals_work()` on start and each wake. Test: same
+  hashes on 1/2/4/8 threads.
+- D70: **`kiln_alloc::Arena`**, one per thread (an atomic shared one is
+  90–100 ns at 8 threads): 0.77 ns per value against mimalloc's 4.1;
+  `alloc` takes `Copy` values only; `Vec::new_in(&arena)` through
+  **Rust 1.100's stable `std::alloc::Allocator`** (checked on the pinned
+  compiler). The runtime's frame arena is `ctx.arena` (reset each
+  frame); each worker's is `job.arena` (reset after each job). Full →
+  adds a counted heap block, kept for later.
+- D71: workers named `job 0..6`, one zone per job; they flush trace and
+  debug draw **when going idle** (8 simultaneous flushes: p99 10–122
+  µs); the runtime passes `debug::reserve_thread`/`flush_thread` as
+  hooks (kiln-jobs is below kiln-debug).
+- **Benchmarking note:** other work on this machine (another project's
+  test runs) lifts p99s to 4–10 ms. Wait for an idle machine (the
+  Phase 9 scratch used a script: 30 s of >92% idle in `/proc/stat`).
+
+**Next session: Phase 9 build** from D66–D71. Then D72+ for as-built and
+measurements. Fix the small `cargo doc` issue below while in
+`kiln-alloc`.
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in

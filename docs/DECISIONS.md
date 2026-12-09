@@ -3412,3 +3412,407 @@ it runs the tests one at a time on one GPU, waits for the GPU after
 each, prints each name before it starts, carries on past a failure and
 reports them all, and closes the GPU before exiting. Same speed (0.5 s).
 If it crashes again, the log names the test.
+
+---
+
+## D66. The job system: kiln's own pool, work handed out as chunks of a range
+
+*2026-12-09, Phase 9 research.* Scratch programs, release builds,
+`target-cpu=native`, run on Linux (WSL2) and as native Windows `.exe`s,
+**only while the machine was idle**: another project's test run on the
+same machine lifted p99s to 4–10 ms, so the scripts waited for 30 s of
+>92% idle before each run.
+
+**Question:** how should work reach the worker threads, and is kiln's own
+pool worth having next to `rayon`, Rust's standard thread pool?
+
+**Per-job cost of five designs** (M independent jobs on 8 threads: 7
+workers plus the calling thread, which helps; ns per job, best of 30;
+Linux / Windows):
+
+| Design | Empty jobs (M = 100,000) | 26 ns jobs | Allocations per run |
+|---|---|---|---|
+| A plain loop on one thread (reference) | 0.8 / 0.8 | 25.9 / 25.4 | 0 |
+| **One shared counter: each thread claims the next index with one atomic add** | **13.9 / 9.3** | 15.2 / 15.7 | **0** |
+| Per-thread work-stealing deques (`crossbeam-deque`, batch steals) | 16.9 / 14.5 | 4.8 / 5.5 | 2–58 |
+| One `Mutex<VecDeque>` | 41.5 / 60.4 | 63.5 / 95.2 | 0 |
+| A lock-free shared queue (`crossbeam` `Injector`) | 170 / 143 | 140 / 151 | 1,587 |
+| `rayon::scope` + `spawn` per job | 153 / 126 | 165 / 161 | **1 per job** |
+| `rayon` `par_iter` (splits a range in halves, recursively) | 0.3 / 0.2 | 3.4 / 3.4 | 0 |
+
+One job per item is the wrong shape at any cost: every design but
+`rayon`'s range splitting costs more per job than a monster's update
+takes. So kiln never makes one job per item. It hands out **chunks of a
+range**: the caller says "items 0..100,000 in chunks of 1,024", and each
+thread claims the next chunk number with one atomic add (~10–15 ns per
+chunk, 1% of a 1.4 µs chunk). Like a web server's worker pool taking
+requests from one queue, except the "queue" is a counter.
+
+**Scaling: a `parallel_for` over 100,000 monsters** (a 48-byte struct;
+"light" is an effect tick, ~1.35 ns an item; "heavy" ~250 ns an item;
+best of 50; speed-up over a plain loop; Linux / Windows):
+
+| Threads | Light, chunks of 1,024 | Light, `rayon` `par_iter_mut` | Heavy, chunks of 256 | Heavy, `rayon` |
+|---|---|---|---|---|
+| 1 | 0.99× / 0.99× | 0.84× / 0.96× | 1.01× / 1.00× | 0.99× / 0.99× |
+| 2 | 1.89× / 1.86× | 1.22× / 1.83× | 2.01× / 1.99× | 1.92× / 1.99× |
+| 4 | 3.66× / 3.62× | 1.36× / 3.36× | 4.03× / 3.95× | 3.96× / 3.97× |
+| **8** | **6.18× / 6.86×** (21.8 / 19.7 µs) | **0.92× / 0.96×** (146 / 141 µs) | **8.09× / 7.95×** | 7.02× / 7.95× |
+| `std::thread::scope`, 8 spawns | 0.43× / 0.51×, 25 allocations | | 7.5× | |
+
+- Heavy work scales to 8 cores either way. **Light work at 8 threads
+  is where `rayon` falls apart:** 0.92–0.96× (slower than one thread) in
+  the idle runs, 3.84× in an earlier run. Its workers fall asleep
+  between calls and wake while the work is being split. The same light
+  loop on kiln's pool runs in 20–22 µs.
+- Chunk size matters a little: light work wants chunks of 1,024–4,096
+  items (256 costs 10–15% more), heavy work wants 256 (4,096 leaves
+  threads idle at the end).
+- Starting threads per call (`std::thread::scope`) costs ~270–310 µs and
+  25 allocations: only usable for work that takes many milliseconds.
+
+**Decision:**
+- **A new crate, `kiln-jobs`**: a fixed pool of worker threads started
+  once, **one worker fewer than the cores** (7 here), plus the calling
+  thread, which always works on its own job instead of waiting (D67).
+- **Work is a range cut into chunks**, claimed with one atomic add per
+  chunk. One job runs at a time (the main thread's); a job started from
+  inside a job runs inline on its thread (D68).
+- **No `rayon`.** It is the right tool for heavy work, and as fast
+  there, but it is 7× slower than kiln's pool on light 8-thread work,
+  allocates per spawned job, wakes its sleepers ~12× slower (D67) and
+  sums floats differently run to run (D69).
+- **Not in this pool:** long work such as loading assets (Phase 11). It
+  would hold frame jobs up behind it. It gets its own thread(s) at a
+  lower priority.
+
+**Sources:** rayon-core 1.13 source (`sleep/mod.rs`,
+<https://github.com/rayon-rs/rayon/blob/main/rayon-core/src/sleep/README.md>);
+Godot 4's `WorkerThreadPool` claims a group task's items with one atomic
+counter (<https://github.com/godotengine/godot/blob/master/core/object/worker_thread_pool.cpp>);
+enkiTS splits a parallel-for into N×(N−1) parts
+(<https://github.com/dougbinks/enkiTS>); Unity's `IJobParallelFor` batch
+sizes (<https://docs.unity3d.com/Manual/job-system-overview.html>);
+Christian Gyrling, "Parallelizing the Naughty Dog Engine Using Fibers",
+GDC 2015 (<https://gdcvault.com/play/1022187/Parallelizing-the-Naughty-Dog-Engin>).
+
+---
+
+## D67. Waking the workers: one wakes two, a short spin, then sleep
+
+*2026-12-09, Phase 9 research.*
+
+**Question:** between jobs, workers either spin (burning a core, ready
+in nanoseconds) or sleep (free, but someone must wake them). How long
+should they spin, and who wakes whom? D19 measured ~27 µs per wake
+under WSL2; native Windows wasn't measured until now.
+
+**Waking one sleeping worker** (std's `park`/`unpark`: a futex on Linux,
+`WaitOnAddress` on Windows): **1.4 µs on Windows, 15.7 µs under WSL2.**
+The caller pays for each wake it makes.
+
+**Round trip of an 8-chunk job after the pool sat idle for 300 µs**
+(µs, p50 / p99 of 400; Linux / Windows):
+
+| Who wakes the 7 workers | Trivial chunks | 8 chunks × 57 µs (ideal 57) |
+|---|---|---|
+| The caller wakes all 7 (`unpark` each) | 106 / 9.5 | 160 / 69 |
+| The caller wakes them with a `Condvar` | 101 / 8.8 | 157 / 72 |
+| A chain: the caller wakes one, each woken worker the next | 15.7 / 1.5 | 181 / 87 |
+| **A tree: the caller wakes one, each woken worker two more** | **15.7 / 1.4** | **151 / 73** |
+| `rayon` | 439 / 17.0 (p99 757 / 192) | 634 / 77 |
+| `std::thread::scope` | 267 / 269 | |
+
+After 2 ms of sleep everything is slower (Windows: tree 141, all-at-once
+129, `rayon` 150 µs for the 57 µs job): idle cores drop into deep sleep
+states and take tens of µs to come back.
+
+**How long to spin before sleeping** (a frame-like test: 3 ms of other
+work, then 4 × (100 µs of serial work + a parallel heavy update of 10,000
+monsters); µs per frame, p50 / p99 of 300; Linux / Windows):
+
+| Tree wake, spin for | p50 | p99 |
+|---|---|---|
+| 0 µs | 2,320 / 2,034 | 2,897 / 2,430 |
+| **10 µs** | **2,320 / 2,037** | **2,765 / 2,459** |
+| 30 µs | 2,360 / 2,089 | 2,791 / 2,811 |
+| 100 µs | 2,326 / 2,068 | 3,584 / 2,822 |
+| All-at-once wake, spin 2 ms | 2,121 / 2,142 | 3,564 / **7,538** |
+| `rayon` | 4,668 / 2,192 | 5,830 / 2,905 |
+| One thread | 10,872 / 10,439 | 12,340 / 11,875 |
+
+- **Long spins hurt.** With 7 workers plus the main thread spinning,
+  every core is busy, so when Windows needs a core for anything else (the
+  compositor, a driver, the WSL VM) it takes one of ours, sometimes the
+  main thread, for a whole scheduler slice: p99s of 0.5–1.2 ms in the
+  trivial test with 500 µs spins, 7.5 ms in the frame test with 2 ms.
+- A short spin catches back-to-back jobs (cull, then sort) for almost
+  nothing; beyond ~30 µs the p99 grows.
+
+**Using every core is fragile too** (workers already awake; 8 × 57 µs
+of work cut into k chunks; µs p50 / p99; Windows):
+
+| Threads | 8 chunks | 32 chunks | 128 chunks |
+|---|---|---|---|
+| 6 | 115 / 149 | 86 / 142 | 80 / 123 |
+| 7 | 115 / 1,066 | 72 / 167 | 69 / 205 |
+| 8 | 58 / 439 | 58 / 261 | 69 / 2,338 |
+
+With exactly one chunk per thread, any thread the OS pauses doubles the
+job's time. **Several chunks per thread** let the others take up the
+slack.
+
+**Decision:**
+- **Tree wake**: the caller wakes one sleeping worker (1.4 µs on
+  Windows) and starts on its own chunks at once; each worker that wakes
+  wakes two more while unclaimed chunks remain. All 7 are up in three
+  steps, and the caller never pays for more than one wake.
+- **Spin 10 µs** after the last chunk, then park. A setting on the pool,
+  so it can be re-measured per game.
+- **7 workers + the caller on 8 cores** (cores − 1). On a 1-core machine
+  there are no workers and jobs run inline.
+- **Aim for at least 4 chunks per thread.** The default chunk size
+  (when the caller doesn't give one) depends only on the item count,
+  never on the thread count (D69): `max(n / 64, minimum)`, 64 chunks
+  for 8 threads.
+- Benchmarks of the pool record p99 as well as p50, and only on an idle
+  machine.
+
+**Sources:** rayon spins 32 rounds of `yield_now` before sleeping, one
+`Condvar` per worker (rayon-core 1.13 `sleep/mod.rs`); forte spins 50 µs
+(<https://docs.rs/crate/forte/latest/source/src/thread_pool.rs>);
+enkiTS spins ~1,000 `rdtsc` ticks, then waits on a semaphore and wakes
+*every* sleeper (<https://github.com/dougbinks/enkiTS/blob/master/src/TaskScheduler.cpp>);
+`std::hint::spin_loop` docs (spin a bounded time, then block); `pause`
+costs 65 cycles on Zen 2–5 (<https://uops.info/html-instr/PAUSE.html>);
+Windows `SetEvent` wake ~22 µs on an i7-8750H
+(<https://jkunstwald.github.io/posts/2020-02-14-thread-wakeup-benchmark>).
+
+---
+
+## D68. The API: borrow the caller's data, chunk by chunk (needs a small `unsafe` core)
+
+*2026-12-09, Phase 9 research.* **The user approved the `unsafe`
+exception (2026-12-09).**
+
+**What a game writes** (names follow the build; the shape is decided):
+
+```rust
+// In update: tick every monster's effects on all cores.
+ctx.jobs.for_each(&mut self.monsters, |m| m.tick_effects(dt));
+
+// Chunks, with per-chunk scratch memory and results kept by chunk number.
+ctx.jobs.for_each_chunk(&mut self.monsters, 1024, |job, chunk| {
+    let near = job.arena.alloc_slice_fill_with(chunk.len(), |_| 0u16);
+    // ...
+});
+
+// Read one slice, write another (culling, building instance data).
+ctx.jobs.map_into(&self.monsters, &mut self.instances, |m| m.instance());
+```
+
+- The closures **borrow** the game's data in place (`&mut self.monsters`)
+  with no `Arc`, no copying and no `'static`: the call returns only after
+  every chunk has finished, as `std::thread::scope` does. The borrow
+  checker still proves no two chunks write the same item: each closure
+  gets its own `&mut [T]`.
+- A job started from inside a job, or from a thread that isn't the
+  pool's owner, runs inline on that thread: no deadlock, same result.
+- A panic in a chunk is caught; the other chunks finish; the panic
+  carries on in the caller.
+- Each running chunk gets `job.arena`, its thread's scratch arena (D70),
+  and `job.index`, the chunk number. It is **not** told which thread
+  runs it, so results can't depend on that (D69).
+- `Jobs` is a concrete type (no wgpu or winit in sight, D28); its
+  methods are generic, so a game's closures compile into the game.
+
+**Why `unsafe` is needed.** Two things in the pool can't be proved by
+the compiler, and every pool that lends stack data has them:
+1. Handing the persistent workers a closure that borrows the caller's
+   stack. The compiler can't see that `run` waits until no worker can
+   still touch it, so the borrow must be cast to a raw pointer, as
+   `std::thread::scope` does inside std.
+2. Cutting one `&mut [T]` into chunks that different threads claim by
+   number: the same as `slice::chunks_mut`, except the chunk is chosen
+   at run time by an atomic counter.
+
+About six `unsafe` blocks in one file, each with a `// SAFETY:` comment.
+
+**Options:**
+
+| | Cost (D66, D67) | `unsafe` in kiln |
+|---|---|---|
+| **kiln's own pool, `unsafe` allowed in `kiln-jobs` only** | 6.2–6.9× light, 8× heavy; 1.4 µs wake; 0 allocations | ~6 blocks, fenced like `kiln-alloc` |
+| `rayon` (its `unsafe` is inside the library) | 0.92–0.96× light at 8 threads; 17 µs wake (p99 192); a float sum differs run to run | none |
+| `std::thread::scope` per call | ~270 µs and 25 allocations a call | none |
+
+**Recommendation:** allow `unsafe` in `kiln-jobs`, fenced the way
+`kiln-alloc` is (`#![allow(unsafe_code)]` in that crate alone, a
+`// SAFETY:` comment on every block, the rest of the workspace still
+denies it). Tests: the unit and property tests on every run, plus a
+stress test (millions of tiny jobs, random sizes and nesting, panics)
+that also runs under Miri (Rust's checker for undefined behaviour,
+which needs a nightly toolchain installed beside the pinned one). The
+fallback, if the answer is no: `rayon`, with the speed cost in the
+table.
+
+**Decision** (the user's, 2026-12-09): **`unsafe` is allowed in
+`kiln-jobs`**, fenced as recommended. The exceptions are now
+`kiln-alloc`, `kiln-jobs` and the `rdtsc` line in `kiln-trace` (D9).
+
+---
+
+## D69. Determinism: chunks fixed by the item count, results kept by chunk number
+
+*2026-12-09, Phase 9 research.*
+
+**Question:** D61 requires that threads combine results in a fixed
+order. Does a parallel sum come out the same every run?
+
+**Evidence** (sum of 1,000,000 random `f32`s, 200 runs, distinct answers;
+Linux / Windows):
+
+| Method | Distinct sums |
+|---|---|
+| `rayon` `par_iter().sum()` | **39 / 38** (64 on a busy machine) |
+| `rayon` `fold` + `sum`, `with_min_len(4096)` | 16 / 16 |
+| **Chunks of 4,096, each chunk's sum stored at its chunk number, added in order** | **1 / 1**, across 1, 2, 4 and 8 threads × 50 runs |
+
+Floating-point addition isn't associative: `(a + b) + c` and
+`a + (b + c)` can differ in the last bit. `rayon` documents this ("the
+results are not fully deterministic"): where it splits a range depends
+on which threads are free. One last-bit difference is enough to make a
+replay diverge (D61).
+
+**Decision:**
+- **Chunk boundaries depend only on the item count and the chunk size
+  the caller gives**, never on the number of threads. A game then
+  computes the same thing on a 4-core laptop and a 16-core desktop, so
+  replays and lockstep co-op (D63) agree across machines.
+- **Results are combined by chunk number**, never in the order chunks
+  finish. `Jobs` gives helpers that do it: a reduction stores each
+  chunk's result in its slot and folds the slots in order on the
+  calling thread.
+- `job.index` (the chunk number) is the only identity a chunk gets.
+- The sandbox's cross-OS replay test (D61) must still pass with its
+  simulation on the pool, and a new test runs the same jobs on 1, 2, 4
+  and 8 threads and compares the state hashes.
+- **Each worker checks `denormals_work()`** (2.4 ns, D61) when it starts
+  and each time it wakes. If a library turned flush-to-zero on in a
+  worker, the runtime reports it the same way as for the main thread.
+
+**Sources:** rayon's `ParallelIterator::sum` docs
+(<https://docs.rs/rayon/latest/rayon/iter/trait.ParallelIterator.html>);
+an f64 `par_bridge().sum()` differing by 1 ULP between runs
+(<https://github.com/tuned-org-uk/arrowspace-rs/issues/170>).
+
+---
+
+## D70. The frame arena: one bump arena per thread, in `kiln-alloc`
+
+*2026-12-09, Phase 9 research.*
+
+**Question:** "zero heap allocations per frame" works today because every
+buffer is reserved up front. Flexible game code (a list of the monsters
+in range, a path, a temporary sort) wants scratch memory that costs
+nothing. An arena is a block handed out by moving an offset forward and
+thrown away whole: like a request-scoped buffer that a web server drops
+when the request ends.
+
+**Evidence** (ns per operation, best of 30; Linux / Windows):
+
+| Operation | `mimalloc` (the heap, D26) | **Bump arena, one thread** | `bumpalo` 3.x | Arena with an atomic offset |
+|---|---|---|---|---|
+| 64-byte value | 4.1 / 4.1 (allocate + free) | **0.77 / 0.77** | 1.37 / 1.39 | 4.0 / 4.0 |
+| Copy of 100 `u32`s | 5.2 / 5.2 | **2.9 / 2.8** | 3.7 / 3.6 | |
+| `Vec` with room for 100, 100 pushes | 25.0 / 27.2 | **23.8 / 23.6** | | |
+| `Vec::new`, 100 pushes (grows 4 times) | 79–111 / 105–107 | **44.6 / 44.4** | | |
+
+| 8 threads at once, 64-byte values | ns per op (slowest thread) |
+|---|---|
+| One shared arena, atomic offset | **90–100** (25–40× worse than per thread) |
+| One arena per thread | 2.4 / 5.5–6.7 (bounded by writing 51 MB of fresh memory, not by the arena) |
+| `mimalloc` allocate + free, per thread | 4.3 / 4.6 |
+
+- A bump allocation costs **5× less than the heap**, and a growing
+  `Vec` 2× less (`bumpalo` is ~1.8× slower than a fixed block: it checks
+  for growing into a new chunk on every call).
+- **One shared arena is ruinous** with several threads (D15's lesson
+  again: one contended cache line). Even uncontended, its atomic add
+  (4.0 ns) erases the arena's advantage.
+- **Rust 1.100 has stable `std::alloc::Allocator`.** Checked on the
+  pinned compiler: `Vec::new_in` / `Vec::with_capacity_in` with a
+  custom allocator build without a feature flag. So arena memory holds
+  an ordinary `Vec<T, &Arena>` with its full API, with no copy of
+  `Vec` to maintain.
+
+**Decision:**
+- **`kiln_alloc::Arena`**, a bump allocator over blocks reserved up front:
+  `alloc(value)`, `alloc_slice_copy`, `alloc_slice_fill_with`,
+  `Vec::new_in(&arena)` (an `Allocator` impl; a `Vec` that grows as the
+  arena's last allocation grows in place), `reset(&mut self)`.
+  Allocations borrow the arena, and `reset` takes it mutably, so the
+  borrow checker refuses any use of arena memory after a reset. The
+  `unsafe` lives in `kiln-alloc`, where it is already allowed.
+- **`alloc` takes only `Copy` values** (they have nothing to clean up):
+  an arena never runs destructors, so a `String` stored in one would
+  leak its heap memory. A `Vec<T, &Arena>` still drops its own
+  elements.
+- **One arena per thread, never shared.** `Arena` is `Send` but not
+  `Sync` (its offset is a plain `Cell`). The runtime owns the main
+  thread's **frame arena**, reset at each frame's start and lent to the
+  game as `ctx.arena` in `update` and `render`. Each worker owns one,
+  lent to each chunk as `job.arena` and reset when the job ends: scratch
+  can't escape a chunk, and results go into the caller's own slices,
+  kept by chunk number (D69).
+- **When an arena is full** it adds a block from the heap. That is a
+  counted kiln allocation (it shows in the overlay and fails
+  `zero_alloc`), and the block is kept, so a frame that needed more once
+  never allocates for it again. Size and high-water mark are trace
+  counters. Default sizes are a `Config` setting (starting points: 4 MB
+  for the main thread, 1 MB per worker).
+- Arena memory is counted apart from the heap: the blocks are one
+  allocation each at startup; what is handed out inside them is
+  reported as the arena's own counters.
+
+**Sources:** bumpalo (<https://docs.rs/bumpalo/latest/bumpalo/struct.Bump.html>:
+`alloc(&self) -> &mut T`, `reset(&mut self)`, `Send` but not `Sync`,
+never runs `Drop`); Nick Fitzgerald, "Always Bump Downwards"
+(<https://fitzgen.com/2019/11/01/always-bump-downwards.html>); Frostbite,
+"Scope Stacks" (a per-thread linear scratch allocator,
+<https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/scopestacks-public.pdf>);
+Rust's `Allocator` trait (<https://doc.rust-lang.org/std/alloc/trait.Allocator.html>).
+
+---
+
+## D71. Workers in the profiler and the debug draw
+
+*2026-12-09, Phase 9 research.*
+
+**Evidence:** `kiln_trace::flush_thread` hands a thread's zones to the
+collector under its lock (ns, p50 / p99 of 5,000, worst thread;
+Linux / Windows):
+
+| | p50 | p99 |
+|---|---|---|
+| 1 thread, 4 zones | 30 / <100 | 960 / 200 |
+| 8 threads at once, 4 zones each | 40 / 200 | **52,173 / 10,500** |
+| 8 threads at once, 32 zones each | 80 / 300 | **122,198 / 22,900** |
+
+Eight threads flushing at the same moment queue on the lock, and a
+thread descheduled while holding it holds everyone up: tens of µs.
+
+**Decision:**
+- Workers are named `job 0` … `job 6` (one Perfetto row and one flame
+  chart row each), and record one zone per job they take part in. A
+  zone costs ~16 ns (D11), well under 2% of a chunk.
+- **A worker flushes its zones and its debug-draw queue when it goes
+  idle**, after its spin and before it sleeps: never on the caller's
+  path, and the workers go idle at different moments. The collector
+  places zones by their timestamps, so a late flush still lands in the
+  right frame.
+- `kiln-jobs` sits below `kiln-debug`, so the runtime gives the pool
+  two plain function hooks: on a worker's start
+  (`debug::reserve_thread`) and on going idle (`debug::flush_thread`).
+- Counters per frame: jobs run, chunks, and the time workers spent
+  asleep or spinning, so the overlay can show how busy the pool was.

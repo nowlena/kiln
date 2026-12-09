@@ -578,6 +578,17 @@ threads, wake latency, arena allocation cost against mimalloc.
 **Done when:** a parallel-for over 100,000 items scales near-linearly to 8
 cores with 0 heap allocations per frame, and the trace shows why.
 
+**Research done** (D66–D71): kiln's own pool, not `rayon` (6.2–6.9× on
+light work at 8 threads where `rayon` drops below 1×; 0 allocations);
+work as a range cut into chunks claimed with one atomic add; 7 workers
+plus the caller, a tree wake (1.4 µs on Windows) and a 10 µs spin;
+chunks fixed by item count and results kept by chunk number (one answer
+on any thread count); a per-thread bump arena in `kiln-alloc` (0.77 ns
+against the heap's 4.1, and `Vec`s in it through Rust 1.100's stable
+`Allocator`); workers flush trace and debug draw when they go idle.
+`unsafe` is allowed in `kiln-jobs` (the user's decision, D68). Build
+next.
+
 ---
 
 ## Phase 10: 3D meshes: the core scene renderer
