@@ -138,6 +138,7 @@ fn main() {
         }
         black_box(&mut out_f);
     });
+    trig_d90(&angles, &mut out_f);
     #[allow(clippy::disallowed_methods, reason = "comparing against std")]
     bench("std sin + cos, over a slice", N, || {
         for (o, &a) in out_f.iter_mut().zip(black_box(&angles)) {
@@ -169,4 +170,32 @@ fn main() {
         }
         black_box(acc);
     });
+}
+
+/// D90's cases, in a function of their own: added to `main`, they changed
+/// how the rest of it compiled (`Mat4::inverse` read 12.5 → 21 ns).
+#[inline(never)]
+fn trig_d90(angles: &[f32], out_f: &mut [f32]) {
+    const N: usize = 10_000;
+    bench("kiln sin_cos_fast, over a slice (D90)", N, || {
+        for (o, &a) in out_f.iter_mut().zip(black_box(angles)) {
+            let (s, c) = kiln_math::sin_cos_fast(a);
+            *o = s + c;
+        }
+        black_box(&mut *out_f);
+    });
+    // D90: angles past the fast path (|x| > 12,288) take the exact
+    // reduction; a run of ticks * 0.1 reaches them after ~34 minutes.
+    let far: Vec<f32> = angles.iter().map(|a| a * 1e4 + 2e5).collect();
+    bench(
+        "kiln sin_cos, over a slice, 1e5..3e5 rad (exact path)",
+        N,
+        || {
+            for (o, &a) in out_f.iter_mut().zip(black_box(&far)) {
+                let (s, c) = sin_cos(a);
+                *o = s + c;
+            }
+            black_box(&mut *out_f);
+        },
+    );
 }

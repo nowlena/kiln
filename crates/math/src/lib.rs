@@ -14,8 +14,10 @@
 //!   approaching 0 far away; larger is closer.
 //! - **Angles are radians.**
 //! - **Deterministic:** [`sin`], [`cos`], [`sin_cos`] and [`tan`] give the
-//!   same bits on every platform. `f32::sin` etc. do not, and are banned by
-//!   the workspace's `clippy.toml`.
+//!   same bits on every platform, accurate for any angle. `f32::sin` etc.
+//!   do not, and are banned by the workspace's `clippy.toml`. For hot
+//!   loops over angles kept within ±12,288 rad, [`sin_cos_fast`] gives the
+//!   same bits and vectorizes (D91).
 //!
 //! The API follows the naming of `glam`, the most widely used Rust game math
 //! library, so it feels familiar.
@@ -52,7 +54,7 @@ pub use frustum::Frustum;
 pub use mat4::Mat4;
 pub use quat::Quat;
 pub use rng::{Rng, hash64};
-pub use scalar::{cos, denormals_work, lerp, sin, sin_cos, tan};
+pub use scalar::{cos, denormals_work, lerp, sin, sin_cos, sin_cos_fast, tan};
 pub use vec2::Vec2;
 pub use vec3::Vec3;
 pub use vec4::Vec4;

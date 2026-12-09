@@ -150,7 +150,7 @@ fn main() {
     println!("reading the counts:");
     const READS: usize = 100_000;
     row(
-        "  stats() (256 slots x 3 scopes)",
+        "  stats() (the claimed slots, every scope)",
         best(READS, || {
             for _ in 0..READS {
                 black_box(kiln_alloc::stats());
@@ -158,7 +158,7 @@ fn main() {
         }),
     );
     row(
-        "  scope_stats(Scope::Renderer) (256 slots)",
+        "  scope_stats(Scope::Renderer) (the claimed slots)",
         best(READS, || {
             for _ in 0..READS {
                 black_box(kiln_alloc::scope_stats(kiln_alloc::Scope::Renderer));

@@ -21,8 +21,8 @@
 use kiln_math::{Color, Frustum, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3};
 use kiln_render::{
     Canvas, CanvasRenderer, Effects, FrameEncoder, Gpu, GpuTimer, Instance, Instances, Light,
-    LineRenderer, Lines3d, MeshData, MeshRenderer, MeshStats, Offscreen, Pass, SceneTargets,
-    Tonemap, Triangle, TriangleRenderer,
+    LineRenderer, Lines3d, MeshData, MeshRenderer, MeshStats, Meshes, Offscreen, Pass,
+    SceneTargets, Tonemap, Triangle, TriangleRenderer,
 };
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -110,6 +110,14 @@ const TESTS: &[(&str, GpuTest)] = &[
     (
         "effect_values_change_the_look",
         effect_values_change_the_look,
+    ),
+    (
+        "handles_survive_a_new_renderer_after_a_removal",
+        handles_survive_a_new_renderer_after_a_removal,
+    ),
+    (
+        "two_renderers_share_one_store",
+        two_renderers_share_one_store,
     ),
     (
         "the_gpu_timer_reports_frame_times",
@@ -646,6 +654,8 @@ fn the_gpu_timer_reports_frame_times(gpu: &Gpu) {
         assert!(!timer.enabled());
         return;
     }
+    // D90 (R12): the start-up sync found the clock gap.
+    assert!(timer.clock_gap_us().is_some(), "no start-up clock sync");
     let target = Offscreen::new(gpu, 64, 64);
     let mut r = CanvasRenderer::new(gpu, target.format(), 16);
     let mut c = Canvas::new();
@@ -842,13 +852,14 @@ fn mesh_frame(
     target: &Offscreen,
     scene: &mut SceneTargets,
     meshes: &mut MeshRenderer,
+    store: &Meshes,
     instances: &mut Instances,
     view_proj: &Mat4,
 ) -> (Vec<u8>, MeshStats) {
     let (w, h) = target.size();
     scene.resize(gpu, w, h);
     let mut f = FrameEncoder::new(gpu, None);
-    meshes.prepare(&mut f, instances, view_proj);
+    meshes.prepare(&mut f, store, instances, view_proj);
     {
         let mut pass = f.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
         meshes.draw(&mut pass);
@@ -872,7 +883,8 @@ fn a_lit_cube_hides_what_is_behind_it(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     for msaa in [false, true] {
         let (mut scene, mut meshes) = mesh_setup(gpu, &target, msaa);
-        let cube = meshes.add_mesh(gpu, &MeshData::cube());
+        let mut store = Meshes::new();
+        let cube = store.add(MeshData::cube());
         let mut instances = Instances::new();
         // The near one first: drawn in this order without a depth buffer,
         // the far one would cover it.
@@ -886,7 +898,15 @@ fn a_lit_cube_hides_what_is_behind_it(gpu: &Gpu) {
                 .with_tint(Color::RED),
         );
         let vp = mesh_camera();
-        let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        let (p, stats) = mesh_frame(
+            gpu,
+            &target,
+            &mut scene,
+            &mut meshes,
+            &store,
+            &mut instances,
+            &vp,
+        );
         let at = |x, y| px(&p, 64, x, y);
         assert_eq!(at(32, 32), WHITE_PX, "the near cube (msaa {msaa})");
         assert_eq!(at(26, 38), WHITE_PX, "inside its edge");
@@ -916,7 +936,15 @@ fn a_lit_cube_hides_what_is_behind_it(gpu: &Gpu) {
             sun: LinearRgba::WHITE,
             ambient: LinearRgba::rgb(0.5, 0.5, 0.5),
         });
-        let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        let (p, _) = mesh_frame(
+            gpu,
+            &target,
+            &mut scene,
+            &mut meshes,
+            &store,
+            &mut instances,
+            &vp,
+        );
         let c = px(&p, 64, 32, 32);
         assert!(
             (187..=188).contains(&c[0]) && c[0] == c[1],
@@ -930,18 +958,27 @@ fn a_lit_cube_hides_what_is_behind_it(gpu: &Gpu) {
 fn instances_follow_their_store(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
-    let cube = meshes.add_mesh(gpu, &MeshData::cube());
+    let mut store = Meshes::new();
+    let cube = store.add(MeshData::cube());
     let vp = mesh_camera();
     let mut instances = Instances::new();
 
     // Nothing to draw is fine.
-    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let (p, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert!(p.chunks(4).all(|c| c == BLACK_PX));
     assert_eq!(stats, MeshStats::default());
 
     let a = instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
     let mut frame = |meshes: &mut MeshRenderer, instances: &mut Instances| {
-        let (p, stats) = mesh_frame(gpu, &target, &mut scene, meshes, instances, &vp);
+        let (p, stats) = mesh_frame(gpu, &target, &mut scene, meshes, &store, instances, &vp);
         (px(&p, 64, 32, 32), px(&p, 64, 52, 32), stats.visible)
     };
     assert_eq!(frame(&mut meshes, &mut instances), (WHITE_PX, BLACK_PX, 1));
@@ -993,11 +1030,9 @@ fn instances_follow_their_store(gpu: &Gpu) {
     assert_eq!(b.index(), a.index());
     assert_eq!(frame(&mut meshes, &mut instances), (RED_PX, WHITE_PX, 2));
 
-    // D83: a new renderer (as after a lost GPU), the same store and
+    // D83, D90: a new renderer (as after a lost GPU), the same stores and
     // handles: the same picture, with nothing marked as changed.
     let (_, mut again) = mesh_setup(gpu, &target, false);
-    let cube_again = again.add_mesh(gpu, &MeshData::cube());
-    assert_eq!(cube_again, cube, "the same adds give the same handles");
     assert_eq!(frame(&mut again, &mut instances), (RED_PX, WHITE_PX, 2));
     // And another store given to a renderer replaces the first.
     let mut other = Instances::new();
@@ -1021,15 +1056,16 @@ fn instances_follow_their_store(gpu: &Gpu) {
 fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let mut store = Meshes::new();
     let vp = mesh_camera();
     let mut instances = Instances::new();
-    let cube = meshes.add_mesh(gpu, &MeshData::cube());
-    let sphere = meshes.add_mesh(gpu, &MeshData::sphere(32, 16));
+    let cube = store.add(MeshData::cube());
+    let sphere = store.add(MeshData::sphere(32, 16));
     // 257 x 257 = 66,049 vertices: over the 16-bit limit.
     let big = MeshData::plane(256);
     assert!(big.vertices.len() > 65_535);
-    let plane = meshes.add_mesh(gpu, &big);
-    assert_eq!(meshes.mesh_count(), 3);
+    let plane = store.add(big);
+    assert_eq!(store.len(), 3);
 
     // Left: a cube. Middle: a sphere. Right: the big plane, stood up to
     // face the camera.
@@ -1050,7 +1086,15 @@ fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
             .with_rotation(stand)
             .with_scale(Vec3::splat(2.0)),
     );
-    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let (p, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     let at = |p: &[u8], x, y| px(p, 64, x, y);
     assert_eq!(at(&p, 10, 32), WHITE_PX, "the cube");
     // (Lit head-on in the middle, give or take a pixel's slope.)
@@ -1067,28 +1111,60 @@ fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
     assert_eq!(stats.triangles, 12 + 960 + 2 * 256 * 256);
 
     // The cube's instances become spheres: the handle is kept.
-    assert!(meshes.replace_mesh(gpu, cube, &MeshData::sphere(16, 8)));
-    let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert!(store.replace(cube, MeshData::sphere(16, 8)));
+    let (p, _) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     // (A sphere seen off to the side isn't lit quite head-on.)
     let c = at(&p, 10, 32);
     assert!(c[0] >= 240 && c[0] == c[1] && c[1] == c[2], "{c:?}");
     assert_eq!(at(&p, 4, 25), BLACK_PX, "the cube's corner is gone");
     // Back to a cube.
-    assert!(meshes.replace_mesh(gpu, cube, &MeshData::cube()));
-    let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert!(store.replace(cube, MeshData::cube()));
+    let (p, _) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert_eq!(at(&p, 5, 26), WHITE_PX, "a corner again");
 
     // A removed mesh draws nothing, though its instance is still there...
-    assert!(meshes.remove_mesh(sphere));
-    assert!(!meshes.remove_mesh(sphere) && !meshes.replace_mesh(gpu, sphere, &MeshData::cube()));
-    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert!(store.remove(sphere).is_some());
+    assert!(store.remove(sphere).is_none() && !store.replace(sphere, MeshData::cube()));
+    let (p, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert_eq!(at(&p, 32, 32), BLACK_PX);
     assert_eq!((stats.batches, stats.visible), (2, 2));
     // ...and a new mesh in its slot doesn't show for the old instance.
-    let newcomer = meshes.add_mesh(gpu, &MeshData::cube());
+    let newcomer = store.add(MeshData::cube());
     assert_eq!(newcomer.index(), sphere.index());
     assert_ne!(newcomer, sphere);
-    let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let (p, _) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert_eq!(
         at(&p, 32, 32),
         BLACK_PX,
@@ -1100,14 +1176,30 @@ fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
     // The newcomer gets an instance of its own, above the middle: only it
     // shows, not the old sphere instance (as a cube).
     let mine = instances.add(newcomer, Instance::new(Vec3::new(0.0, 2.5, 0.0)));
-    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let (p, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert_eq!(at(&p, 32, 14), WHITE_PX, "the newcomer's own instance");
     assert_eq!(at(&p, 32, 32), BLACK_PX, "the old instance stays hidden");
     assert_eq!((stats.batches, stats.visible), (3, 3));
     // An instance added with the stale handle hides nothing of the
     // newcomer's.
     let stale = instances.add(sphere, Instance::new(Vec3::new(0.0, -2.5, 0.0)));
-    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let (p, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert_eq!(at(&p, 32, 14), WHITE_PX);
     assert_eq!(at(&p, 32, 50), BLACK_PX, "the stale one draws nothing");
     assert_eq!(stats.visible, 3);
@@ -1122,7 +1214,15 @@ fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
             .with_scale(Vec3::splat(2.0))
             .with_tint(Color::RED),
     );
-    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let (p, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut meshes,
+        &store,
+        &mut instances,
+        &vp,
+    );
     assert_eq!(at(&p, 10, 32), RED_PX);
     // The plane's batch, and the newcomer's: the old sphere instance
     // still names its slot, so it keeps a batch that draws nothing.
@@ -1137,10 +1237,11 @@ fn the_gpu_culls_what_the_cpu_frustum_would(gpu: &Gpu) {
     const N: usize = 5_000;
     let target = Offscreen::new(gpu, 32, 32);
     let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let mut store = Meshes::new();
     let cube_data = MeshData::cube();
     let sphere_data = MeshData::sphere(8, 4);
-    let cube = meshes.add_mesh(gpu, &cube_data);
-    let sphere = meshes.add_mesh(gpu, &sphere_data);
+    let cube = store.add(cube_data.clone());
+    let sphere = store.add(sphere_data.clone());
     let radius = [
         cube_data.bounding_sphere().1,
         sphere_data.bounding_sphere().1,
@@ -1212,7 +1313,15 @@ fn the_gpu_culls_what_the_cpu_frustum_would(gpu: &Gpu) {
                 sure += 1;
             }
         }
-        let (_, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        let (_, stats) = mesh_frame(
+            gpu,
+            &target,
+            &mut scene,
+            &mut meshes,
+            &store,
+            &mut instances,
+            &vp,
+        );
         assert!(
             (sure..=sure + unsure).contains(&stats.visible),
             "camera {c}: the GPU kept {}, the CPU {sure} (+{unsure} on a plane)",
@@ -1241,14 +1350,15 @@ fn batch_by_batch_draws_the_same_picture(gpu: &Gpu) {
     let mut pictures = Vec::new();
     for fallback in [false, true] {
         let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+        let mut store = Meshes::new();
         if fallback {
             meshes.draw_batch_by_batch();
         }
         let shapes = [
-            meshes.add_mesh(gpu, &MeshData::cube()),
-            meshes.add_mesh(gpu, &MeshData::sphere(16, 8)),
-            meshes.add_mesh(gpu, &MeshData::plane(256)),
-            meshes.add_mesh(gpu, &MeshData::sphere(5, 3)),
+            store.add(MeshData::cube()),
+            store.add(MeshData::sphere(16, 8)),
+            store.add(MeshData::plane(256)),
+            store.add(MeshData::sphere(5, 3)),
         ];
         let mut r = Rng::new(85);
         let mut instances = Instances::new();
@@ -1268,7 +1378,15 @@ fn batch_by_batch_draws_the_same_picture(gpu: &Gpu) {
                     .with_tint(tint),
             );
         }
-        let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        let (p, stats) = mesh_frame(
+            gpu,
+            &target,
+            &mut scene,
+            &mut meshes,
+            &store,
+            &mut instances,
+            &vp,
+        );
         assert_eq!(stats.batches, 4);
         assert!(stats.visible > 100, "{stats:?}");
         pictures.push((p, stats));
@@ -1284,7 +1402,8 @@ fn batch_by_batch_draws_the_same_picture(gpu: &Gpu) {
 fn effect_values_change_the_look(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
-    let cube = meshes.add_mesh(gpu, &MeshData::cube());
+    let mut store = Meshes::new();
+    let cube = store.add(MeshData::cube());
     let vp = mesh_camera();
     let mut instances = Instances::new();
     let base = Instance::new(Vec3::ZERO)
@@ -1292,7 +1411,7 @@ fn effect_values_change_the_look(gpu: &Gpu) {
         .with_tint(Color::rgb(0, 255, 0));
     let h = instances.add(cube, base);
     let mut look = |meshes: &mut MeshRenderer, instances: &mut Instances| {
-        let (p, _) = mesh_frame(gpu, &target, &mut scene, meshes, instances, &vp);
+        let (p, _) = mesh_frame(gpu, &target, &mut scene, meshes, &store, instances, &vp);
         px(&p, 64, 32, 32)
     };
     assert_eq!(look(&mut meshes, &mut instances), [0, 255, 0, 255]);
@@ -1325,6 +1444,117 @@ fn effect_values_change_the_look(gpu: &Gpu) {
     };
     instances.set(h, base.with_effects(effects));
     assert_eq!(look(&mut meshes, &mut instances), [0, 255, 0, 255]);
+}
+
+/// R3 (D90): a mesh removed, then a new renderer (as after a lost GPU):
+/// every handle still means its mesh, and a mesh added later takes the
+/// removed one's slot without showing for old instances. Before, the
+/// game re-added its meshes into a fresh renderer and got other handles:
+/// the plane's instance vanished, then drew as the newcomer.
+fn handles_survive_a_new_renderer_after_a_removal(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 32, 32);
+    let vp = mesh_camera();
+    let mut store = Meshes::new();
+    store.add(MeshData::cube());
+    let sphere = store.add(MeshData::sphere(8, 4));
+    let plane = store.add(MeshData::plane(1));
+    assert!(store.remove(sphere).is_some());
+    let mut instances = Instances::new();
+    instances.add(plane, Instance::new(Vec3::ZERO));
+    let want = |stats: MeshStats| (stats.visible, stats.triangles);
+
+    let (mut scene, mut r1) = mesh_setup(gpu, &target, false);
+    let (_, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut r1,
+        &store,
+        &mut instances,
+        &vp,
+    );
+    assert_eq!(want(stats), (1, 2), "before");
+    drop(r1);
+
+    let (_, mut r2) = mesh_setup(gpu, &target, false);
+    let (_, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut r2,
+        &store,
+        &mut instances,
+        &vp,
+    );
+    assert_eq!(want(stats), (1, 2), "a new renderer: still the plane");
+    let newcomer = store.add(MeshData::sphere(8, 4));
+    assert_eq!(newcomer.index(), sphere.index());
+    let (_, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut r2,
+        &store,
+        &mut instances,
+        &vp,
+    );
+    assert_eq!(
+        want(stats),
+        (1, 2),
+        "a newcomer in the free slot changes nothing"
+    );
+    instances.add(newcomer, Instance::new(Vec3::ZERO));
+    let (_, stats) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut r2,
+        &store,
+        &mut instances,
+        &vp,
+    );
+    assert_eq!(want(stats), (2, 2 + 48), "and draws for its own instances");
+}
+
+/// R4 (D90): two renderers drawing one store each see every change.
+/// Before, the first renderer's `prepare` took the store's change marks:
+/// the second missed a mesh change, sized its regions from counts its GPU
+/// mesh table didn't match, and the cull wrote past a region (26
+/// triangles reported where 16 were drawn).
+fn two_renderers_share_one_store(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 32, 32);
+    let vp = mesh_camera();
+    let mut store = Meshes::new();
+    let m = store.add(MeshData::cube());
+    let n = store.add(MeshData::plane(1));
+    let p = store.add(MeshData::cube());
+    let mut instances = Instances::new();
+    let filler = instances.add_run(p, 256); // hidden: scale 0
+    let h1 = instances.add(m, Instance::new(Vec3::ZERO));
+    instances.add(m, Instance::new(Vec3::ZERO));
+    instances.add(n, Instance::new(Vec3::ZERO));
+    let (mut scene, mut a) = mesh_setup(gpu, &target, false);
+    let (_, mut b) = mesh_setup(gpu, &target, false);
+    let mut frame = |r: &mut MeshRenderer, instances: &mut Instances| {
+        let (_, stats) = mesh_frame(gpu, &target, &mut scene, r, &store, instances, &vp);
+        (stats.visible, stats.triangles)
+    };
+    assert_eq!(frame(&mut a, &mut instances), (3, 12 + 12 + 2));
+    assert_eq!(frame(&mut b, &mut instances), (3, 12 + 12 + 2));
+    instances.set_mesh(h1, n);
+    assert_eq!(frame(&mut a, &mut instances), (3, 2 + 12 + 2));
+    let first = instances.handle_in_run(filler, 0).unwrap();
+    instances.set_mesh(first, n);
+    assert_eq!(frame(&mut b, &mut instances), (3, 16), "B saw A's change");
+    assert_eq!(frame(&mut a, &mut instances), (3, 16));
+    // Alternating every frame, with changes in between.
+    for i in 0..6 {
+        let to = if i % 2 == 0 { m } else { n };
+        instances.set_mesh(h1, to);
+        let want = (3, if i % 2 == 0 { 26 } else { 16 });
+        assert_eq!(frame(&mut b, &mut instances), want, "B, step {i}");
+        assert_eq!(frame(&mut a, &mut instances), want, "A, step {i}");
+    }
 }
 
 fn frames_on_several_threads_at_once(gpu: &Gpu) {

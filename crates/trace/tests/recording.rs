@@ -129,6 +129,7 @@ fn record_read_back_and_export() {
     assert!((stats.gpu.p50_ms - 0.34).abs() < 0.011, "{stats:?}");
     assert!((stats.gpu.worst_ms - 0.44).abs() < 1e-3, "{stats:?}");
     assert_eq!(stats.dropped_zones, 0);
+    assert_eq!(stats.dropped_counters, 0);
     let last = kiln_trace::last_frame().unwrap();
     assert_eq!(last.index, 22);
     assert!(
@@ -181,6 +182,17 @@ fn record_read_back_and_export() {
         assert!(summary.strings.iter().any(|s| s == n), "missing track {n}");
     }
     assert!(summary.timestamps_sorted);
+
+    // --- R19: counter samples past a thread's buffer are counted.
+    std::thread::spawn(|| {
+        for i in 0..(1 << 12) + 3 {
+            counter!("flood", i);
+        }
+        kiln_trace::flush_thread();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(kiln_trace::frame_stats().dropped_counters, 3);
 }
 
 // ---- A tiny protobuf reader, just enough to check the export.

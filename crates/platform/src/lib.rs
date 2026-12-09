@@ -468,6 +468,24 @@ fn refresh_of(window: &Window) -> Duration {
         })
 }
 
+/// Feeds one key event into `input`; true if it is an Escape press (the
+/// caller quits if the game asked for that).
+///
+/// winit invents a press for every key held when the window gets focus
+/// back (`is_synthetic`, on Windows and X11). Those are dropped: a dialog
+/// closed with Escape would otherwise quit the game, and any held key would
+/// reach the game as a press it never made (D90, R2). The key then counts
+/// as up until it is really pressed again; its real release is ignored as
+/// an "up" for a key not held. Synthetic releases (focus lost) are dropped
+/// too: `Focused(false)` already releases every key.
+fn key_event(input: &mut InputState, key: Key, down: bool, synthetic: bool) -> bool {
+    if synthetic {
+        return false;
+    }
+    input.key_event(key, down);
+    key == Key::Escape && down
+}
+
 /// kiln's button for winit's.
 fn translate_button(b: winit::event::MouseButton) -> Option<MouseButton> {
     use winit::event::MouseButton as W;
@@ -731,7 +749,16 @@ impl App<'_> {
             let start = self.last_frame.unwrap_or_else(Instant::now);
             event_loop.set_control_flow(ControlFlow::WaitUntil(start + PAUSED_RETRY));
         } else {
-            event_loop.set_control_flow(ControlFlow::Poll);
+            // The redraw request wakes the loop at once; the deadline is
+            // only for a redraw Wayland never sends (`about_to_wait`).
+            // `Poll` spun a core between frames while WSLg's compositor
+            // held the redraw back (D90, P7).
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "frame timing, not the simulation"
+            )]
+            let start = self.last_frame.unwrap_or_else(Instant::now);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(start + STALLED));
             run.window.request_redraw();
         }
     }
@@ -787,13 +814,18 @@ impl ApplicationHandler for App<'_> {
                     run.window.request_redraw();
                 }
             }
-            WindowEvent::KeyboardInput { event: key, .. } => {
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic,
+                ..
+            } => {
                 if let PhysicalKey::Code(code) = key.physical_key
                     && let Some(k) = keymap::translate(code)
                 {
                     let down = key.state == ElementState::Pressed;
-                    self.input.key_event(k, down);
-                    if k == Key::Escape && down && self.config.quit_on_escape {
+                    if key_event(&mut self.input, k, down, *is_synthetic)
+                        && self.config.quit_on_escape
+                    {
                         let _p = kiln_alloc::enter(Scope::Platform);
                         event_loop.exit();
                     }
@@ -919,6 +951,29 @@ mod tests {
     use super::*;
 
     const R: Duration = Duration::from_micros(16_667);
+
+    /// R2: Escape held while a dialog closes comes back as a synthetic
+    /// press: no quit, no press; the real release afterwards is harmless,
+    /// and a real press after that counts.
+    #[test]
+    fn synthetic_key_presses_are_dropped() {
+        let mut input = InputState::default();
+        assert!(!key_event(&mut input, Key::Escape, true, true), "no quit");
+        assert_eq!(input, InputState::default(), "no press, not held");
+        assert!(!key_event(&mut input, Key::Escape, false, false));
+        assert_eq!(input, InputState::default(), "its release is ignored");
+        assert!(
+            key_event(&mut input, Key::Escape, true, false),
+            "a real press"
+        );
+        assert!(input.was_pressed(Key::Escape));
+        assert!(!key_event(&mut input, Key::Space, true, false));
+        assert!(!key_event(&mut input, Key::Space, false, true));
+        assert!(
+            input.is_down(Key::Space),
+            "a synthetic release is dropped too"
+        );
+    }
 
     #[test]
     fn paced_frames_never_sleep() {

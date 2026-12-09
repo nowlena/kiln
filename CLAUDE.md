@@ -126,7 +126,8 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D89)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D98)
+- `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -144,7 +145,7 @@ record, replay, pause, step** (research D57–D63, build D64–D65),
 **Phase 9 `kiln-jobs` and the frame arena** (research D66–D71, build
 D72–D73), **Phase 10 meshes: `kiln-core`, scene targets, GPU-driven
 instances** (research D74–D80, review D81–D85, build D86–D88, pre-commit
-review D89).
+review D89), **the 2026-12-09 review's fixes** (D90–D98).
 ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
@@ -449,11 +450,11 @@ research push (96263c4) was running: ask the user for its result.
   The build's benchmark checks it. Vulkan stays the Windows default.
 
 **Phase 10, as built** (D81–D89; details in DECISIONS):
-- **A game draws 3D like this:** in `setup_gpu(gpu, formats)` make a
-  `MeshRenderer::new(gpu, formats.scene)` and `add_mesh` its meshes (the
-  same order gives the same handles, also after a lost GPU, D83); keep an
-  `Instances` (plain memory, survives the GPU) in the game. In `render`:
-  change instances, `meshes.prepare(ctx.encoder(), &mut instances,
+- **A game draws 3D like this:** keep a `Meshes` store and an
+  `Instances` store in the game (plain memory, both survive a lost GPU,
+  D90); in `setup_gpu(gpu, formats)` make a
+  `MeshRenderer::new(gpu, formats.scene)`. In `render`: change
+  instances, `meshes.prepare(ctx.encoder(), &store, &mut instances,
   &view_proj)` **before** opening the pass (D81), then
   `ctx.scene_pass(clear, name)` and `meshes.draw(&mut pass)`. HUD passes
   (`ctx.pass`) come after; the runtime tonemaps in between (D82).
@@ -500,6 +501,32 @@ research push (96263c4) was running: ask the user for its result.
 - Not yet checked by hand at the machine: flying the field in the
   window, C, resizing, `KILN_MSAA=0`. CI for 96263c4 / c40e292 and for
   the Phase 10 push: ask the user.
+
+**Review of 2026-12-09, fixed** (D90–D98; `docs/REVIEW-2026-12-09.md`
+keeps the findings). Things to know from it:
+- **Meshes live in a `Meshes` store the game keeps** (R3): build it once
+  (outside `setup_gpu`), `add` meshes there, keep the handles; pass it to
+  `meshes.prepare(ctx.encoder(), &store, &mut instances, &view_proj)`.
+  `setup_gpu` only makes the `MeshRenderer`. Several renderers may draw
+  one `Instances` store: changes are per-block epochs (R4).
+- **`sin_cos` is exact for every angle but doesn't vectorize** (2.8 ns
+  in a loop); **`sin_cos_fast`** is the old code, the same bits up to
+  12,288 rad, 0.53 ns, panics beyond in debug builds (D91).
+- An action released and pressed in one tick is both (R1); paused frames
+  keep presses for the next tick that runs (R25); synthetic key presses
+  are dropped (R2).
+- Debug shapes queued on other threads while the main thread is in a
+  tick are tick shapes (R7). `JobStats` has `active_waits`,
+  `active_wait_ns`, `empty_joins`; the jobs bench a back-to-back case
+  (D93). `Recording::hash(t)` / `hashes()` replace the slice (D94).
+  `GpuTimer::clock_gap_us()`; `FrameStats::dropped_counters`;
+  `RunInfo::{paused, ticks_stepped}`.
+- Benchmarks whose `main` grows can shift other cases by code layout
+  (`Mat4::inverse` 12.5 → 21 ns): put new cases in an
+  `#[inline(never)]` function and compare against a HEAD worktree.
+- Under zsh, a command held in a variable runs with `${=cmd}`.
+- Not yet checked by hand on Windows: hold Escape over a dialog and
+  close it (R2), a live resize (R10). Not yet committed: ask the user.
 
 **Next: Phase 11 research** (assets: `kiln-bake`, the baked format,
 loading, hot reload; ROADMAP). Phase 10 left for it: `Name` (const

@@ -231,10 +231,18 @@ pub(crate) fn encode(c: &TraceSnapshot, out: &mut Vec<u8>) {
             });
         }
     }
+    // The GPU runs its passes one after another, in the order they
+    // arrive here; but their placement on the CPU's clock is an estimate
+    // (D41) that moves, so a pass may land a little before the last one
+    // ended. Overlapping slices on one track would nest wrongly (an end
+    // closes the latest open slice), so each starts no earlier than the
+    // previous ended (D90, R13).
+    let mut gpu_free_at = 0u64;
     for e in c.gpu_zones.iter() {
         let name = u64::from(e.name());
+        let (start, end) = one_after_another(&mut gpu_free_at, e.start, e.end());
         marks.push(Mark {
-            ns: calib.ticks_to_ns(e.start),
+            ns: calib.ticks_to_ns(start),
             order: 0x201,
             kind: TYPE_SLICE_BEGIN,
             track: GPU_TRACK,
@@ -242,7 +250,7 @@ pub(crate) fn encode(c: &TraceSnapshot, out: &mut Vec<u8>) {
             value: 0.0,
         });
         marks.push(Mark {
-            ns: calib.ticks_to_ns(e.end()),
+            ns: calib.ticks_to_ns(end),
             order: 0x0FF,
             kind: TYPE_SLICE_END,
             track: GPU_TRACK,
@@ -294,9 +302,29 @@ pub(crate) fn encode(c: &TraceSnapshot, out: &mut Vec<u8>) {
     }
 }
 
+/// A slice on a track whose slices run one after another: starts no
+/// earlier than `free_at` (the previous one's end), which it moves on.
+fn one_after_another(free_at: &mut u64, start: u64, end: u64) -> (u64, u64) {
+    let start = start.max(*free_at);
+    let end = end.max(start);
+    *free_at = end;
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R13: GPU passes placed a little early still come out in a row,
+    /// never overlapping.
+    #[test]
+    fn gpu_slices_never_overlap() {
+        let mut free = 0;
+        assert_eq!(one_after_another(&mut free, 100, 200), (100, 200));
+        assert_eq!(one_after_another(&mut free, 190, 260), (200, 260));
+        assert_eq!(one_after_another(&mut free, 230, 250), (260, 260));
+        assert_eq!(one_after_another(&mut free, 400, 450), (400, 450));
+    }
 
     #[test]
     fn varint_encoding() {

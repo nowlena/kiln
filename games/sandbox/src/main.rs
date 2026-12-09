@@ -71,15 +71,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  surface     {}, {}", info.format, info.present_mode);
     let secs = run.elapsed.as_secs_f64();
     // The clock owes `elapsed × rate` ticks; it runs the whole ones (D45).
-    let owed = run.elapsed.as_nanos() * rate;
+    // Paused time owes nothing, and neither do F10's steps (D90).
+    let owed = (run.elapsed - run.paused).as_nanos() * rate;
+    let timed = run.ticks - run.ticks_stepped;
     println!(
-        "  ticks       {} run + {} dropped in {:.3} s; {rate}/s owes {}.{:02}: {}",
+        "  ticks       {} run ({} stepped) + {} dropped in {:.3} s; {rate}/s owes {}.{:02}: {}",
         run.ticks,
+        run.ticks_stepped,
         run.ticks_dropped,
         secs,
         owed / 1_000_000_000,
         owed % 1_000_000_000 / 10_000_000,
-        if u128::from(run.ticks + run.ticks_dropped) == owed / 1_000_000_000 {
+        if u128::from(timed + run.ticks_dropped) == owed / 1_000_000_000 {
             "exact"
         } else {
             "MISMATCH"
@@ -124,8 +127,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let s = trace::frame_stats();
     println!(
-        "  frame time  p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms   (dropped zones: {})",
-        s.p50_ms, s.p99_ms, s.worst_ms, s.dropped_zones
+        "  frame time  p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms   (dropped zones: {}, counters: {})",
+        s.p50_ms, s.p99_ms, s.worst_ms, s.dropped_zones, s.dropped_counters
     );
     println!(
         "  cpu time    p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms   (the frame without its waits)",

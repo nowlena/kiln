@@ -19,9 +19,15 @@
 
 /// Sine and cosine of `x` (radians), computed together.
 ///
-/// Bit-identical on every platform. Accurate to ~2 ulp for |x| up to about
-/// 100,000; beyond that, accuracy degrades (games rarely need such angles:
-/// wrap them).
+/// Bit-identical on every platform, and accurate for every finite `x`:
+/// within 2 ulp up to 12,288 rad, and with an exact range reduction
+/// beyond it, so even `sin_cos(1e30)` is within 2.5e-7 of the true value
+/// (D90). Infinity and NaN give NaN.
+///
+/// The check for a large angle is a branch, so a loop of `sin_cos` calls
+/// doesn't vectorize (2.8 ns an angle against 0.58 on the 9800X3D,
+/// D90). A hot loop over angles the game keeps small (wrapped into
+/// ±12,288) can call [`sin_cos_fast`]: the same bits, vectorized.
 ///
 /// ```
 /// let (s, c) = kiln_math::sin_cos(std::f32::consts::FRAC_PI_2);
@@ -30,6 +36,41 @@
 #[inline]
 #[must_use]
 pub fn sin_cos(x: f32) -> (f32, f32) {
+    // Beyond the limit the fast reduction lost accuracy fast (R6: 0.8%
+    // off at 131,072 rad, results above 1 from ~3.3e7): those go to the
+    // exact, slower reduction. Below it, the result is unchanged since
+    // D6, bit for bit.
+    if x.abs() > FAST_LIMIT {
+        return sin_cos_large(x);
+    }
+    sin_cos_fast_unchecked(x)
+}
+
+/// [`sin_cos`] for `|x|` up to 12,288 rad, with no check for larger
+/// angles: the same bits as `sin_cos` there, and a loop of calls
+/// vectorizes (0.58 ns an angle against 2.8, D90). Keep the angles
+/// wrapped (`angle % TAU` each tick, say).
+///
+/// Debug builds panic beyond the limit; release builds give results that
+/// grow wrong beyond it (0.8% off at 131,072 rad, past 1 from ~3.3e7).
+///
+/// ```
+/// let (s, c) = kiln_math::sin_cos_fast(1.0);
+/// assert_eq!((s, c), kiln_math::sin_cos(1.0));
+/// ```
+#[inline]
+#[must_use]
+pub fn sin_cos_fast(x: f32) -> (f32, f32) {
+    debug_assert!(
+        x.is_nan() || x.abs() <= FAST_LIMIT,
+        "sin_cos_fast({x}): beyond 12,288 rad, use sin_cos (or wrap the angle)"
+    );
+    sin_cos_fast_unchecked(x)
+}
+
+/// The fast path: exact reduction while k < 2^13.
+#[inline(always)]
+fn sin_cos_fast_unchecked(x: f32) -> (f32, f32) {
     // 1. Range reduction: write x = k * (pi/2) + r with |r| <= pi/4.
     //    pi/2 is split into three parts (Cody-Waite) so `k * part` is exact
     //    and r keeps its precision.
@@ -38,16 +79,30 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
     const PIO2_LO: f32 = 7.549_79e-8;
     let k = (x * core::f32::consts::FRAC_2_PI).round();
     let r = ((x - k * PIO2_HI) - k * PIO2_MID) - k * PIO2_LO;
+    let (s, c) = polynomials(r);
+    quadrant(s, c, k as i32 as u32)
+}
 
-    // 2. Polynomials for sin and cos on [-pi/4, pi/4] (coefficients from
-    //    the Cephes library's sinf/cosf).
+/// Where [`sin_cos`]'s fast path ends: `|x|` above it is reduced exactly.
+/// Below it `k * PIO2_MID` is exact (k < 2^13), so the reduction is as
+/// good as the polynomials (the review measured > 2 ulp from 12,288).
+const FAST_LIMIT: f32 = 12_288.0;
+
+/// Sine and cosine of `r` in [-pi/4, pi/4].
+#[inline(always)]
+fn polynomials(r: f32) -> (f32, f32) {
+    // Coefficients from the Cephes library's sinf/cosf.
     let z = r * r;
     let s = r + r * z * (-1.666_665_5e-1 + z * (8.332_161e-3 + z * -1.951_529_6e-4));
     let c = 1.0 - 0.5 * z + z * z * (4.166_664_6e-2 + z * (-1.388_731_6e-3 + z * 2.443_315_7e-5));
+    (s, c)
+}
 
-    // 3. Quadrant fix-up, branch-free so loops vectorize: odd k swaps sin and
-    //    cos; k = 2, 3 negates sin; k = 1, 2 negates cos.
-    let q = k as i32 as u32;
+/// The quadrant fix-up, branch-free so loops vectorize: for
+/// `x = q * pi/2 + r`, odd q swaps sin and cos; q = 2, 3 negates sin;
+/// q = 1, 2 negates cos (q mod 4).
+#[inline(always)]
+fn quadrant(s: f32, c: f32, q: u32) -> (f32, f32) {
     let swap = 0u32.wrapping_sub(q & 1);
     let (sb, cb) = (s.to_bits(), c.to_bits());
     let sin_bits = (sb & !swap) | (cb & swap);
@@ -58,6 +113,83 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
         f32::from_bits(sin_bits ^ sin_sign),
         f32::from_bits(cos_bits ^ cos_sign),
     )
+}
+
+/// The bits of 2/pi after the binary point, 32 at a time (Payne-Hanek's
+/// table, as published with fdlibm and recomputed from pi with big
+/// integers for D90; the sweep test against `f64` up to `f32::MAX` uses
+/// every bit of it).
+const TWO_OVER_PI: [u32; 10] = [
+    0xA2F9_836E,
+    0x4E44_1529,
+    0xFC27_57D1,
+    0xF534_DDC0,
+    0xDB62_9599,
+    0x3C43_9041,
+    0xFE51_63AB,
+    0xDEBB_C561,
+    0xB724_6E3A,
+    0x424D_D2E0,
+];
+
+/// 128 bits of 2/pi starting at bit `start` after the binary point
+/// (counted from 1); bits before the point are 0.
+fn two_over_pi_bits(start: i32) -> u128 {
+    let at = |offset: usize| {
+        let w = |i: usize| u128::from(TWO_OVER_PI[i]);
+        let (i, bit) = (offset / 32, offset % 32);
+        let head = (w(i) << 96) | (w(i + 1) << 64) | (w(i + 2) << 32) | w(i + 3);
+        if bit == 0 {
+            head
+        } else {
+            (head << bit) | (w(i + 4) >> (32 - bit))
+        }
+    };
+    if start >= 1 {
+        #[allow(clippy::cast_sign_loss, reason = "start is at least 1")]
+        at((start - 1) as usize)
+    } else {
+        at(0) >> (1 - start)
+    }
+}
+
+/// [`sin_cos`] for `|x|` beyond the fast path's limit: Payne-Hanek range
+/// reduction in integers, exact for every finite `f32`. Integer
+/// arithmetic and one `f64` multiply: bit-identical everywhere.
+#[cold]
+#[inline(never)]
+fn sin_cos_large(x: f32) -> (f32, f32) {
+    if !x.is_finite() {
+        return (f32::NAN, f32::NAN);
+    }
+    // |x| = m * 2^e, m a 24-bit whole number (|x| > 12,288 is normal).
+    let bits = x.to_bits();
+    let m = u128::from((bits & 0x007F_FFFF) | 0x0080_0000);
+    #[allow(clippy::cast_possible_wrap, reason = "an 8-bit exponent")]
+    let e = ((bits >> 23) & 0xFF) as i32 - 150;
+    // |x| * 2/pi, mod 4: the bits of 2/pi worth 4 or more times m * 2^e
+    // add whole multiples of 4 and are left out; the window starts at bit
+    // e - 1, so the product's top two bits are the quadrant and the other
+    // 126 the fraction (the bits after the window change it by under
+    // 2^-100).
+    let product = m.wrapping_mul(two_over_pi_bits(e - 1));
+    #[allow(clippy::cast_possible_truncation, reason = "the top two bits")]
+    let mut q = (product >> 126) as u32;
+    // The fraction as a signed number in [-1/2, 1/2): over a half rounds
+    // up to the next quadrant.
+    #[allow(clippy::cast_possible_wrap, reason = "read as signed on purpose")]
+    let f = (product << 2) as i128;
+    if f < 0 {
+        q = q.wrapping_add(1);
+    }
+    #[allow(clippy::cast_precision_loss, reason = "rounded to 53 bits: plenty")]
+    let r = f as f64
+        * (core::f64::consts::FRAC_PI_2 / 340_282_366_920_938_463_463_374_607_431_768_211_456.0);
+    #[allow(clippy::cast_possible_truncation, reason = "|r| <= pi/4")]
+    let (s, c) = polynomials(r as f32);
+    let (s, c) = quadrant(s, c, q);
+    // sin is odd, cos even.
+    if x < 0.0 { (-s, c) } else { (s, c) }
 }
 
 /// Sine of `x` (radians). Bit-identical on every platform; see [`sin_cos`].

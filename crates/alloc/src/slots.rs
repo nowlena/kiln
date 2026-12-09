@@ -21,7 +21,7 @@
 
 use crate::{AllocStats, Scope, ScopedStats};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::cell::Cell;
 
 /// Number of slots, including the overflow slot 0.
@@ -90,6 +90,16 @@ fn table(scope: Scope) -> &'static [Slot] {
     &SLOTS[start..start + SLOT_COUNT]
 }
 
+/// The slots of `scope` that were ever claimed: every count is in them.
+fn used(scope: Scope) -> &'static [Slot] {
+    &table(scope)[..HIGH.load(Acquire)]
+}
+
+/// One past the highest slot ever claimed: readers sum only up to it
+/// (about 20 of 256 in a game, D90, P6). Raised before a new owner counts
+/// anything in its slot.
+static HIGH: AtomicUsize = AtomicUsize::new(1);
+
 /// Highest live-bytes total seen by [`stats`].
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -106,8 +116,19 @@ struct SlotRelease;
 impl Drop for SlotRelease {
     fn drop(&mut self) {
         // Anything this thread frees from now on (other thread-locals'
-        // destructors still run) goes to the overflow slot.
-        let v = SLOT.try_with(|s| s.replace(OVERFLOW)).unwrap_or(OVERFLOW);
+        // destructors still run) goes to the overflow slot, in the scope it
+        // is in (R23: it used to land in Kiln's).
+        let v = SLOT
+            .try_with(|s| {
+                let v = s.get();
+                s.set(if v == UNCLAIMED {
+                    OVERFLOW
+                } else {
+                    v & !INDEX_MASK
+                });
+                v
+            })
+            .unwrap_or(OVERFLOW);
         let i = v & INDEX_MASK;
         if v != UNCLAIMED && i != OVERFLOW {
             // Release: the next owner's claim (Acquire) sees our counts.
@@ -182,6 +203,8 @@ fn claim() -> u16 {
                 slot.owned.store(false, Release);
                 return OVERFLOW;
             }
+            // Readers must see the slot before it counts anything.
+            HIGH.fetch_max(i + 1, Release);
             let i = i as u16;
             let _ = SLOT.try_with(|s| s.set(i));
             return i;
@@ -252,8 +275,8 @@ fn add_counts(t: &mut AllocStats, s: AllocStats) {
 /// Every scope's sums in one pass, plus the total with live and peak bytes.
 pub(crate) fn scoped_stats() -> ScopedStats {
     let mut scopes = [AllocStats::default(); Scope::COUNT];
-    for (scope, sums) in scopes.iter_mut().enumerate() {
-        sum_into(sums, &SLOTS[scope * SLOT_COUNT..(scope + 1) * SLOT_COUNT]);
+    for (scope, sums) in Scope::ALL.into_iter().zip(scopes.iter_mut()) {
+        sum_into(sums, used(scope));
     }
     let mut t = AllocStats::default();
     for s in scopes {
@@ -270,7 +293,7 @@ pub(crate) fn scoped_stats() -> ScopedStats {
 /// One scope's counts, all threads. Live and peak bytes are 0.
 pub(crate) fn scope_stats(scope: Scope) -> AllocStats {
     let mut t = AllocStats::default();
-    sum_into(&mut t, table(scope));
+    sum_into(&mut t, used(scope));
     t
 }
 
@@ -297,4 +320,40 @@ pub(crate) fn thread_stats() -> AllocStats {
         add_counts(&mut t, table(scope)[i].snapshot());
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R23: frees made while a thread shuts down (after its slot was
+    /// handed back) count in the scope the thread was in, not in Kiln's.
+    #[test]
+    fn teardown_frees_keep_their_scope() {
+        const SIZE: usize = 777_777;
+        let overflow = |scope| {
+            table(scope)[usize::from(OVERFLOW)]
+                .bytes_freed
+                .load(Relaxed)
+        };
+        let before = overflow(Scope::Dev);
+        std::thread::spawn(|| {
+            std::mem::forget(crate::enter(Scope::Dev));
+            let late = vec![1u8; SIZE];
+            // What the thread-local's destructor does at thread exit; the
+            // real one later finds the slot already handed back.
+            drop(SlotRelease);
+            drop(late);
+        })
+        .join()
+        .unwrap();
+        assert!(overflow(Scope::Dev) - before >= SIZE as u64);
+    }
+
+    /// P6: every claimed slot is below the high-water mark.
+    #[test]
+    fn claimed_slots_are_below_the_mark() {
+        let _ = Box::new(1u8);
+        assert!(usize::from(current_slot()) < HIGH.load(Acquire));
+    }
 }

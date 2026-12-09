@@ -125,6 +125,30 @@ fn main() {
             }
         });
         if kind == "look" {
+            // P3 (D90): a push that starts a new block allocates 1 MB and
+            // copies nothing; with doubling it copied the whole buffer.
+            let mut worst = [0.0f64; 2];
+            for _ in 0..5 {
+                let mut fresh = Recording::new(header());
+                let (mut slowest, mut typical) = (0.0f64, f64::MAX);
+                for (i, t) in ticks.iter().enumerate() {
+                    #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
+                    let at = Instant::now();
+                    fresh.push(t, i as u64);
+                    let ns = at.elapsed().as_secs_f64() * 1e9;
+                    slowest = slowest.max(ns);
+                    typical = typical.min(ns);
+                }
+                black_box(&fresh);
+                worst[0] = worst[0].max(slowest);
+                worst[1] = typical;
+            }
+            println!(
+                "  {:<52} {:>9.2} us (fastest {:.0} ns, timer included)",
+                "slowest single push in an hour (a new block)",
+                worst[0] / 1e3,
+                worst[1]
+            );
             let mut file = Vec::new();
             bench("write an hour's replay file", 1, 10, || {
                 file.clear();
@@ -175,6 +199,44 @@ fn main() {
     bench("1 MB as one slice", 1, 200, || {
         h.reset();
         h.write_f32s(black_box(&big));
+        black_box(h.finish());
+    });
+    // P1 (D90): a chunk of the sandbox's crowd, 2,048 monsters of nine
+    // floats, hashed three ways. ns per monster.
+    let crowd: Vec<[f32; 9]> = (0..2048u16)
+        .map(|i| std::array::from_fn(|c| f32::from(i) * 0.5 + c as f32))
+        .collect();
+    bench(
+        "2,048 × [f32; 9], write_f32s per monster",
+        2048,
+        2000,
+        || {
+            h.reset();
+            for m in black_box(&crowd) {
+                h.write_f32s(m);
+            }
+            black_box(h.finish());
+        },
+    );
+    bench(
+        "2,048 × [f32; 9], staged by 56 monsters",
+        2048,
+        2000,
+        || {
+            h.reset();
+            for group in black_box(&crowd).chunks(56) {
+                let mut stage = [0.0f32; 9 * 56];
+                for (d, m) in stage.as_chunks_mut::<9>().0.iter_mut().zip(group) {
+                    *d = *m;
+                }
+                h.write_f32s(&stage[..9 * group.len()]);
+            }
+            black_box(h.finish());
+        },
+    );
+    bench("2,048 × [f32; 9], one slice", 2048, 2000, || {
+        h.reset();
+        h.write_f32s(black_box(crowd.as_flattened()));
         black_box(h.finish());
     });
     bench(

@@ -225,6 +225,15 @@ impl StateHasher {
     /// Hashes a slice of floats, in bulk: the fast way to hash a column
     /// of a structure of arrays (1.7 µs for 64 KB, D59).
     pub fn write_f32s(&mut self, xs: &[f32]) {
+        // A short slice that fits (a struct's fields): one straight copy,
+        // no loop around it (D90, P1).
+        if let Some(dst) = self.buf.get_mut(self.len..self.len + 4 * xs.len()) {
+            for (d, &x) in dst.as_chunks_mut::<4>().0.iter_mut().zip(xs) {
+                *d = canonical(x).to_le_bytes();
+            }
+            self.len += 4 * xs.len();
+            return;
+        }
         let mut xs = xs;
         while !xs.is_empty() {
             if self.len + 4 > BLOCK {

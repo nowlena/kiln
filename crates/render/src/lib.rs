@@ -66,25 +66,29 @@
 //! ```no_run
 //! use kiln_math::{Color, LinearRgba, Mat4, Vec3};
 //! use kiln_render::{
-//!     FrameEncoder, Gpu, Instance, Instances, MeshData, MeshRenderer, Offscreen, SceneTargets,
+//!     FrameEncoder, Gpu, Instance, Instances, MeshData, MeshRenderer, Meshes, Offscreen,
+//!     SceneTargets,
 //! };
+//! // The game's meshes and instances: plain memory, no GPU (D83, D90).
+//! let mut meshes = Meshes::new();
+//! let cube = meshes.add(MeshData::cube());
+//! let mut instances = Instances::new();
+//! instances.add(cube, Instance::new(Vec3::ZERO).with_tint(Color::RED));
+//!
 //! let gpu = Gpu::headless()?;
 //! let target = Offscreen::new(&gpu, 256, 256);
 //! let mut scene = SceneTargets::new(&gpu, target.format(), true);
 //! scene.resize(&gpu, 256, 256);
-//! let mut meshes = MeshRenderer::new(&gpu, scene.format());
-//! let cube = meshes.add_mesh(&gpu, &MeshData::cube());
-//! let mut instances = Instances::new();
-//! instances.add(cube, Instance::new(Vec3::ZERO).with_tint(Color::RED));
+//! let mut renderer = MeshRenderer::new(&gpu, scene.format());
 //!
 //! let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1);
 //! let view_proj = proj * Mat4::look_at_rh(Vec3::new(0.0, 1.0, 4.0), Vec3::ZERO, Vec3::Y);
 //! let mut frame = FrameEncoder::new(&gpu, None);
 //! // Before the pass: send what changed, cull on the GPU (D81).
-//! meshes.prepare(&mut frame, &mut instances, &view_proj);
+//! renderer.prepare(&mut frame, &meshes, &mut instances, &view_proj);
 //! {
 //!     let mut pass = frame.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
-//!     meshes.draw(&mut pass);
+//!     renderer.draw(&mut pass);
 //! }
 //! {
 //!     let mut pass = frame.pass(target.target(), None, "tonemap");
@@ -145,7 +149,7 @@ pub use frame::{DrawCounts, FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};
 pub use instances::{Effects, Instance, InstanceHandle, InstanceRun, Instances};
 pub use lines3d::{LineRenderer, Lines3d};
-pub use mesh::{Mesh, MeshData, MeshHandle, Vertex};
+pub use mesh::{Mesh, MeshData, MeshHandle, Meshes, Vertex};
 pub use meshes::{Light, MeshRenderer, MeshStats};
 pub use offscreen::Offscreen;
 pub use scene::{SceneTargets, Tonemap};

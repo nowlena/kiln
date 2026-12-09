@@ -1,14 +1,13 @@
 //! [`MeshRenderer`]: meshes on the GPU, instances culled by a compute pass
-//! and drawn with indirect draws (D74–D77, D81, D83–D85).
+//! and drawn with indirect draws (D74–D77, D81, D83–D85, D90).
 
 use crate::frame::{FrameEncoder, Pass};
 use crate::instances::{Instance, Instances};
-use crate::mesh::{MeshData, MeshHandle, Vertex};
+use crate::mesh::{MeshData, Meshes, Vertex};
 use crate::ranges::Ranges;
 use crate::shader::{self, ShaderFile, shader_file};
 use crate::{DepthUse, Gpu, TargetFormat};
 use kiln_alloc::Scope;
-use kiln_core::Pool;
 use kiln_math::{Frustum, LinearRgba, Mat4, Vec3};
 use kiln_trace::{counter, zone};
 use std::sync::Arc;
@@ -28,6 +27,8 @@ struct MeshEntry {
     wide: bool,
     center: Vec3,
     radius: f32,
+    /// The live mesh's handle generation; 0 for an empty slot (D79).
+    generation: u32,
 }
 
 /// `Batch` in cull.wgsl: one per mesh slot.
@@ -163,6 +164,14 @@ impl Buf {
         })
     }
 
+    /// Replaces the buffer with one of exactly `bytes` (rounded up to 4),
+    /// its contents not kept.
+    fn replace(&mut self, gpu: &Gpu, bytes: u64) {
+        let capacity = bytes.max(64).next_multiple_of(4);
+        self.buffer = Buf::make(gpu, self.label, self.usage, capacity);
+        self.capacity = capacity;
+    }
+
     /// Makes room for `bytes`. If the buffer had to be replaced, returns
     /// `true`; the new one starts with the old one's first `keep` bytes
     /// and zeros after.
@@ -214,43 +223,47 @@ enum ReadState {
 
 /// Draws instances of meshes: lit, depth-tested, culled on the GPU.
 ///
-/// It holds the meshes (in shared GPU buffers, D76) and a GPU copy of an
-/// [`Instances`] store. A frame is two calls (D81):
-/// [`prepare`](MeshRenderer::prepare) before the scene pass opens (sends
-/// what changed, and has the GPU work out which instances the camera can
-/// see), then [`draw`](MeshRenderer::draw) inside it (one indirect draw
-/// per kind of index, however many instances there are).
+/// It keeps GPU copies of a [`Meshes`] store (in shared GPU buffers, D76)
+/// and of an [`Instances`] store; both stores are the game's, in plain
+/// memory. A frame is two calls (D81): [`prepare`](MeshRenderer::prepare)
+/// before the scene pass opens (sends what changed, and has the GPU work
+/// out which instances the camera can see), then
+/// [`draw`](MeshRenderer::draw) inside it (one indirect draw per kind of
+/// index, however many instances there are).
 ///
 /// ```no_run
 /// # use kiln_render::*;
 /// # use kiln_math::*;
 /// # fn f(gpu: &Gpu, scene: &SceneTargets, frame: &mut FrameEncoder<'_>, view_proj: &Mat4) {
-/// // Once (and again after a lost GPU):
-/// let mut meshes = MeshRenderer::new(gpu, scene.format());
-/// let cube = meshes.add_mesh(gpu, &MeshData::cube());
+/// // The game's, made once, no GPU needed:
+/// let mut meshes = Meshes::new();
+/// let cube = meshes.add(MeshData::cube());
 /// let mut instances = Instances::with_capacity(1000);
 /// instances.add(cube, Instance::new(Vec3::new(0.0, 0.5, -4.0)));
 ///
+/// // Once, and again after a lost GPU:
+/// let mut renderer = MeshRenderer::new(gpu, scene.format());
+///
 /// // Each frame:
-/// meshes.prepare(frame, &mut instances, view_proj);
+/// renderer.prepare(frame, &meshes, &mut instances, view_proj);
 /// let mut pass = frame.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
-/// meshes.draw(&mut pass);
+/// renderer.draw(&mut pass);
 /// # }
 /// ```
 ///
-/// After a lost GPU, make a new renderer and add the meshes again, in the
-/// same order: the handles come out the same, and the `Instances` store
-/// (plain memory) is sent again whole (D83).
+/// After a lost GPU, make a new renderer: it sends both stores whole, so
+/// every handle still means what it did (D83, D90).
 pub struct MeshRenderer {
     format: TargetFormat,
     /// Indirect draws may start at any instance (D74). Without it: one
     /// draw per batch, its region's start in a uniform (D85).
     first_instance: bool,
 
-    // The meshes.
-    pool: Pool<()>,
+    // The meshes: a GPU copy of a `Meshes` store.
     /// By mesh slot.
     entries: Vec<MeshEntry>,
+    /// The store copied (its id), and its change count when it was.
+    mesh_store: Option<(u64, u64)>,
     vertex_ranges: Ranges,
     index16_ranges: Ranges,
     index32_ranges: Ranges,
@@ -264,8 +277,12 @@ pub struct MeshRenderer {
     instances: Buf,
     mesh_of: Buf,
     visible: Buf,
-    /// The store the copy is of, and how many of its slots are uploaded.
-    synced: Option<u64>,
+    /// Instance slots the three buffers above hold: they grow together
+    /// (D90, P5).
+    slot_capacity: usize,
+    /// The store the copy is of (its id), and the epoch it was last
+    /// synced at: changes stamped later are sent next (D90).
+    synced: Option<(u64, u64)>,
 
     // Batches: one per mesh that has instances, `u16` meshes first.
     batches: Buf,
@@ -303,13 +320,18 @@ impl std::fmt::Debug for MeshRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MeshRenderer")
             .field("format", &self.format)
-            .field("meshes", &self.pool.len())
+            .field(
+                "meshes",
+                &self.entries.iter().filter(|e| e.generation != 0).count(),
+            )
             .field("first_instance", &self.first_instance)
             .finish_non_exhaustive()
     }
 }
 
 const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
+/// Instance slots the buffers start with room for.
+const START_SLOTS: usize = 1024;
 
 impl MeshRenderer {
     /// A renderer for passes of `format` (the scene's:
@@ -390,8 +412,8 @@ impl MeshRenderer {
         MeshRenderer {
             format,
             first_instance: gpu.first_instance,
-            pool: Pool::new(),
             entries: Vec::new(),
+            mesh_store: None,
             vertex_ranges: Ranges::default(),
             index16_ranges: Ranges::default(),
             index32_ranges: Ranges::default(),
@@ -400,9 +422,10 @@ impl MeshRenderer {
             indices32: Buf::new(gpu, "mesh indices u32", wgpu::BufferUsages::INDEX, 64),
             scratch16: Vec::new(),
             meshes_changed: true,
-            instances: Buf::new(gpu, "mesh instances", STORAGE, 1 << 16),
-            mesh_of: Buf::new(gpu, "mesh instance meshes", STORAGE, 1 << 12),
-            visible: Buf::new(gpu, "mesh visible list", STORAGE, 1 << 12),
+            instances: Buf::new(gpu, "mesh instances", STORAGE, START_SLOTS as u64 * 48),
+            mesh_of: Buf::new(gpu, "mesh instance meshes", STORAGE, START_SLOTS as u64 * 8),
+            visible: Buf::new(gpu, "mesh visible list", STORAGE, START_SLOTS as u64 * 4),
+            slot_capacity: START_SLOTS,
             synced: None,
             batches: Buf::new(gpu, "mesh batches", STORAGE, 1 << 10),
             args: Buf::new(
@@ -472,62 +495,44 @@ impl MeshRenderer {
         self.light = light;
     }
 
-    /// How many meshes it holds.
-    #[must_use]
-    pub fn mesh_count(&self) -> usize {
-        self.pool.len()
-    }
-
-    /// Copies a mesh to the GPU and returns its handle. `mesh` can be
-    /// dropped or reused afterwards. Works while the game runs: generated
-    /// terrain goes the same way as a built-in cube (D76).
-    ///
-    /// # Panics
-    /// If the indices aren't whole triangles, or name a vertex that
-    /// doesn't exist.
-    pub fn add_mesh(&mut self, gpu: &Gpu, mesh: &MeshData) -> MeshHandle {
-        let entry = self.upload(gpu, mesh);
-        let handle = self.pool.insert(());
-        let slot = handle.index() as usize;
-        if slot == self.entries.len() {
-            self.entries.push(entry);
-        } else {
-            self.entries[slot] = entry;
+    /// Brings the GPU's meshes up to date with `meshes`: every live mesh
+    /// the first time a store is seen (a new renderer after a lost GPU, or
+    /// another store), then only the slots changed since (D90).
+    fn sync_meshes(&mut self, gpu: &Gpu, meshes: &Meshes) {
+        let fresh = self.mesh_store.map(|s| s.0) != Some(meshes.id());
+        let seen = match self.mesh_store {
+            Some((_, seen)) if !fresh => seen,
+            _ => 0,
+        };
+        if !fresh && meshes.changes() == seen {
+            return;
         }
-        self.meshes_changed = true;
-        handle.cast()
-    }
-
-    /// Swaps a mesh's geometry for `mesh`, keeping its handle, so every
-    /// instance of it changes shape. `false` (and nothing changes) if the
-    /// handle is stale.
-    ///
-    /// # Panics
-    /// As [`add_mesh`](MeshRenderer::add_mesh).
-    pub fn replace_mesh(&mut self, gpu: &Gpu, handle: MeshHandle, mesh: &MeshData) -> bool {
-        if !self.pool.contains(handle.cast()) {
-            return false;
+        zone!("render::meshes::upload");
+        if fresh {
+            // Another store's meshes (if any) go.
+            self.entries.clear();
+            self.vertex_ranges = Ranges::default();
+            self.index16_ranges = Ranges::default();
+            self.index32_ranges = Ranges::default();
         }
-        let slot = handle.index() as usize;
-        self.release(self.entries[slot]);
-        self.entries[slot] = self.upload(gpu, mesh);
-        self.meshes_changed = true;
-        true
-    }
-
-    /// Forgets a mesh and frees its room in the buffers. Its instances
-    /// stop being drawn; remove them too, or a later mesh that takes over
-    /// the slot may not show for them either. `false` if the handle was
-    /// already stale.
-    pub fn remove_mesh(&mut self, handle: MeshHandle) -> bool {
-        if self.pool.remove(handle.cast()).is_none() {
-            return false;
+        if self.entries.len() < meshes.slots() {
+            self.entries.resize(meshes.slots(), MeshEntry::default());
         }
-        let slot = handle.index() as usize;
-        self.release(self.entries[slot]);
-        self.entries[slot] = MeshEntry::default();
+        for slot in 0..meshes.slots() {
+            let (changed, live) = meshes.slot(slot);
+            if !fresh && changed <= seen {
+                continue;
+            }
+            let old = std::mem::take(&mut self.entries[slot]);
+            if old.generation != 0 {
+                self.release(old);
+            }
+            if let Some((handle, data)) = live {
+                self.entries[slot] = self.upload(gpu, data, handle.generation());
+            }
+        }
+        self.mesh_store = Some((meshes.id(), meshes.changes()));
         self.meshes_changed = true;
-        true
     }
 
     fn release(&mut self, e: MeshEntry) {
@@ -540,18 +545,11 @@ impl MeshRenderer {
     }
 
     /// Finds room for a mesh in the shared buffers and copies it in.
-    fn upload(&mut self, gpu: &Gpu, mesh: &MeshData) -> MeshEntry {
+    /// [`Meshes::add`] checked it.
+    fn upload(&mut self, gpu: &Gpu, mesh: &MeshData, generation: u32) -> MeshEntry {
         let vertex_count =
             u32::try_from(mesh.vertices.len()).expect("a mesh has under 2^32 vertices");
         let index_count = u32::try_from(mesh.indices.len()).expect("a mesh has under 2^32 indices");
-        assert!(
-            index_count.is_multiple_of(3),
-            "a mesh's indices come in threes (triangles)"
-        );
-        assert!(
-            mesh.indices.iter().all(|&i| i < vertex_count),
-            "a mesh index names a vertex that doesn't exist"
-        );
         let (center, radius) = mesh.bounding_sphere();
         let wide = vertex_count > u32::from(u16::MAX);
         let _scope = kiln_alloc::enter(Scope::Renderer);
@@ -610,6 +608,7 @@ impl MeshRenderer {
             wide,
             center,
             radius,
+            generation,
         }
     }
 
@@ -625,10 +624,9 @@ impl MeshRenderer {
         let mut first = 0u32;
         for wide in [false, true] {
             for (slot, e) in self.entries.iter().enumerate() {
-                #[allow(clippy::cast_possible_truncation, reason = "the pool's u32 slots")]
-                let Some(handle) = self.pool.handle_at(slot as u32) else {
+                if e.generation == 0 {
                     continue;
-                };
+                }
                 // Counts every instance naming the slot, including any
                 // added for an earlier mesh there: the region may be a
                 // little big, never too small. The cull skips those by
@@ -644,7 +642,7 @@ impl MeshRenderer {
                     radius: e.radius,
                     first,
                     args,
-                    generation: handle.generation(),
+                    generation: e.generation,
                     pad: 0,
                 };
                 self.args_cpu.push(DrawArgs {
@@ -683,19 +681,25 @@ impl MeshRenderer {
     /// `view_proj` is projection × view, from
     /// `Mat4::perspective_infinite_reverse_rh` and a view matrix.
     ///
-    /// A store is drawn by one renderer: `prepare` takes its list of
-    /// changes. Given another store (or a store another renderer drew), it
-    /// sends that store whole.
+    /// Meshes added, replaced or removed in `meshes` since the last frame
+    /// are copied to the GPU first (D90).
+    ///
+    /// Several renderers may draw the same stores (shadow views, split
+    /// screen): each sends what changed since its own last `prepare`
+    /// (D90). Given another store than last frame, a renderer sends that
+    /// store whole.
     ///
     /// Allocates nothing once its buffers have grown to the scene's size
-    /// (wgpu's own allocations aside, D22).
+    /// and no mesh changed (wgpu's own allocations aside, D22).
     ///
     /// # Panics
     /// If there are more instance slots than the GPU can cull in one pass
-    /// (4 million on most).
+    /// (4 million on most) or hold in one storage buffer (2.8 million at
+    /// the usual 128 MiB).
     pub fn prepare(
         &mut self,
         frame: &mut FrameEncoder<'_>,
+        meshes: &Meshes,
         instances: &mut Instances,
         view_proj: &Mat4,
     ) {
@@ -710,22 +714,43 @@ impl MeshRenderer {
         });
         let _scope = kiln_alloc::enter(Scope::Renderer);
         self.poll_readback();
+        self.sync_meshes(gpu, meshes);
 
         // 1. The instance buffers: big enough, then whatever changed.
         let slots = instances.slots();
         let slot_count = u32::try_from(slots).expect("under 2^32 instance slots");
         let groups = slot_count.div_ceil(64);
-        assert!(
-            groups <= gpu.device.limits().max_compute_workgroups_per_dimension,
-            "too many instances for one cull pass"
-        );
         let record = size_of::<Instance>() as u64;
-        let mut regrown = self.instances.ensure(gpu, slots as u64 * record, 0);
-        regrown |= self.mesh_of.ensure(gpu, slots as u64 * 8, 0);
-        regrown |= self.visible.ensure(gpu, slots as u64 * 4, 0);
-        let resync = regrown || self.synced != Some(instances.id());
-        self.synced = Some(instances.id());
-        let counts_changed = instances.take_counts_changed();
+        let limits = gpu.device.limits();
+        let max_slots = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / record;
+        assert!(
+            groups <= limits.max_compute_workgroups_per_dimension && slots as u64 <= max_slots,
+            "too many instances: {slots} slots; this GPU culls at most {} in one pass and holds \
+             at most {max_slots} in one storage buffer",
+            u64::from(limits.max_compute_workgroups_per_dimension) * 64
+        );
+        // D90 (P5, R15): the three buffers grow together, from one slot
+        // count, so a growing store is sent once per doubling, not once
+        // per buffer; never past the GPU's limit.
+        let regrown = slots > self.slot_capacity;
+        if regrown {
+            #[allow(clippy::cast_possible_truncation, reason = "below max_slots, a usize")]
+            let cap = (slots.max(2 * self.slot_capacity) as u64).min(max_slots) as usize;
+            self.slot_capacity = cap;
+            self.instances.replace(gpu, cap as u64 * record);
+            self.mesh_of.replace(gpu, cap as u64 * 8);
+            self.visible.replace(gpu, cap as u64 * 4);
+        }
+        let now = instances.begin_sync();
+        let (resync, seen) = match self.synced {
+            Some((id, seen)) if id == instances.id() && !regrown => (false, seen),
+            _ => (true, 0),
+        };
+        self.synced = Some((instances.id(), now));
+        let counts_changed = instances.counts_changed_since(seen);
         if resync || counts_changed || self.meshes_changed {
             self.meshes_changed = false;
             self.rebuild_batches(instances);
@@ -751,20 +776,18 @@ impl MeshRenderer {
         }
         {
             let (_, upload, belt) = frame.uploads();
-            let (records, dirty_records, meshes, dirty_meshes) = instances.sync_parts();
+            let (records, changed_records, meshes, changed_meshes) = instances.sync_parts();
             let records: &[u8] = bytemuck::cast_slice(records);
             let meshes: &[u8] = bytemuck::cast_slice(meshes);
             let mut sent = 0u64;
             if resync {
                 // A new store, a new renderer (after a lost GPU, D83) or
                 // new buffers: everything.
-                dirty_records.drain_runs(slots, |_| {});
-                dirty_meshes.drain_runs(slots, |_| {});
                 write(upload, belt, &self.instances.buffer, 0, records);
                 write(upload, belt, &self.mesh_of.buffer, 0, meshes);
                 sent = records.len() as u64;
             } else {
-                dirty_records.drain_runs(slots, |run| {
+                changed_records.runs_since(seen, slots, |run| {
                     let bytes = &records[run.start * 48..run.end * 48];
                     write(
                         upload,
@@ -775,7 +798,7 @@ impl MeshRenderer {
                     );
                     sent += bytes.len() as u64;
                 });
-                dirty_meshes.drain_runs(slots, |run| {
+                changed_meshes.runs_since(seen, slots, |run| {
                     let bytes = &meshes[run.start * 8..run.end * 8];
                     write(
                         upload,

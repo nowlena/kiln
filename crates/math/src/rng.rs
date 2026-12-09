@@ -104,7 +104,7 @@ impl Rng {
     /// A uniform float in `[lo, hi)`.
     #[inline]
     pub fn range_f32(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.next_f32()
+        in_range(lo, hi, self.next_f32())
     }
 
     /// True with probability `p` (0 never, 1 always).
@@ -114,9 +114,31 @@ impl Rng {
     }
 }
 
+/// `lo + (hi - lo) * f` for `f` in `[0, 1)`, kept below `hi`: rounding can
+/// land exactly on `hi` (with `f = 1 - 2^-24`, for (1, 2) or (10, 11):
+/// about 1 draw in 33 million, R11). That rare case gives `lo` instead.
+#[inline]
+fn in_range(lo: f32, hi: f32, f: f32) -> f32 {
+    let v = lo + (hi - lo) * f;
+    if v < hi { v } else { lo }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R11: the largest `next_f32` used to round up to `hi`.
+    #[test]
+    fn range_f32_never_returns_hi() {
+        let top = 1.0 - f32::EPSILON / 2.0; // 1 - 2^-24
+        for (lo, hi) in [(1.0, 2.0), (10.0, 11.0), (-3.0, 5.0), (0.0, 1.0)] {
+            assert!(lo + (hi - lo) * top <= hi);
+            let v = in_range(lo, hi, top);
+            assert!(v >= lo && v < hi, "({lo}, {hi}): {v}");
+        }
+        assert_eq!(in_range(1.0, 2.0, top), 1.0, "it did round to hi");
+        assert_eq!(in_range(1.0, 2.0, 0.5), 1.5);
+    }
 
     /// Reference output of SplitMix64 for seed 1234567, from the algorithm's
     /// published C implementation. Proves the generator is the real thing.

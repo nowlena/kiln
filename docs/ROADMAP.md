@@ -660,10 +660,11 @@ measurements).
   game draws 3D in `ctx.scene_pass(..)`; a tonemap pass (PBR Neutral)
   brings it to the screen, then HUD passes and the overlay. Debug shapes
   and 3D lines are depth-tested: hidden behind meshes.
-- **Meshes** (D76): `MeshData` with a 24-byte vertex; built-in cube,
-  sphere and plane; `add_mesh` / `replace_mesh` / `remove_mesh` at any
-  time (the tower defense's generated terrain), 16-bit indices with a
-  32-bit pool for big meshes.
+- **Meshes** (D76, D90): `MeshData` with a 24-byte vertex; built-in
+  cube, sphere and plane; a `Meshes` store the game keeps (like
+  `Instances`, it survives a lost GPU) with `add` / `replace` / `remove`
+  at any time (the tower defense's generated terrain), 16-bit indices
+  with a 32-bit pool for big meshes.
 - **Instances** (D75, D83, D84): `Instances`, the game's own store of
   48-byte records behind handles: position, rotation, scale, tint and
   four effect values (`Effects { decay, glow, flash }`). One by one, or
@@ -693,6 +694,29 @@ measurements).
 uploaded per tick and interpolated on the GPU (Phase 12, D75);
 transparent sorting (Phase 16, D77); meshoptimizer in the baker
 (Phase 11, D76).
+
+---
+
+## Review of 2026-12-09: every finding fixed (done)
+
+`docs/REVIEW-2026-12-09.md` found 27 bugs and 7 speed items after Phase
+10; all are fixed and tested (D90–D98). The ones a game notices:
+- An action released and pressed again in one tick is now both (the
+  shmup's fire button); a key tapped while paused reaches the next tick
+  that runs; winit's made-up presses on focus return are ignored.
+- Meshes live in a `Meshes` store the game keeps: handles survive a lost
+  GPU even after removals, and several renderers can draw one
+  `Instances` store.
+- `sin_cos` is accurate for every angle; `sin_cos_fast` keeps the old
+  vectorized speed for loops over wrapped angles (D91).
+- A job worker's debug shapes from a tick no longer flicker; GPU passes
+  sit in the right place on the trace (start-up clock sync).
+- Faster: state hashing of a crowd 2.07 → 0.92 ns a monster (D92), the
+  pool's waits under load (D93), no frame copies a growing recording
+  (D94), allocation stats 409 → 26 ns (D97).
+
+Still to check by hand on Windows: Escape held over a dialog (the game
+must stay open) and a live resize.
 
 ---
 

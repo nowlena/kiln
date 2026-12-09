@@ -36,6 +36,8 @@ pub(crate) struct ThreadData {
     pub zones: Ring<ZoneEvent>,
     pub counters: Ring<CounterEvent>,
     pub dropped: u64,
+    /// Counter samples lost because the thread's buffer was full.
+    pub dropped_counters: u64,
     /// The per-thread recording buffers of the thread that last used this
     /// slot, kept when it exited so the next thread to take the slot reuses
     /// them instead of allocating its own (docs/DECISIONS.md D19).
@@ -146,6 +148,7 @@ impl Collector {
             zones: Ring::new(THREAD_ZONE_HISTORY),
             counters: Ring::new(THREAD_COUNTER_HISTORY),
             dropped: 0,
+            dropped_counters: 0,
             spare_zones: Vec::new(),
             spare_counters: Vec::new(),
         });
@@ -178,9 +181,11 @@ impl Collector {
         t.zones.extend_from_slice(&local.zones);
         t.counters.extend_from_slice(&local.counters);
         t.dropped += local.dropped;
+        t.dropped_counters += local.dropped_counters;
         local.zones.clear();
         local.counters.clear();
         local.dropped = 0;
+        local.dropped_counters = 0;
     }
 
     /// Records a span of GPU work. Allocates only the first time a name is
@@ -228,6 +233,7 @@ impl Collector {
             frames: self.frames.len() as u32,
             gpu_frames: self.gpu_frames.len() as u32,
             dropped_zones: self.threads.iter().map(|t| t.dropped).sum(),
+            dropped_counters: self.threads.iter().map(|t| t.dropped_counters).sum(),
             ..crate::FrameStats::default()
         };
         let ms_per_tick = self.calib.ns_per_tick() * 1e-6;

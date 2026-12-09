@@ -48,7 +48,7 @@ use kiln::jobs::JobName;
 use kiln::math::{Color, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3, Vec4, hash64, sin_cos};
 use kiln::render::{
     Camera, Canvas, CanvasRenderer, Effects, Gpu, Instance, InstanceRun, Instances, LineRenderer,
-    Lines3d, MeshData, MeshHandle, MeshRenderer, Triangle, TriangleRenderer,
+    Lines3d, MeshData, MeshRenderer, Meshes, Triangle, TriangleRenderer,
 };
 use kiln::trace::{counter, zone};
 use kiln::{Config, Formats, Game, Jobs, RenderCtx, StateHasher, UpdateCtx};
@@ -99,13 +99,14 @@ const CLEARING: f32 = 66.0;
 const TICK: f32 = 1.0 / 60.0;
 
 /// What the mesh renderer draws: plain memory, so it outlives a lost GPU
-/// (D83). Made at the first GPU setup, when the meshes get their handles.
+/// (D83, D90). Made at the first frame's GPU setup, once the field's size
+/// is settled.
 struct Scene {
+    /// Cube, ball, plane.
+    meshes: Meshes,
     instances: Instances,
     /// The crowd's instances: one run, rewritten whole (D84).
     crowd: InstanceRun,
-    /// Cube, ball, plane: the same handles at every setup.
-    meshes: [MeshHandle; 3],
     /// Whether the crowd's instances are hidden on the GPU right now.
     crowd_hidden: bool,
 }
@@ -113,8 +114,11 @@ struct Scene {
 impl Scene {
     /// The ground, `field` cubes scattered round the clearing, and room
     /// for the crowd.
-    fn new(meshes: [MeshHandle; 3], field: usize) -> Scene {
-        let [cube, ball, plane] = meshes;
+    fn new(field: usize) -> Scene {
+        let mut meshes = Meshes::new();
+        let cube = meshes.add(MeshData::cube());
+        let ball = meshes.add(MeshData::sphere(10, 6));
+        let plane = meshes.add(MeshData::plane(1));
         let mut instances = Instances::with_capacity(field + MONSTERS + 1);
         instances.add(
             plane,
@@ -157,9 +161,9 @@ impl Scene {
         // Hidden until C is pressed.
         let crowd = instances.add_run(ball, MONSTERS);
         Scene {
+            meshes,
             instances,
             crowd,
-            meshes,
             crowd_hidden: true,
         }
     }
@@ -593,11 +597,18 @@ impl Sandbox {
             MONSTER_CHUNK,
             &mut self.chunk_results,
             |_, chunk| {
+                // Staged 56 monsters at a time: the same bytes in the same
+                // order as one `write_f32s` per monster, 1.4× faster (D90,
+                // P1).
                 let mut h = StateHasher::new();
                 let mut hp = 0.0;
-                for m in chunk {
-                    h.write_f32s(&m.fields());
-                    hp += m.hp;
+                let mut stage = [0.0f32; 9 * 56];
+                for group in chunk.chunks(56) {
+                    for (d, m) in stage.as_chunks_mut::<9>().0.iter_mut().zip(group) {
+                        *d = m.fields();
+                        hp += m.hp;
+                    }
+                    h.write_f32s(&stage[..9 * group.len()]);
                 }
                 (h.finish(), hp)
             },
@@ -871,7 +882,12 @@ impl Sandbox {
         }
         // Before the pass opens: what changed is sent, and the GPU culls
         // (D81).
-        meshes.prepare(ctx.encoder(), &mut scene.instances, view_proj);
+        meshes.prepare(
+            ctx.encoder(),
+            &scene.meshes,
+            &mut scene.instances,
+            view_proj,
+        );
         {
             let mut pass = ctx.scene_pass(clear_color(t), "scene");
             meshes.draw(&mut pass);
@@ -893,20 +909,13 @@ fn start_camera() -> Camera {
 impl Game for Sandbox {
     fn setup_gpu(&mut self, gpu: &Gpu, formats: Formats) {
         self.gpu_setups += 1;
-        // The same meshes in the same order give the same handles, so
-        // the instances made the first time still fit (D83).
-        let mut meshes = MeshRenderer::new(gpu, formats.scene);
-        let handles = [
-            meshes.add_mesh(gpu, &MeshData::cube()),
-            meshes.add_mesh(gpu, &MeshData::sphere(10, 6)),
-            meshes.add_mesh(gpu, &MeshData::plane(1)),
-        ];
-        match &self.scene {
-            Some(scene) => assert_eq!(scene.meshes, handles),
-            None => self.scene = Some(Scene::new(handles, self.field)),
+        // The meshes and instances are plain memory: after a lost GPU the
+        // new renderer sends them whole, every handle unchanged (D83, D90).
+        if self.scene.is_none() {
+            self.scene = Some(Scene::new(self.field));
         }
         self.renderers = Some(Renderers {
-            meshes,
+            meshes: MeshRenderer::new(gpu, formats.scene),
             triangles: TriangleRenderer::new(gpu, formats.scene, MAX_TRIANGLES),
             lines: LineRenderer::new(gpu, formats.scene, MAX_LINES),
             canvas: CanvasRenderer::new(gpu, formats.screen, 4096),

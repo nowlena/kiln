@@ -67,6 +67,15 @@ pub struct Surface {
     settings: SurfaceSettings,
     /// The buffer acquired for the next frame, and its view.
     current: Option<(wgpu::SurfaceTexture, wgpu::TextureView)>,
+    /// The held buffer came back "suboptimal": reconfigure after it is
+    /// shown (R10).
+    stale: bool,
+    /// Presents so far, and the present after which a suboptimal surface
+    /// was last reconfigured: at most once a second's worth (60 presents),
+    /// so a platform that always says "suboptimal" isn't rebuilt every
+    /// frame.
+    presents: u64,
+    last_fix: Option<u64>,
 }
 
 impl std::fmt::Debug for Surface {
@@ -115,6 +124,9 @@ impl Surface {
             available_modes: caps.present_modes,
             settings,
             current: None,
+            stale: false,
+            presents: 0,
+            last_fix: None,
         };
         surface.configure(gpu);
         Ok(surface)
@@ -167,6 +179,7 @@ impl Surface {
         }
         let _scope = kiln_alloc::enter(Scope::Renderer);
         self.current = None;
+        self.stale = false;
         self.config.width = width;
         self.config.height = height;
         self.configure(gpu);
@@ -191,10 +204,13 @@ impl Surface {
     /// vsync this is where the CPU waits for the screen. Does nothing if a
     /// buffer is already held.
     ///
-    /// Handles what the OS throws at it: an outdated or suboptimal buffer
-    /// (the window changed) reconfigures and tries again, and a lost
-    /// surface is recreated. If that still gives no buffer, it returns
-    /// [`Acquired::Skipped`] and the frame isn't drawn.
+    /// Handles what the OS throws at it: an outdated buffer (the window
+    /// changed) reconfigures and tries again, and a lost surface is
+    /// recreated. If that still gives no buffer, it returns
+    /// [`Acquired::Skipped`] and the frame isn't drawn. A *suboptimal*
+    /// buffer still works: it is drawn and shown, and the surface is
+    /// reconfigured after (D90, R10: dropping it cost a swapchain rebuild
+    /// and often a skipped frame per acquire during a live resize).
     pub fn acquire(&mut self, gpu: &Gpu) -> Acquired {
         if self.current.is_some() {
             return Acquired::Ready;
@@ -213,10 +229,16 @@ impl Surface {
                     self.current = Some((texture, view));
                     return Acquired::Ready;
                 }
-                // The window changed under us: reconfigure, try again.
+                // Usable, but no longer the best fit: draw it, then
+                // reconfigure once it is shown.
                 wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
-                    drop(texture);
-                    self.configure(gpu);
+                    let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(self.view_format),
+                        ..Default::default()
+                    });
+                    self.current = Some((texture, view));
+                    self.stale = true;
+                    return Acquired::Ready;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Validation => {
                     self.configure(gpu);
@@ -258,8 +280,19 @@ impl Surface {
         let _scope = kiln_alloc::enter(Scope::Renderer);
         drop(view);
         gpu.queue.present(texture);
+        self.presents += 1;
+        if std::mem::take(&mut self.stale) && should_fix(self.presents, self.last_fix) {
+            self.configure(gpu);
+            self.last_fix = Some(self.presents);
+        }
         true
     }
+}
+
+/// Whether to reconfigure a suboptimal surface after present `n`: not if
+/// that was done in the last 60 presents (R10).
+fn should_fix(n: u64, last: Option<u64>) -> bool {
+    last.is_none_or(|l| n - l >= 60)
 }
 
 /// The swap-chain format and the `*Srgb` format to draw with: the first
@@ -293,6 +326,15 @@ pub(crate) fn pick_present_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R10: a suboptimal surface is reconfigured at most once in 60
+    /// presents.
+    #[test]
+    fn suboptimal_fixes_are_spaced_out() {
+        assert!(should_fix(1, None));
+        assert!(!should_fix(30, Some(1)));
+        assert!(should_fix(61, Some(1)));
+    }
     use wgpu::PresentMode as W;
     use wgpu::TextureFormat as F;
 

@@ -106,7 +106,8 @@ struct Shared {
     wakes: AtomicU64,
     spin_ns: AtomicU64,
     sleep_ns: AtomicU64,
-    worker_chunks: AtomicU64,
+    /// Joins that found no chunk left (D90, P2).
+    empty_joins: AtomicU64,
 }
 
 // SAFETY: every field but `task` is a thread-safe type. `task` is plain
@@ -151,12 +152,25 @@ impl Shared {
     /// `task` must be the task of a job that is open, read by a thread
     /// counted in `active` (or by the caller of that job), so its closure
     /// is alive while any chunk below `task.chunks` is unfinished.
-    unsafe fn run_chunks(&self, task: Task, arena: &Arena) -> u64 {
+    ///
+    /// With `wake`, a worker's tree wake (D67): once it has claimed its
+    /// first chunk, it wakes two more workers if chunks are left. Claiming
+    /// first means a worker that arrives too late finds nothing and leaves
+    /// at once, instead of spending up to two `unpark` calls first while
+    /// the caller's next job waits for it (D90, P2).
+    unsafe fn run_chunks(&self, task: Task, arena: &Arena, wake: bool) -> u64 {
         let mut ran = 0;
         loop {
             let index = self.next.fetch_add(1, Relaxed);
             if index >= task.chunks {
                 return ran;
+            }
+            if wake && ran == 0 {
+                for _ in 0..2 {
+                    if self.next.load(Relaxed) >= task.chunks || !self.wake_one() {
+                        break;
+                    }
+                }
             }
             let mut job = Job {
                 index,
@@ -194,6 +208,12 @@ pub struct Jobs {
     jobs: Cell<u64>,
     inline: Cell<u64>,
     chunks: Cell<u64>,
+    /// Counted by the caller once a job is done, as its chunks minus the
+    /// caller's own: exact at once (R24: workers used to add theirs after
+    /// the job ended).
+    worker_chunks: Cell<u64>,
+    active_waits: Cell<u64>,
+    active_wait_ns: Cell<u64>,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -211,7 +231,8 @@ impl Jobs {
     /// Allocates (threads, arenas, trace buffers): call it at startup.
     ///
     /// # Panics
-    /// If the OS can't start a thread.
+    /// If the OS can't start a thread, or with a worker's panic if one
+    /// panics while starting (in `on_start`, say).
     #[must_use]
     pub fn new(config: &JobsConfig) -> Jobs {
         let workers = config.worker_count().min(MAX_WORKERS);
@@ -238,12 +259,12 @@ impl Jobs {
             wakes: AtomicU64::new(0),
             spin_ns: AtomicU64::new(0),
             sleep_ns: AtomicU64::new(0),
-            worker_chunks: AtomicU64::new(0),
+            empty_joins: AtomicU64::new(0),
         });
         // Every worker reports in once it is set up, so `new` returns only
         // when their start-up allocations are done.
         let started = Arc::new(AtomicUsize::new(0));
-        let handles: Vec<JoinHandle<()>> = (0..workers)
+        let mut handles: Vec<JoinHandle<()>> = (0..workers)
             .map(|i| {
                 let shared = Arc::clone(&shared);
                 let started = Arc::clone(&started);
@@ -257,6 +278,17 @@ impl Jobs {
         let threads: Box<[Thread]> = handles.iter().map(|h| h.thread().clone()).collect();
         let _ = shared.threads.set(threads);
         while started.load(Acquire) < workers {
+            if let Some(i) = handles.iter().position(JoinHandle::is_finished) {
+                // A worker ended before reporting in: it panicked while
+                // starting. Stop the others and pass the panic on (R9: this
+                // loop used to wait for it forever).
+                let dead = handles.swap_remove(i);
+                stop(&shared, &mut handles);
+                match dead.join() {
+                    Err(payload) => std::panic::resume_unwind(payload),
+                    Ok(()) => panic!("a job worker stopped while starting"),
+                }
+            }
             std::thread::yield_now();
         }
         Jobs {
@@ -266,6 +298,9 @@ impl Jobs {
             jobs: Cell::new(0),
             inline: Cell::new(0),
             chunks: Cell::new(0),
+            worker_chunks: Cell::new(0),
+            active_waits: Cell::new(0),
+            active_wait_ns: Cell::new(0),
         }
     }
 
@@ -290,10 +325,13 @@ impl Jobs {
             jobs: self.jobs.get(),
             inline: self.inline.get(),
             chunks: self.chunks.get(),
-            worker_chunks: s.worker_chunks.load(Relaxed),
+            worker_chunks: self.worker_chunks.get(),
             wakes: s.wakes.load(Relaxed),
             spin_ns: s.spin_ns.load(Relaxed),
             sleep_ns: s.sleep_ns.load(Relaxed),
+            active_waits: self.active_waits.get(),
+            active_wait_ns: self.active_wait_ns.get(),
+            empty_joins: s.empty_joins.load(Relaxed),
         }
     }
 
@@ -355,8 +393,8 @@ impl Jobs {
         let s = &*self.shared;
         // Workers still inside the last job only bump `next` past its end;
         // wait for them to leave before resetting it.
-        while s.active.load(SeqCst) != 0 {
-            std::hint::spin_loop();
+        if s.active.load(SeqCst) != 0 {
+            self.wait_for_workers_to_leave();
         }
         let task = Task {
             data: std::ptr::from_ref(f).cast::<()>(),
@@ -378,7 +416,7 @@ impl Jobs {
         s.wake_one();
         // SAFETY: this thread is the job's caller and `f` lives until it
         // returns.
-        unsafe { s.run_chunks(task, &arena) };
+        let mine = unsafe { s.run_chunks(task, &arena, false) };
         let mut spins = 0u32;
         while s.done.load(Acquire) < chunks {
             if spins < CALLER_SPINS_BEFORE_YIELD {
@@ -389,12 +427,41 @@ impl Jobs {
             }
         }
         s.open.store(false, SeqCst);
+        self.worker_chunks
+            .set(self.worker_chunks.get() + (chunks as u64 - mine));
         drop(arena);
         self.reset_arena();
         let panic = s.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = panic {
             resume_unwind(p);
         }
+    }
+
+    /// The previous job's late workers are still leaving: wait for them,
+    /// timed for [`JobStats::active_wait_ns`].
+    #[cold]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the pool times its own waits; no simulation reads it"
+    )]
+    fn wait_for_workers_to_leave(&self) {
+        let s = &*self.shared;
+        let t = Instant::now();
+        let mut spins = 0u32;
+        while s.active.load(SeqCst) != 0 {
+            // As the wait for `done` does: a late worker may have lost its
+            // core (P2: without the yield, 8 busy threads made this wait
+            // up to 16.5 ms on WSL2).
+            if spins < CALLER_SPINS_BEFORE_YIELD {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.active_waits.set(self.active_waits.get() + 1);
+        self.active_wait_ns
+            .set(self.active_wait_ns.get() + ns_since(t));
     }
 
     /// Lends `f` a slice of `n` copies of `value` in the caller's scratch
@@ -469,15 +536,19 @@ unsafe impl<T: Send> Sync for SendPtr<T> {}
 impl Drop for Jobs {
     /// Stops the workers and waits for them.
     fn drop(&mut self) {
-        let s = &self.shared;
-        s.shutdown.store(true, SeqCst);
-        s.epoch.fetch_add(1, SeqCst);
-        for h in &self.handles {
-            h.thread().unpark();
-        }
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
+        stop(&self.shared, &mut self.handles);
+    }
+}
+
+/// Tells the workers to stop, wakes them and waits for them.
+fn stop(s: &Shared, handles: &mut Vec<JoinHandle<()>>) {
+    s.shutdown.store(true, SeqCst);
+    s.epoch.fetch_add(1, SeqCst);
+    for h in handles.iter() {
+        h.thread().unpark();
+    }
+    for h in handles.drain(..) {
+        let _ = h.join();
     }
 }
 
@@ -598,18 +669,14 @@ fn join(s: &Shared, arena: &mut Arena) {
     // SAFETY: `open` is true and this thread is counted in `active`, so the
     // caller won't write the task until we leave (module docs).
     let task = unsafe { *s.task.get() };
-    // Tree wake (D67): while chunks are left, wake two more.
-    for _ in 0..2 {
-        if s.next.load(Relaxed) >= task.chunks || !s.wake_one() {
-            break;
-        }
-    }
     {
         #[cfg(feature = "trace")]
         let _zone = kiln_trace::ZoneGuard::begin(&task.name.zone);
         // SAFETY: as above: this thread is in `active` for the open job.
-        let ran = unsafe { s.run_chunks(task, arena) };
-        s.worker_chunks.fetch_add(ran, Relaxed);
+        let ran = unsafe { s.run_chunks(task, arena, true) };
+        if ran == 0 {
+            s.empty_joins.fetch_add(1, Relaxed);
+        }
     }
     s.active.fetch_sub(1, Release);
     // The chunks' scratch can't outlive them: their borrows of the arena

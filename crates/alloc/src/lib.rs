@@ -33,7 +33,8 @@
 //!   under a nanosecond and threads never fight over a cache line. Shared
 //!   atomic counters measured 100× slower with 8 threads allocating. Slots
 //!   are handed back when a thread exits. Threads beyond 255 alive at once
-//!   share an overflow slot: slower, still correct.
+//!   share an overflow slot: slower, still correct. Reading the sums
+//!   visits only the slots ever claimed (26 ns for every scope, D90).
 //! - **What is counted** (D17): allocations, frees and reallocations, and the
 //!   bytes the code *asked for*. Counts never reset, so subtracting two
 //!   snapshots is always exact.

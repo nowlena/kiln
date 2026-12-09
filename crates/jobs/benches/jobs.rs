@@ -244,6 +244,71 @@ fn frame_like() {
     }
 }
 
+/// P2 (D90): three jobs back to back each tick, as a game's update runs
+/// them; how often a job waited for the last one's late workers, and the
+/// ticks' times. Idle, then with 8 busy threads competing for the cores.
+fn back_to_back() {
+    const TICKS: usize = 3_000;
+    println!(
+        "\nBack to back: {TICKS} ticks of 3 jobs (100,000-item for_each_chunk, \
+         map_chunks_into, run(8)), 7 workers"
+    );
+    println!(
+        "  load        | tick p50 / p99 / worst µs | jobs that waited | wait µs a tick | worst wait µs | empty joins a tick"
+    );
+    for busy in [0usize, 8] {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hogs: Vec<_> = (0..busy)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let jobs = pool(7);
+        let mut ms = crowd(100_000);
+        let mut sums = vec![0.0f32; 100_000usize.div_ceil(2048)];
+        let mut times = Vec::with_capacity(TICKS);
+        let mut worst_wait = 0u64;
+        let start = jobs.stats();
+        for _ in 0..TICKS {
+            let before = jobs.stats();
+            let t = now();
+            jobs.for_each_chunk(&mut ms, 2048, |_, c| c.iter_mut().for_each(light));
+            jobs.map_chunks_into(&ms, 2048, &mut sums, |_, c| c.iter().map(|m| m.hp).sum());
+            jobs.run(8, |j| {
+                black_box(j.index);
+            });
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            worst_wait = worst_wait.max(jobs.stats().since(before).active_wait_ns);
+            pause(Duration::from_micros(500));
+        }
+        let d = jobs.stats().since(start);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in hogs {
+            let _ = h.join();
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        #[allow(clippy::cast_precision_loss, reason = "small counts")]
+        let per_tick = |n: u64| n as f64 / TICKS as f64;
+        println!(
+            "  {:<11} | {:>7.0} / {:>6.0} / {:>7.0} | {:>7} of {:>5} | {:>14.2} | {:>13.1} | {:>18.2}",
+            if busy == 0 { "idle" } else { "8 busy" },
+            times[TICKS / 2],
+            times[TICKS * 99 / 100],
+            times[TICKS - 1],
+            d.active_waits,
+            d.jobs,
+            per_tick(d.active_wait_ns) / 1e3,
+            worst_wait as f64 / 1e3,
+            per_tick(d.empty_joins),
+        );
+    }
+}
+
 fn main() {
     println!(
         "kiln-jobs benchmarks ({} threads available)",
@@ -253,4 +318,5 @@ fn main() {
     scaling();
     wake_latency();
     frame_like();
+    back_to_back();
 }

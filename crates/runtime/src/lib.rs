@@ -78,7 +78,7 @@ use kiln_debug::{FrameInfo, Overlay};
 use kiln_input::{ActionMap, ActionState, InputState, Key};
 use kiln_jobs::JobStats;
 pub use kiln_jobs::{Jobs, JobsConfig};
-use kiln_math::{LinearRgba, Mat4};
+use kiln_math::{LinearRgba, Mat4, Vec2};
 use kiln_platform::{Frame, FrameHandler, PlatformError, WindowConfig, WindowState};
 use kiln_render::{
     DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, SceneTargets, Target, TargetFormat,
@@ -640,6 +640,8 @@ pub struct Runner<'g> {
     frames: u64,
     /// Real time the frames covered.
     elapsed: Duration,
+    /// The part of `elapsed` spent paused (F9): no ticks are owed for it.
+    paused_time: Duration,
     keys: DebugKeys,
     overlay: Overlay,
     /// Times every frame's passes on the GPU (D41, D51).
@@ -663,8 +665,11 @@ pub struct Runner<'g> {
     paused: bool,
     /// The build id replays are checked against.
     build_id: String,
-    /// The game has hashed nothing so far (said once per replay).
-    hashes_nothing: bool,
+    /// Some tick of this replay hashed some state: the replay was checked.
+    /// Hashes are compared on every tick either way (an empty hash is
+    /// still a hash), so a tick that hashes nothing (a level change)
+    /// doesn't stop the checking (D90, R5).
+    hashed_any: bool,
     denormals_warned: bool,
     /// The overlay's status line, rebuilt each frame.
     status: String,
@@ -767,6 +772,7 @@ impl<'g> Runner<'g> {
             max_frames: config.max_frames,
             frames: 0,
             elapsed: Duration::ZERO,
+            paused_time: Duration::ZERO,
             keys: config.debug_keys,
             overlay: {
                 let mut o = Overlay::new(config.overlay, &config.debug_keys.help());
@@ -786,7 +792,7 @@ impl<'g> Runner<'g> {
             last_replay: None,
             paused: false,
             build_id: config.build_id.clone(),
-            hashes_nothing: false,
+            hashed_any: false,
             denormals_warned: false,
             status: String::with_capacity(128),
             jobs: Jobs::new(&JobsConfig {
@@ -843,7 +849,7 @@ impl<'g> Runner<'g> {
         self.recording.restart(self.seed);
         self.actions = ActionState::default();
         self.sim_tick = 0;
-        self.hashes_nothing = false;
+        self.hashed_any = false;
         self.game.reset(self.seed);
         self.replay = Some(Replay {
             source: rec,
@@ -862,7 +868,7 @@ impl<'g> Runner<'g> {
             ticks: r.cursor.tick(),
             recorded: r.source.ticks(),
             diverged: r.diverged,
-            checked: !self.hashes_nothing,
+            checked: self.hashed_any,
             finished: r.cursor.tick() == r.source.ticks(),
         };
         self.last_replay = Some(report);
@@ -872,10 +878,10 @@ impl<'g> Runner<'g> {
         } else {
             "stopped"
         };
-        let verdict = match (report.checked, report.diverged) {
-            (false, _) => "the game hashes no state, so it couldn't be checked".to_owned(),
-            (true, None) => "every tick matched the recording".to_owned(),
-            (true, Some(t)) => format!("it DIVERGED at tick {t}"),
+        let verdict = match (report.diverged, report.checked) {
+            (Some(t), _) => format!("it DIVERGED at tick {t}"),
+            (None, false) => "the game hashes no state, so it couldn't be checked".to_owned(),
+            (None, true) => "every tick matched the recording".to_owned(),
         };
         self.overlay.show_message(&format!(
             "replay {how} after {} of {} ticks: {verdict}",
@@ -925,17 +931,13 @@ impl<'g> Runner<'g> {
     /// F5: hands the recording to the export thread to write.
     fn save_recording(&mut self) {
         let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
-        let mut bytes =
-            Vec::with_capacity(self.recording.input_bytes() + 8 * self.hashes_len() + 256);
+        let ticks = usize::try_from(self.recording.ticks()).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(self.recording.input_bytes() + 8 * ticks + 256);
         self.recording.write(&mut bytes);
         if !self.overlay.write_file("replay", bytes) {
             self.overlay
                 .show_message("a file is still being written: try F5 again");
         }
-    }
-
-    fn hashes_len(&self) -> usize {
-        self.recording.hashes().len()
     }
 
     /// One tick: its input (the player's or the replay's), the game's
@@ -981,7 +983,7 @@ impl<'g> Runner<'g> {
             zone!("hash_state");
             self.hasher.reset();
             self.game.hash_state(&mut self.hasher);
-            self.hashes_nothing |= self.hasher.bytes_written() == 0;
+            self.hashed_any |= self.hasher.bytes_written() != 0;
             self.hasher.finish()
         };
         self.recording.push(&tick, hash);
@@ -990,10 +992,8 @@ impl<'g> Runner<'g> {
             && r.diverged.is_none()
         {
             let at = self.sim_tick;
-            let wanted = usize::try_from(at)
-                .ok()
-                .and_then(|i| r.source.hashes().get(i).copied());
-            if wanted != Some(hash) && !self.hashes_nothing {
+            let wanted = r.source.hash(at);
+            if wanted != Some(hash) {
                 r.diverged = Some(at);
                 let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
                 self.overlay.show_message(&format!(
@@ -1120,6 +1120,13 @@ impl<'g> Runner<'g> {
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
+
+    /// The part of [`elapsed`](Runner::elapsed) spent paused (F9): frames
+    /// whose time the clock never got, so no ticks are owed for it.
+    #[must_use]
+    pub fn paused_time(&self) -> Duration {
+        self.paused_time
+    }
 }
 
 impl FrameHandler for Runner<'_> {
@@ -1177,6 +1184,7 @@ impl FrameHandler for Runner<'_> {
         // Paused: no time passes for the ticks, so `alpha` holds still;
         // F10 runs one (D62).
         let n = if self.paused {
+            self.paused_time += frame.dt;
             let step = u32::from(keys.step);
             self.clock.step(step);
             step
@@ -1187,9 +1195,12 @@ impl FrameHandler for Runner<'_> {
             self.tick(frame.window, &mut requests);
         }
         if self.paused && n == 0 {
-            // Presses while paused would otherwise all land in the first
-            // tick after it; held keys stay held (D62).
-            self.input.end_tick();
+            // Keys pressed or released while paused reach the next tick
+            // that runs, once each, the same for the raw keys and the
+            // actions (D90, R25). Motion and the wheel are dropped: they
+            // would all land in that one tick (D62).
+            self.input.motion = Vec2::ZERO;
+            self.input.wheel = Vec2::ZERO;
         }
         self.update_status();
         counter!("ticks this frame", n);
@@ -1275,8 +1286,15 @@ pub struct RunInfo {
     pub ticks: u64,
     /// Ticks owed but dropped by the per-frame cap (D45).
     pub ticks_dropped: u64,
+    /// Ticks run one at a time while paused (F10), which no time paid for;
+    /// included in `ticks`.
+    pub ticks_stepped: u64,
     /// Real time from the first frame to the last.
     pub elapsed: Duration,
+    /// The part of `elapsed` spent paused (F9). The clock owes
+    /// `(elapsed - paused) × rate` ticks: `ticks - ticks_stepped +
+    /// ticks_dropped`, the whole ones (D90, R20).
+    pub paused: Duration,
 }
 
 /// Opens the window and runs `game` until it quits, the window closes or
@@ -1294,7 +1312,9 @@ pub fn run(config: Config, game: &mut dyn Game) -> Result<RunInfo, PlatformError
         platform,
         ticks: runner.clock.ticks(),
         ticks_dropped: runner.clock.dropped(),
+        ticks_stepped: runner.clock.stepped(),
         elapsed: runner.elapsed,
+        paused: runner.paused_time,
     })
 }
 
@@ -1660,9 +1680,12 @@ mod tests {
                 finished: true,
             }
         );
-        assert_eq!(
-            &runner.recording().hashes()[..rec.hashes().len()],
-            rec.hashes(),
+        assert!(
+            runner
+                .recording()
+                .hashes()
+                .zip(rec.hashes())
+                .all(|(a, b)| a == b),
             "the new recording repeats the old one"
         );
         assert!(runner.recording().ticks() > rec.ticks(), "and carries on");
@@ -1706,6 +1729,70 @@ mod tests {
         assert_eq!(report.diverged, Some(37));
         assert!(report.finished, "it plays on after diverging");
         GLITCH.set(None);
+    }
+
+    /// R5: a game that hashes nothing on some ticks (tick 0, a level
+    /// change) is still checked on the others, and a divergence found
+    /// before such a tick is still reported.
+    #[test]
+    fn ticks_that_hash_nothing_dont_stop_the_checking() {
+        /// Hashes its position except on ticks 0 and 60..70; on replay,
+        /// its tick 80 (or 40) is off by one.
+        struct Patchy {
+            inner: Mover,
+            glitch_at: Option<u64>,
+        }
+        impl Game for Patchy {
+            fn setup_gpu(&mut self, g: &Gpu, f: Formats) {
+                self.inner.setup_gpu(g, f);
+            }
+            fn reset(&mut self, seed: u64) {
+                self.inner.reset(seed);
+            }
+            fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+                self.inner.update(ctx);
+                if ctx.replaying && Some(ctx.tick) == self.glitch_at {
+                    self.inner.pos += 1.0;
+                }
+            }
+            fn hash_state(&self, h: &mut StateHasher) {
+                let t = self.inner.updates - 1;
+                if t != 0 && !(60..70).contains(&t) {
+                    h.write_f32(self.inner.pos);
+                }
+            }
+            fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+                self.inner.render(ctx);
+            }
+        }
+        for (glitch, want) in [(None, None), (Some(80), Some(80)), (Some(40), Some(40))] {
+            let mut game = Patchy {
+                inner: Mover::default(),
+                glitch_at: None,
+            };
+            let mut runner = Runner::new(&config(), &mut game);
+            drive(
+                &mut runner,
+                100,
+                Duration::from_millis(16),
+                &mut InputState::default(),
+            );
+            let rec = runner.recording().clone();
+            assert!(rec.ticks() > 90);
+            drop(runner);
+            game.glitch_at = glitch;
+            let mut runner = Runner::new(&config(), &mut game);
+            runner.play(rec).expect("plays");
+            drive(
+                &mut runner,
+                200,
+                Duration::from_millis(16),
+                &mut InputState::default(),
+            );
+            let report = runner.last_replay().expect("a report");
+            assert!(report.checked && report.finished, "{glitch:?}");
+            assert_eq!(report.diverged, want, "{glitch:?}");
+        }
     }
 
     /// A game that hashes nothing can be replayed but not checked.
@@ -1761,7 +1848,8 @@ mod tests {
     }
 
     /// F9 stops the ticks (and `alpha`); F10 runs exactly one, with the
-    /// held keys; presses while paused are dropped (D62).
+    /// held keys. A key pressed while paused reaches the next tick once,
+    /// as a raw press and as its action's press (D90, R25).
     #[test]
     fn pause_and_step() {
         let mut game = Mover::default();
@@ -1781,6 +1869,7 @@ mod tests {
         input.key_event(Key::F10, true);
         drive(&mut runner, 1, dt, &mut input);
         assert_eq!(runner.clock().ticks(), ticks + 1, "F10: one tick");
+
         input.key_event(Key::F10, false);
         drive(&mut runner, 10, dt, &mut input);
         assert_eq!(runner.clock().ticks(), ticks + 1, "held F10: still one");
@@ -1789,11 +1878,55 @@ mod tests {
         drive(&mut runner, 10, dt, &mut input);
         assert!(!runner.paused() && runner.clock().ticks() > ticks + 1);
         assert_eq!(runner.overlay().status(), "");
+        // R20: the paused frames' time isn't owed ticks; the step is
+        // counted apart. 7 ms × 60/s: 0.42 of a tick a frame.
+        let clock = runner.clock();
+        let owed = (runner.elapsed() - runner.paused_time()).as_nanos() * 60 / 1_000_000_000;
+        assert_eq!(runner.paused_time(), dt * 42, "F9's frame up to F9 again");
+        assert_eq!(clock.stepped(), 1);
+        assert_eq!(
+            u128::from(clock.ticks() - clock.stepped() + clock.dropped()),
+            owed
+        );
         let recorded = runner.recording().ticks();
         assert_eq!(recorded, runner.clock().ticks(), "every tick recorded");
         drop(runner);
-        assert_eq!(game.presses, 0, "the press during the pause was dropped");
+        assert_eq!((game.presses, game.jumps), (1, 1), "exactly once");
         assert!(!game.saw_debug_key);
+    }
+
+    /// R25: a key tapped while paused (pressed and released, never seen by
+    /// a tick) reaches the stepped tick once, raw and as its action; the
+    /// mouse motion made while paused doesn't.
+    #[test]
+    fn a_tap_while_paused_reaches_the_stepped_tick() {
+        let mut game = Mover::default();
+        let mut runner = Runner::new(&config(), &mut game);
+        let mut input = InputState::default();
+        let dt = Duration::from_millis(7);
+        input.key_event(Key::F9, true);
+        drive(&mut runner, 1, dt, &mut input);
+        input.key_event(Key::F9, false);
+        input.key_event(Key::Space, true);
+        input.add_motion(Vec2::new(50.0, 0.0));
+        drive(&mut runner, 3, dt, &mut input);
+        input.key_event(Key::Space, false);
+        drive(&mut runner, 3, dt, &mut input);
+        let ticks = runner.clock().ticks();
+        input.key_event(Key::F10, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert_eq!(runner.clock().ticks(), ticks + 1);
+        let rec = runner.recording().clone();
+        drop(runner);
+        assert_eq!((game.presses, game.jumps), (1, 1));
+        let mut cursor = ReplayCursor::new();
+        let mut last = None;
+        while let Some(t) = cursor.next(&rec) {
+            last = Some(t);
+        }
+        let last = last.expect("ticks were recorded");
+        assert!(last.input.was_pressed(Key::Space) && last.input.was_released(Key::Space));
+        assert_eq!(last.input.motion, Vec2::ZERO, "paused motion is dropped");
     }
 
     /// Ticks get the job pool and the frame arena (D68, D70): a frame's
@@ -1885,9 +2018,9 @@ mod tests {
         let back = Recording::read(&std::fs::read(&path).expect("reads")).expect("parses");
         // F5 was pressed after `recorded` ticks, in a frame that ran one.
         assert!(back.ticks() >= recorded && back.ticks() <= recorded + 1);
-        assert_eq!(
-            back.hashes(),
-            &runner.recording().hashes()[..back.hashes().len()]
+        assert!(
+            back.hashes()
+                .eq(runner.recording().hashes().take(back.hashes().count()))
         );
         let _ = std::fs::remove_dir_all(&dir);
 

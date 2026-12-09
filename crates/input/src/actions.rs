@@ -320,12 +320,22 @@ impl ActionMap {
     ///
     /// An action is **pressed** in the tick it goes from up to down (or is
     /// tapped within the tick), and **released** in the tick it goes from
-    /// down to up. With two keys bound, pressing the second while the first
-    /// is held is not a new press.
+    /// down to up. A held action let go and pressed again within one tick
+    /// (fire mashed at a low frame rate) is both released and pressed. With
+    /// two keys bound, pressing the second while the first is held is not a
+    /// new press, and neither is tapping it.
+    ///
+    /// With one control bound, the action's pressed and released are
+    /// exactly the control's (D90).
     pub fn evaluate(&self, input: &InputState, state: &mut ActionState) {
         let mut down = 0u64;
         let mut pressed = 0u64;
         let mut released = 0u64;
+        // Controls pressed *and* released this tick: a full up/down cycle.
+        let mut cycled = 0u64;
+        // Controls down all tick (down and never pressed: a press would
+        // have needed a release first).
+        let mut held = 0u64;
         let mut axes = [0.0f32; MAX_AXES];
         for b in &self.bindings {
             match *b {
@@ -335,6 +345,8 @@ impl ActionMap {
                     down |= if d { bit } else { 0 };
                     pressed |= if p { bit } else { 0 };
                     released |= if r { bit } else { 0 };
+                    cycled |= if p && r { bit } else { 0 };
+                    held |= if d && !p { bit } else { 0 };
                 }
                 Binding::Axis {
                     negative,
@@ -348,9 +360,13 @@ impl ActionMap {
             }
         }
         let before = state.down.0;
+        // A control that went up and down this tick, while no other held
+        // the action throughout, let the action go and pressed it again
+        // (R1: before, a re-press while held reported neither).
+        let again = cycled & !held;
         state.down = ActionSet(down);
-        state.pressed = ActionSet(!before & (down | pressed));
-        state.released = ActionSet(!down & (before | released));
+        state.pressed = ActionSet((!before & (down | pressed)) | again);
+        state.released = ActionSet((!down & (before | released)) | again);
         for (out, v) in state.axes.iter_mut().zip(axes) {
             *out = v.clamp(-1.0, 1.0);
         }
@@ -501,6 +517,78 @@ mod tests {
         assert!(s.is_down(JUMP) && !s.was_released(JUMP), "W still holds it");
     }
 
+    /// R1: fire held, let go and pressed again inside one tick (mashing at
+    /// a low frame rate, or a frame that runs several ticks) is a release
+    /// and a press, as the raw key says.
+    #[test]
+    fn a_release_and_press_inside_one_tick_is_both() {
+        let m = map();
+        let mut input = InputState::default();
+        let mut s = ActionState::default();
+        input.button_event(MouseButton::Left, true);
+        m.evaluate(&input, &mut s);
+        input.end_tick();
+        input.button_event(MouseButton::Left, false);
+        input.button_event(MouseButton::Left, true);
+        m.evaluate(&input, &mut s);
+        assert!(s.is_down(FIRE) && s.was_pressed(FIRE) && s.was_released(FIRE));
+        // Up, down and up again: pressed and released, ends up.
+        input.end_tick();
+        input.button_event(MouseButton::Left, false);
+        input.button_event(MouseButton::Left, true);
+        input.button_event(MouseButton::Left, false);
+        m.evaluate(&input, &mut s);
+        assert!(!s.is_down(FIRE) && s.was_pressed(FIRE) && s.was_released(FIRE));
+    }
+
+    /// Tapping a second key while the first holds the action is no press.
+    #[test]
+    fn a_tap_on_a_second_key_while_held_is_not_a_press() {
+        let m = map();
+        let mut input = InputState::default();
+        let mut s = ActionState::default();
+        input.key_event(Key::Space, true);
+        m.evaluate(&input, &mut s);
+        input.end_tick();
+        input.key_event(Key::W, true);
+        input.key_event(Key::W, false);
+        input.key_event(Key::W, true);
+        input.key_event(Key::W, false);
+        m.evaluate(&input, &mut s);
+        assert!(s.is_down(JUMP) && !s.was_pressed(JUMP) && !s.was_released(JUMP));
+    }
+
+    /// With one key bound, the action is exactly the key: down, pressed and
+    /// released agree every tick. 300 seeds × 400 ticks of 0–5 events.
+    #[test]
+    fn one_bound_key_agrees_with_the_raw_key() {
+        let mut m = ActionMap::new();
+        m.bind(JUMP, Key::Space).bind(FIRE, MouseButton::Left);
+        for seed in 0..300 {
+            let mut rng = Rng::new(seed);
+            let mut input = InputState::default();
+            let mut s = ActionState::default();
+            for _ in 0..400 {
+                for _ in 0..rng.below(6) {
+                    if rng.chance(0.5) {
+                        input.key_event(Key::Space, rng.chance(0.5));
+                    } else {
+                        input.button_event(MouseButton::Left, rng.chance(0.5));
+                    }
+                }
+                m.evaluate(&input, &mut s);
+                assert_eq!(s.is_down(JUMP), input.is_down(Key::Space), "seed {seed}");
+                assert_eq!(s.was_pressed(JUMP), input.was_pressed(Key::Space));
+                assert_eq!(s.was_released(JUMP), input.was_released(Key::Space));
+                let left = MouseButton::Left;
+                assert_eq!(s.is_down(FIRE), input.is_mouse_down(left), "seed {seed}");
+                assert_eq!(s.was_pressed(FIRE), input.was_mouse_pressed(left));
+                assert_eq!(s.was_released(FIRE), input.was_mouse_released(left));
+                input.end_tick();
+            }
+        }
+    }
+
     #[test]
     fn axes_add_up_and_clamp() {
         let m = map();
@@ -591,10 +679,19 @@ mod tests {
                     let down = input.is_down(k0) || input.is_down(k1);
                     let any_p = input.was_pressed(k0) || input.was_pressed(k1);
                     let any_r = input.was_released(k0) || input.was_released(k1);
+                    let cycled = |k| input.was_pressed(k) && input.was_released(k);
+                    let held = |k| input.is_down(k) && !input.was_pressed(k);
+                    let again = (cycled(k0) || cycled(k1)) && !held(k0) && !held(k1);
                     let act = Action(a as u8);
                     assert_eq!(s.is_down(act), down, "seed {seed}");
-                    assert_eq!(s.was_pressed(act), !was_down[a] && (down || any_p));
-                    assert_eq!(s.was_released(act), !down && (was_down[a] || any_r));
+                    assert_eq!(
+                        s.was_pressed(act),
+                        (!was_down[a] && (down || any_p)) || again
+                    );
+                    assert_eq!(
+                        s.was_released(act),
+                        (!down && (was_down[a] || any_r)) || again
+                    );
                     // A press or release is reported only if it happened.
                     if s.was_pressed(act) {
                         assert!(any_p, "seed {seed}");

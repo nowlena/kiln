@@ -35,7 +35,8 @@
 //!   workers, runs on the caller alone.
 //! - **Waking** (D67): the caller wakes one sleeping worker (1.4 µs on
 //!   Windows, 16 µs under WSL2) and starts at once; each worker that wakes
-//!   wakes two more. Workers spin 10 µs after a job, catching the next one
+//!   claims a chunk, then wakes two more if chunks are left (a late one
+//!   leaves at once, D93). Workers spin 10 µs after a job, catching the next one
 //!   for free, then sleep: longer spins make the OS take cores from the
 //!   game.
 //! - **Borrowing** (D68): closures borrow the caller's data in place, with
@@ -221,6 +222,13 @@ pub struct JobStats {
     pub spin_ns: u64,
     /// Nanoseconds workers spent asleep.
     pub sleep_ns: u64,
+    /// Jobs that had to wait for the last job's late workers to leave
+    /// before starting (D90, P2).
+    pub active_waits: u64,
+    /// Nanoseconds the caller spent in those waits.
+    pub active_wait_ns: u64,
+    /// Times a worker joined a job and found no chunk left.
+    pub empty_joins: u64,
 }
 
 impl JobStats {
@@ -235,6 +243,9 @@ impl JobStats {
             wakes: self.wakes - earlier.wakes,
             spin_ns: self.spin_ns - earlier.spin_ns,
             sleep_ns: self.sleep_ns - earlier.sleep_ns,
+            active_waits: self.active_waits - earlier.active_waits,
+            active_wait_ns: self.active_wait_ns - earlier.active_wait_ns,
+            empty_joins: self.empty_joins - earlier.empty_joins,
         }
     }
 }

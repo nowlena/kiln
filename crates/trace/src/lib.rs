@@ -261,6 +261,8 @@ pub struct FrameStats {
     /// Zones lost because a thread recorded more than its buffer holds
     /// between flushes. Should always be 0.
     pub dropped_zones: u64,
+    /// Counter samples lost the same way. Should always be 0.
+    pub dropped_counters: u64,
 }
 
 /// Frame time statistics over the last 512 frames. Doesn't allocate.

@@ -1,15 +1,18 @@
-//! Mesh data on the CPU: [`Vertex`], [`MeshData`] and the built-in shapes.
+//! Mesh data on the CPU: [`Vertex`], [`MeshData`], the built-in shapes,
+//! and the [`Meshes`] store the game keeps.
 
+use kiln_core::Pool;
 use kiln_math::{Vec2, Vec3, sin_cos};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// A handle to a mesh in a [`MeshRenderer`](crate::MeshRenderer). The type
-/// itself is only a label for [`MeshHandle`].
+/// A mesh in a [`Meshes`] store. The type itself is only a label for
+/// [`MeshHandle`].
 #[derive(Debug)]
 pub struct Mesh {
     _private: (),
 }
 
-/// Refers to a mesh a [`MeshRenderer`](crate::MeshRenderer) holds (D79).
+/// Refers to a mesh in a [`Meshes`] store (D79, D90).
 pub type MeshHandle = kiln_core::Handle<Mesh>;
 
 /// One corner of a mesh, as the GPU reads it: 24 bytes (D76).
@@ -88,9 +91,8 @@ fn encode_normal(n: Vec3) -> [i16; 2] {
 }
 
 /// A mesh being put together on the CPU: corners and the triangles
-/// between them. Hand it to
-/// [`MeshRenderer::add_mesh`](crate::MeshRenderer::add_mesh); after that
-/// the GPU has its own copy and this one can be dropped or reused.
+/// between them. Hand it to a [`Meshes`] store, which keeps it and gives
+/// back its handle; a renderer copies it to the GPU.
 ///
 /// Triangles are three indices into `vertices`, counter-clockwise when
 /// seen from the front (the back isn't drawn).
@@ -290,9 +292,227 @@ impl MeshData {
     }
 }
 
+/// The game's meshes, in plain memory: hands out the [`MeshHandle`]s
+/// instances name (D90).
+///
+/// Like [`Instances`](crate::Instances), it has no GPU inside, so it lives
+/// through a lost GPU. A [`MeshRenderer`](crate::MeshRenderer) copies
+/// each mesh to the GPU the first time it sees the store, and after that
+/// only the meshes that were added, replaced or removed. After a loss, the
+/// new renderer copies every live mesh into its old handle by itself:
+/// handles never change, whatever was removed before (R3: with handles
+/// that came from the renderer, a game that had removed a mesh got
+/// different handles after a loss, and instances drew the wrong mesh).
+///
+/// The price is a copy of each mesh in normal memory beside the GPU's
+/// (24 bytes a vertex, 4 an index). Phase 11's asset store will be able to
+/// reload from disk instead.
+///
+/// ```
+/// use kiln_math::Vec3;
+/// use kiln_render::{Instance, Instances, MeshData, Meshes};
+/// // When the game starts (no GPU needed):
+/// let mut meshes = Meshes::new();
+/// let cube = meshes.add(MeshData::cube());
+/// let mut instances = Instances::new();
+/// instances.add(cube, Instance::new(Vec3::ZERO));
+/// // Each frame: `renderer.prepare(frame, &meshes, &mut instances, &view_proj)`.
+/// ```
+#[derive(Debug)]
+pub struct Meshes {
+    /// Tells stores apart, so a renderer knows when it is given another.
+    id: u64,
+    pool: Pool<MeshData>,
+    /// By slot: the change count when the slot last changed.
+    changed: Vec<u64>,
+    /// Counts every add, replace and remove.
+    changes: u64,
+}
+
+impl Default for Meshes {
+    fn default() -> Meshes {
+        Meshes::new()
+    }
+}
+
+impl Clone for Meshes {
+    /// A copy with an identity of its own: a renderer given it copies it
+    /// whole, as for any other store.
+    fn clone(&self) -> Meshes {
+        Meshes {
+            id: Meshes::next_id(),
+            pool: self.pool.clone(),
+            changed: self.changed.clone(),
+            changes: self.changes,
+        }
+    }
+}
+
+impl Meshes {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Meshes {
+        Meshes {
+            id: Meshes::next_id(),
+            pool: Pool::new(),
+            changed: Vec::new(),
+            changes: 0,
+        }
+    }
+
+    fn next_id() -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Relaxed)
+    }
+
+    fn touch(&mut self, slot: u32) {
+        let slot = slot as usize;
+        if slot >= self.changed.len() {
+            self.changed.resize(slot + 1, 0);
+        }
+        self.changes += 1;
+        self.changed[slot] = self.changes;
+    }
+
+    /// Adds a mesh and returns its handle. Works while the game runs:
+    /// generated terrain goes the same way as a built-in cube (D76); the
+    /// renderer copies it to the GPU at its next `prepare`.
+    ///
+    /// # Panics
+    /// If the indices aren't whole triangles, or name a vertex that
+    /// doesn't exist.
+    pub fn add(&mut self, mesh: MeshData) -> MeshHandle {
+        check(&mesh);
+        let h = self.pool.insert(mesh);
+        self.touch(h.index());
+        h.cast()
+    }
+
+    /// Swaps a mesh's geometry for `mesh`, keeping its handle, so every
+    /// instance of it changes shape. `false` (and nothing changes) if the
+    /// handle is stale.
+    ///
+    /// # Panics
+    /// As [`add`](Meshes::add).
+    pub fn replace(&mut self, handle: MeshHandle, mesh: MeshData) -> bool {
+        check(&mesh);
+        let Some(slot) = self.pool.get_mut(handle.cast()) else {
+            return false;
+        };
+        *slot = mesh;
+        self.touch(handle.index());
+        true
+    }
+
+    /// Removes a mesh and gives its data back. Its instances stop being
+    /// drawn; a later mesh that takes over the slot isn't drawn for them
+    /// either (D79). `None` if the handle was already stale.
+    pub fn remove(&mut self, handle: MeshHandle) -> Option<MeshData> {
+        let data = self.pool.remove(handle.cast())?;
+        self.touch(handle.index());
+        Some(data)
+    }
+
+    /// The mesh, or `None` if the handle is stale.
+    #[must_use]
+    pub fn get(&self, handle: MeshHandle) -> Option<&MeshData> {
+        self.pool.get(handle.cast())
+    }
+
+    /// Whether the handle names a live mesh.
+    #[must_use]
+    pub fn contains(&self, handle: MeshHandle) -> bool {
+        self.pool.contains(handle.cast())
+    }
+
+    /// How many meshes there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pool.is_empty()
+    }
+
+    // What the renderer reads.
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The change count: it moves with every add, replace and remove.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// How many slots exist, live or free.
+    pub(crate) fn slots(&self) -> usize {
+        self.changed.len()
+    }
+
+    /// Slot `slot`'s change count, its mesh and its handle (if live).
+    pub(crate) fn slot(&self, slot: usize) -> (u64, Option<(MeshHandle, &MeshData)>) {
+        #[allow(clippy::cast_possible_truncation, reason = "the pool's u32 slots")]
+        let live = self.pool.handle_at(slot as u32).map(|h| {
+            let data = self.pool.get(h).expect("handle_at gives live handles");
+            (h.cast(), data)
+        });
+        (self.changed[slot], live)
+    }
+}
+
+/// Panics unless the indices are whole triangles of existing vertices.
+fn check(mesh: &MeshData) {
+    let vertex_count = u32::try_from(mesh.vertices.len()).expect("a mesh has under 2^32 vertices");
+    assert!(
+        u32::try_from(mesh.indices.len()).is_ok(),
+        "a mesh has under 2^32 indices"
+    );
+    assert!(
+        mesh.indices.len().is_multiple_of(3),
+        "a mesh's indices come in threes (triangles)"
+    );
+    assert!(
+        mesh.indices.iter().all(|&i| i < vertex_count),
+        "a mesh index names a vertex that doesn't exist"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meshes_hand_out_handles_and_count_changes() {
+        let mut m = Meshes::new();
+        let cube = m.add(MeshData::cube());
+        let sphere = m.add(MeshData::sphere(4, 2));
+        assert_eq!((m.len(), m.slots(), m.changes()), (2, 2, 2));
+        assert_eq!(m.get(cube), Some(&MeshData::cube()));
+        assert!(m.replace(cube, MeshData::plane(1)));
+        assert_eq!(m.slot(0).0, 3);
+        assert_eq!(m.remove(sphere), Some(MeshData::sphere(4, 2)));
+        assert!(m.remove(sphere).is_none() && !m.replace(sphere, MeshData::cube()));
+        assert!(!m.contains(sphere) && m.slot(1).1.is_none());
+        assert_eq!(m.changes(), 4, "stale calls change nothing");
+        let again = m.add(MeshData::cube());
+        assert_eq!(again.index(), sphere.index());
+        assert_ne!(again, sphere);
+        let (changed, live) = m.slot(1);
+        assert_eq!((changed, live.map(|l| l.0)), (5, Some(again)));
+        assert_ne!(m.clone().id(), m.id());
+    }
+
+    #[test]
+    #[should_panic(expected = "come in threes")]
+    fn a_mesh_of_part_triangles_is_refused() {
+        let mut d = MeshData::cube();
+        d.indices.pop();
+        Meshes::new().add(d);
+    }
     use kiln_math::Rng;
 
     /// D76: within a few thousandths of a degree, for any direction.

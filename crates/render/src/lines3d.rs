@@ -149,8 +149,9 @@ struct Globals {
 }
 
 /// Draws [`Lines3d`] through a camera: every segment in one instanced
-/// draw. No depth test yet (Phase 10 adds the depth buffer): later lines
-/// draw over earlier ones.
+/// draw. Depth-tested against the scene when drawn in a scene pass (a
+/// renderer made for a `formats.scene` target); in a screen pass, later
+/// lines draw over earlier ones.
 pub struct LineRenderer {
     shader: ShaderFile,
     pipeline: wgpu::RenderPipeline,

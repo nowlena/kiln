@@ -181,54 +181,60 @@ impl InstanceRun {
 
 /// "No mesh": the slot is empty. A real mesh's generation is never 0.
 pub(crate) const NO_MESH: [u32; 2] = [u32::MAX, 0];
-/// Slots per dirty bit (D84): 256 × 48 bytes = 12 KB, about the smallest
-/// block worth its own copy (D75).
+/// Slots per change mark (D84): 256 × 48 bytes = 12 KB, about the
+/// smallest block worth its own copy (D75).
 pub(crate) const BLOCK: usize = 256;
 
-/// A bit per block of slots.
+/// Per block of slots, the store's epoch when it last changed (D90).
+///
+/// Nothing is ever cleared: each renderer remembers the epoch it last
+/// synced at and sends the blocks changed after it, so several renderers
+/// can draw one store and each sees every change (R4: with marks that
+/// the first renderer cleared, the second missed changes).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BlockBits {
-    words: Vec<u64>,
-    any: bool,
+pub(crate) struct BlockEpochs {
+    epochs: Vec<u64>,
+    /// The newest epoch of any block: nothing to look at if it is old.
+    latest: u64,
 }
 
-impl BlockBits {
+impl BlockEpochs {
     fn reserve(&mut self, slots: usize) {
-        let words = slots.div_ceil(BLOCK).div_ceil(64);
-        if words > self.words.len() {
-            self.words.resize(words, 0);
+        let blocks = slots.div_ceil(BLOCK);
+        if blocks > self.epochs.len() {
+            self.epochs.resize(blocks, 0);
         }
     }
 
     #[inline]
-    fn mark(&mut self, slot: usize) {
-        let block = slot / BLOCK;
-        self.words[block / 64] |= 1 << (block % 64);
-        self.any = true;
+    fn mark(&mut self, slot: usize, epoch: u64) {
+        self.epochs[slot / BLOCK] = epoch;
+        self.latest = epoch;
     }
 
-    fn mark_range(&mut self, slots: std::ops::Range<usize>) {
+    fn mark_range(&mut self, slots: std::ops::Range<usize>, epoch: u64) {
         if slots.is_empty() {
             return;
         }
-        for block in slots.start / BLOCK..=(slots.end - 1) / BLOCK {
-            self.words[block / 64] |= 1 << (block % 64);
-        }
-        self.any = true;
+        self.epochs[slots.start / BLOCK..=(slots.end - 1) / BLOCK].fill(epoch);
+        self.latest = epoch;
     }
 
-    /// Calls `f` with each run of marked blocks, as a range of slots cut
-    /// off at `slots`, then clears the marks.
-    pub(crate) fn drain_runs(&mut self, slots: usize, mut f: impl FnMut(std::ops::Range<usize>)) {
-        if !self.any {
+    /// Calls `f` with each run of blocks changed after epoch `seen`, as a
+    /// range of slots cut off at `slots`.
+    pub(crate) fn runs_since(
+        &self,
+        seen: u64,
+        slots: usize,
+        mut f: impl FnMut(std::ops::Range<usize>),
+    ) {
+        if self.latest <= seen {
             return;
         }
-        self.any = false;
         let blocks = slots.div_ceil(BLOCK);
         let mut run_start: Option<usize> = None;
-        for block in 0..blocks {
-            let marked = self.words[block / 64] & (1 << (block % 64)) != 0;
-            match (marked, run_start) {
+        for (block, &epoch) in self.epochs[..blocks].iter().enumerate() {
+            match (epoch > seen, run_start) {
                 (true, None) => run_start = Some(block),
                 (false, Some(start)) => {
                     f(start * BLOCK..block * BLOCK);
@@ -240,7 +246,6 @@ impl BlockBits {
         if let Some(start) = run_start {
             f(start * BLOCK..slots);
         }
-        self.words.fill(0);
     }
 }
 
@@ -277,7 +282,9 @@ impl SlotBits {
 /// Plain memory, owned by the game: no GPU inside, so it lives through a
 /// lost GPU (D83). The renderer keeps a copy on the GPU and, each frame,
 /// sends only the blocks that changed since the last (D74, D84):
-/// instances that never move cost nothing.
+/// instances that never move cost nothing. Several renderers may draw
+/// the same store (shadow views, split screen): each sends what changed
+/// since *its* last frame (D90).
 ///
 /// Two ways in:
 /// - one by one: [`add`](Instances::add), [`set`](Instances::set),
@@ -316,14 +323,16 @@ pub struct Instances {
     /// By slot: it belongs to a run, so only `remove_run` may free it
     /// (`run_mut` hands the whole run out to be overwritten).
     in_run: SlotBits,
-    dirty_records: BlockBits,
-    dirty_meshes: BlockBits,
+    /// Changes are stamped with this; a renderer's sync moves it on.
+    epoch: u64,
+    changed_records: BlockEpochs,
+    changed_meshes: BlockEpochs,
     /// By mesh slot: how many instances name it, whatever the generation
     /// of their handle. The renderer sizes each mesh's region of the
     /// visible list by this: never too small.
     per_mesh: Vec<u32>,
-    /// `per_mesh` changed since the renderer last looked.
-    counts_changed: bool,
+    /// The epoch `per_mesh` last changed in.
+    counts_epoch: u64,
 }
 
 impl Default for Instances {
@@ -342,10 +351,11 @@ impl Clone for Instances {
             records: self.records.clone(),
             meshes: self.meshes.clone(),
             in_run: self.in_run.clone(),
-            dirty_records: self.dirty_records.clone(),
-            dirty_meshes: self.dirty_meshes.clone(),
+            epoch: self.epoch,
+            changed_records: self.changed_records.clone(),
+            changed_meshes: self.changed_meshes.clone(),
             per_mesh: self.per_mesh.clone(),
-            counts_changed: self.counts_changed,
+            counts_epoch: self.counts_epoch,
         }
     }
 }
@@ -367,13 +377,14 @@ impl Instances {
             records: Vec::with_capacity(n),
             meshes: Vec::with_capacity(n),
             in_run: SlotBits::default(),
-            dirty_records: BlockBits::default(),
-            dirty_meshes: BlockBits::default(),
+            epoch: 1,
+            changed_records: BlockEpochs::default(),
+            changed_meshes: BlockEpochs::default(),
             per_mesh: Vec::with_capacity(64),
-            counts_changed: false,
+            counts_epoch: 0,
         };
-        s.dirty_records.reserve(n);
-        s.dirty_meshes.reserve(n);
+        s.changed_records.reserve(n);
+        s.changed_meshes.reserve(n);
         s.in_run.reserve(n);
         s
     }
@@ -408,12 +419,12 @@ impl Instances {
             self.per_mesh.resize(slot + 1, 0);
         }
         self.per_mesh[slot] += by;
-        self.counts_changed = true;
+        self.counts_epoch = self.epoch;
     }
 
     fn uncount_mesh(&mut self, mesh: [u32; 2]) {
         self.per_mesh[mesh[0] as usize] -= 1;
-        self.counts_changed = true;
+        self.counts_epoch = self.epoch;
     }
 
     /// Makes room in the per-slot arrays for a slot the pool just made or
@@ -423,15 +434,15 @@ impl Instances {
         if slot == self.records.len() {
             self.records.push(instance);
             self.meshes.push(entry);
-            self.dirty_records.reserve(slot + 1);
-            self.dirty_meshes.reserve(slot + 1);
+            self.changed_records.reserve(slot + 1);
+            self.changed_meshes.reserve(slot + 1);
             self.in_run.reserve(slot + 1);
         } else {
             self.records[slot] = instance;
             self.meshes[slot] = entry;
         }
-        self.dirty_records.mark(slot);
-        self.dirty_meshes.mark(slot);
+        self.changed_records.mark(slot, self.epoch);
+        self.changed_meshes.mark(slot, self.epoch);
     }
 
     /// Adds an instance of `mesh`. Reuses a removed instance's slot if
@@ -494,7 +505,7 @@ impl Instances {
         self.pool.remove(handle.cast());
         let slot = handle.index() as usize;
         let mesh = std::mem::replace(&mut self.meshes[slot], NO_MESH);
-        self.dirty_meshes.mark(slot);
+        self.changed_meshes.mark(slot, self.epoch);
         self.uncount_mesh(mesh);
     }
 
@@ -526,9 +537,10 @@ impl Instances {
         self.pool.clear();
         self.meshes.fill(NO_MESH);
         self.in_run.0.fill(0);
-        self.dirty_meshes.mark_range(0..self.meshes.len());
+        self.changed_meshes
+            .mark_range(0..self.meshes.len(), self.epoch);
         self.per_mesh.fill(0);
-        self.counts_changed = true;
+        self.counts_epoch = self.epoch;
     }
 
     /// The instance, or `None` if the handle is stale.
@@ -547,7 +559,7 @@ impl Instances {
         }
         let slot = handle.index() as usize;
         self.records[slot] = instance;
-        self.dirty_records.mark(slot);
+        self.changed_records.mark(slot, self.epoch);
         true
     }
 
@@ -558,7 +570,7 @@ impl Instances {
         }
         let slot = handle.index() as usize;
         let old = std::mem::replace(&mut self.meshes[slot], [mesh.index(), mesh.generation()]);
-        self.dirty_meshes.mark(slot);
+        self.changed_meshes.mark(slot, self.epoch);
         self.uncount_mesh(old);
         self.count_mesh(mesh, 1);
         true
@@ -580,7 +592,7 @@ impl Instances {
         );
         let first = run.first.index() as usize;
         let slots = first..first + run.len as usize;
-        self.dirty_records.mark_range(slots.clone());
+        self.changed_records.mark_range(slots.clone(), self.epoch);
         &mut self.records[slots]
     }
 
@@ -621,26 +633,29 @@ impl Instances {
         &self.per_mesh
     }
 
-    /// Whether the per-mesh counts changed since the last call.
-    pub(crate) fn take_counts_changed(&mut self) -> bool {
-        std::mem::take(&mut self.counts_changed)
+    /// A renderer starts a sync: returns the epoch every change so far
+    /// is stamped with (at most), and moves on to the next, so changes
+    /// made after this are newer. The renderer sends what changed after
+    /// the epoch its previous sync returned.
+    pub(crate) fn begin_sync(&mut self) -> u64 {
+        let now = self.epoch;
+        self.epoch += 1;
+        now
     }
 
-    /// The records and mesh slots, by slot, and each one's dirty blocks.
-    pub(crate) fn sync_parts(
-        &mut self,
-    ) -> (&[Instance], &mut BlockBits, &[[u32; 2]], &mut BlockBits) {
+    /// Whether the per-mesh counts changed after epoch `seen`.
+    pub(crate) fn counts_changed_since(&self, seen: u64) -> bool {
+        self.counts_epoch > seen
+    }
+
+    /// The records and mesh slots, by slot, and each one's change epochs.
+    pub(crate) fn sync_parts(&self) -> (&[Instance], &BlockEpochs, &[[u32; 2]], &BlockEpochs) {
         (
             &self.records,
-            &mut self.dirty_records,
+            &self.changed_records,
             &self.meshes,
-            &mut self.dirty_meshes,
+            &self.changed_meshes,
         )
-    }
-
-    #[cfg(test)]
-    fn dirty(&mut self) -> (&mut BlockBits, &mut BlockBits) {
-        (&mut self.dirty_records, &mut self.dirty_meshes)
     }
 }
 
@@ -652,9 +667,9 @@ mod tests {
         Handle::from_bits((1 << 32) | u64::from(index)).unwrap()
     }
 
-    fn runs(bits: &mut BlockBits, slots: usize) -> Vec<std::ops::Range<usize>> {
+    fn runs(bits: &BlockEpochs, seen: u64, slots: usize) -> Vec<std::ops::Range<usize>> {
         let mut v = Vec::new();
-        bits.drain_runs(slots, |r| v.push(r));
+        bits.runs_since(seen, slots, |r| v.push(r));
         v
     }
 
@@ -761,16 +776,20 @@ mod tests {
     }
 
     /// D84: changes are tracked per 256-slot block and handed to the
-    /// renderer as merged runs.
+    /// renderer as merged runs: the blocks changed since its last sync.
     #[test]
     fn changes_are_tracked_by_block() {
         let mut s = Instances::new();
         let run = s.add_run(mesh(0), 1000);
-        assert!(s.take_counts_changed() && !s.take_counts_changed());
-        let (records, meshes) = s.dirty();
-        assert_eq!(runs(records, 1000), vec![0..1000]);
-        assert_eq!(runs(meshes, 1000), vec![0..1000]);
-        assert!(runs(records, 1000).is_empty(), "drained");
+        let seen = 0;
+        assert!(s.counts_changed_since(seen));
+        let (_, records, _, meshes) = s.sync_parts();
+        assert_eq!(runs(records, seen, 1000), vec![0..1000]);
+        assert_eq!(runs(meshes, seen, 1000), vec![0..1000]);
+        let seen = s.begin_sync();
+        let (_, records, _, _) = s.sync_parts();
+        assert!(runs(records, seen, 1000).is_empty(), "synced");
+        assert!(!s.counts_changed_since(seen));
 
         // One instance: its block.
         let h = s.handle_in_run(run, 300).unwrap();
@@ -780,26 +799,61 @@ mod tests {
         s.set(h, Instance::default());
         let h = s.handle_in_run(run, 0).unwrap();
         s.set(h, Instance::default());
-        let (records, meshes) = s.dirty();
-        assert_eq!(runs(records, 1000), [0..512, 768..1000]);
-        assert!(runs(meshes, 1000).is_empty(), "no mesh changed");
+        let (_, records, _, meshes) = s.sync_parts();
+        assert_eq!(runs(records, seen, 1000), [0..512, 768..1000]);
+        assert!(runs(meshes, seen, 1000).is_empty(), "no mesh changed");
+        s.begin_sync();
 
         // A removal changes only the mesh table.
         let lone = s.add(mesh(0), Instance::default());
         assert_eq!(lone.index(), 1000);
-        let (records, meshes) = s.dirty();
-        let _ = (runs(records, 1001), runs(meshes, 1001));
+        let seen = s.begin_sync();
         s.remove(lone);
-        assert!(s.take_counts_changed());
-        let (records, meshes) = s.dirty();
-        assert!(runs(records, 1001).is_empty());
-        assert_eq!(runs(meshes, 1001), vec![768..1001]);
+        assert!(s.counts_changed_since(seen));
+        let (_, records, _, meshes) = s.sync_parts();
+        assert!(runs(records, seen, 1001).is_empty());
+        assert_eq!(runs(meshes, seen, 1001), vec![768..1001]);
+        let seen = s.begin_sync();
 
         // Rewriting the run marks all of it: whole blocks, so the slot
         // after it (in its last block) goes too.
         let _ = s.run_mut(run);
-        let (records, _) = s.dirty();
-        assert_eq!(runs(records, 1001), vec![0..1001]);
+        let (_, records, _, _) = s.sync_parts();
+        assert_eq!(runs(records, seen, 1001), vec![0..1001]);
+    }
+
+    /// R4: two renderers syncing one store at different times each get
+    /// every change made since their own last sync.
+    #[test]
+    fn two_renderers_each_see_every_change() {
+        let mut s = Instances::new();
+        let run = s.add_run(mesh(0), 2000);
+        let mut a = s.begin_sync();
+        let mut b = s.begin_sync();
+        let set = |s: &mut Instances, i: usize| {
+            let h = s.handle_in_run(run, i).unwrap();
+            s.set(h, Instance::default());
+        };
+        set(&mut s, 10);
+        let (_, records, _, _) = s.sync_parts();
+        assert_eq!(runs(records, a, 2000), vec![0..256]);
+        a = s.begin_sync();
+        set(&mut s, 1500);
+        let (_, records, _, _) = s.sync_parts();
+        assert_eq!(runs(records, a, 2000), vec![1280..1536]);
+        assert_eq!(
+            runs(records, b, 2000),
+            vec![0..256, 1280..1536],
+            "B missed nothing"
+        );
+        b = s.begin_sync();
+        let (_, records, _, _) = s.sync_parts();
+        assert!(runs(records, b, 2000).is_empty());
+        assert_eq!(
+            runs(records, a, 2000),
+            vec![1280..1536],
+            "A's view is unchanged"
+        );
     }
 
     #[test]

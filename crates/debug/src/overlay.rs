@@ -286,8 +286,19 @@ impl Overlay {
 
     /// Shows or hides the panels.
     pub fn set_visible(&mut self, visible: bool) {
+        if visible && !self.visible {
+            self.restart_flame();
+        }
         self.visible = visible;
         self.panel_dirty = true;
+    }
+
+    /// The flame chart starts over from the next frame: the slowest frame
+    /// seen before it stopped looking is old news (R18).
+    fn restart_flame(&mut self) {
+        self.candidate.clear();
+        self.candidate_ns = 0;
+        self.flame_age = FLAME_EVERY;
     }
 
     /// F1: shows or hides the panels.
@@ -305,6 +316,9 @@ impl Overlay {
     /// on again (puffin's pause, D52).
     pub fn toggle_freeze(&mut self) {
         self.frozen = !self.frozen;
+        if !self.frozen {
+            self.restart_flame();
+        }
         self.panel_dirty = true;
     }
 
@@ -1128,6 +1142,25 @@ mod tests {
         o.set_budget(Some(Duration::from_millis(10)));
         o.record(&info);
         assert!((o.budget_ms() - 10.0).abs() < 1e-3);
+    }
+
+    /// R18: after F2 unfreezes (or F1 shows the panels again) the flame
+    /// chart's next frame is a fresh one, not a slow frame from before.
+    #[test]
+    fn the_flame_chart_starts_over_after_a_freeze() {
+        let mut o = Overlay::new(true, "");
+        o.candidate_ns = 99_000_000; // a slow frame from before the freeze
+        o.flame_age = 0.5;
+        o.toggle_freeze();
+        o.toggle_freeze();
+        assert_eq!(o.candidate_ns, 0, "not the old slow frame");
+        // The next recorded frame is swapped in at once.
+        assert!(o.flame_age >= FLAME_EVERY);
+
+        o.candidate_ns = 99_000_000;
+        o.set_visible(false);
+        o.set_visible(true);
+        assert_eq!(o.candidate_ns, 0);
     }
 
     #[test]

@@ -101,17 +101,22 @@ impl Gpu {
     /// benchmarks).
     ///
     /// If no hardware GPU is found it accepts a software one (llvmpipe on
-    /// Linux, WARP on Windows), so tests run on machines without a GPU.
+    /// Linux, WARP on Windows), so tests run on machines without a GPU;
+    /// but not when `WGPU_ADAPTER_NAME` names one that isn't there (a typo
+    /// would otherwise benchmark the software GPU without a word, R8).
     ///
     /// # Errors
-    /// [`RenderError::NoGpu`] if there is no usable GPU at all, or
-    /// [`RenderError::Device`] if it can't be opened.
+    /// [`RenderError::NoGpu`] if there is no usable GPU at all or none
+    /// matches `WGPU_ADAPTER_NAME`, or [`RenderError::Device`] if it can't
+    /// be opened.
     pub fn headless() -> Result<Gpu, RenderError> {
         let _scope = kiln_alloc::enter(Scope::Renderer);
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let named = std::env::var_os("WGPU_ADAPTER_NAME");
         let adapter = match choose_adapter(&instance, None) {
             Ok(a) => a,
+            Err(e) if !software_fallback_allowed(named.as_deref()) => return Err(e),
             // No hardware GPU: try the software fallback.
             Err(_) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 force_fallback_adapter: true,
@@ -266,6 +271,12 @@ fn uncaptured_error(e: &wgpu::Error) {
 
 /// `WGPU_ADAPTER_NAME` if set, otherwise wgpu's choice, preferring a fast
 /// GPU unless `WGPU_POWER_PREF` says otherwise.
+/// Whether [`Gpu::headless`] may fall back to a software GPU: only when
+/// no adapter was asked for by name (D90, R8).
+fn software_fallback_allowed(adapter_name: Option<&std::ffi::OsStr>) -> bool {
+    adapter_name.is_none()
+}
+
 fn choose_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -351,6 +362,13 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R8: a named adapter that isn't there is an error, not llvmpipe.
+    #[test]
+    fn only_an_unnamed_gpu_falls_back_to_software() {
+        assert!(software_fallback_allowed(None));
+        assert!(!software_fallback_allowed(Some("RTX 9999".as_ref())));
+    }
 
     /// A GPU of the test's own (these tests break it on purpose), or `None`
     /// on a machine with none.

@@ -27,6 +27,8 @@ pub(crate) struct Local {
     pub thread: u16,
     /// Zones lost because the buffer was full (a sign flushes are too rare).
     pub dropped: u64,
+    /// Counter samples lost the same way (R19).
+    pub dropped_counters: u64,
 }
 
 thread_local! {
@@ -37,6 +39,7 @@ thread_local! {
             depth: 0,
             thread: 0,
             dropped: 0,
+            dropped_counters: 0,
         })
     };
 }
@@ -92,13 +95,18 @@ impl Local {
         }
         if self.counters.len() < self.counters.capacity() {
             self.counters.push(e);
+        } else {
+            self.dropped_counters += 1;
         }
     }
 
     /// Hands this thread's batch to the collector.
     pub(crate) fn flush(&mut self) {
         if self.thread != 0
-            && (!self.zones.is_empty() || !self.counters.is_empty() || self.dropped > 0)
+            && (!self.zones.is_empty()
+                || !self.counters.is_empty()
+                || self.dropped > 0
+                || self.dropped_counters > 0)
         {
             collector().absorb(self);
         }

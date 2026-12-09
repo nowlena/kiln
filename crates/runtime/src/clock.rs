@@ -21,6 +21,7 @@ pub struct FixedClock {
     leftover: u64,
     ticks: u64,
     dropped: u64,
+    stepped: u64,
 }
 
 impl FixedClock {
@@ -42,6 +43,7 @@ impl FixedClock {
             leftover: 0,
             ticks: 0,
             dropped: 0,
+            stepped: 0,
         }
     }
 
@@ -62,6 +64,7 @@ impl FixedClock {
     /// while paused (D62). The leftover time, and so `alpha`, stays.
     pub fn step(&mut self, n: u32) {
         self.ticks += u64::from(n);
+        self.stepped += u64::from(n);
     }
 
     /// How far real time has got into the next tick, from 0 (just at the
@@ -101,6 +104,15 @@ impl FixedClock {
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Ticks run by [`step`](FixedClock::step), with no time owed for
+    /// them; included in [`ticks`](FixedClock::ticks). Time accounts for
+    /// the rest: `ticks - stepped + dropped` is the whole number of ticks
+    /// the [`advance`](FixedClock::advance)d time owes.
+    #[must_use]
+    pub fn stepped(&self) -> u64 {
+        self.stepped
     }
 }
 

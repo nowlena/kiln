@@ -20,7 +20,7 @@ use kiln_alloc::{CountingAlloc, Scope};
 use kiln_math::{Color, LinearRgba, Mat4, Quat, Rng, Vec3};
 use kiln_render::{
     FrameEncoder, Gpu, GpuTimer, Instance, InstanceRun, Instances, MeshData, MeshHandle,
-    MeshRenderer, Offscreen, SceneTargets,
+    MeshRenderer, Meshes, Offscreen, SceneTargets,
 };
 use std::time::Instant;
 
@@ -48,6 +48,7 @@ enum Change {
 struct World {
     scene: SceneTargets,
     meshes: MeshRenderer,
+    store: Meshes,
     instances: Instances,
     run: InstanceRun,
 }
@@ -75,9 +76,8 @@ fn world(gpu: &Gpu, target: &Offscreen, msaa: bool, shapes: usize, fallback: boo
     if fallback {
         meshes.draw_batch_by_batch();
     }
-    let handles: Vec<MeshHandle> = (0..shapes)
-        .map(|_| meshes.add_mesh(gpu, &MeshData::cube()))
-        .collect();
+    let mut store = Meshes::new();
+    let handles: Vec<MeshHandle> = (0..shapes).map(|_| store.add(MeshData::cube())).collect();
     let mut instances = Instances::with_capacity(N);
     let run = instances.add_run(handles[0], N);
     let mut r = Rng::new(74);
@@ -91,6 +91,7 @@ fn world(gpu: &Gpu, target: &Offscreen, msaa: bool, shapes: usize, fallback: boo
     World {
         scene,
         meshes,
+        store,
         instances,
         run,
     }
@@ -123,6 +124,7 @@ fn measure(
     let World {
         scene,
         meshes,
+        store,
         instances,
         run,
     } = world;
@@ -157,7 +159,7 @@ fn measure(
         #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         let mut frame = FrameEncoder::new(gpu, Some(timer));
-        meshes.prepare(&mut frame, instances, view_proj);
+        meshes.prepare(&mut frame, store, instances, view_proj);
         if draw {
             {
                 let mut pass = frame.pass(scene.target(), Some(LinearRgba::BLACK), "scene");

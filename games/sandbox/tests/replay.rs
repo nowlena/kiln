@@ -123,7 +123,7 @@ fn replay(
         assert!(i < 100_000, "the replay never ended");
     }
     let report = runner.last_replay().expect("a report");
-    let hashes = runner.recording().hashes().to_vec();
+    let hashes = runner.recording().hashes().collect::<Vec<_>>();
     drop(runner);
     (hashes, report, *game.camera())
 }
@@ -143,7 +143,10 @@ fn the_recorded_flight_replays_bit_identically() {
             report.diverged, rec.header.kiln_version, rec.header.build_id
         );
         assert!(report.checked && report.finished, "run {run}: {report:?}");
-        assert_eq!(&hashes[..rec.hashes().len()], rec.hashes());
+        assert!(
+            rec.hashes()
+                .eq(hashes[..rec.hashes().count()].iter().copied())
+        );
         // It really went somewhere: not still at the start.
         let start = Sandbox::new().camera().position;
         assert!((camera.position - start).length() > 10.0, "{camera:?}");
@@ -164,7 +167,10 @@ fn the_flight_replays_the_same_on_any_thread_count() {
             workers + 1,
             report.diverged
         );
-        assert_eq!(&hashes[..rec.hashes().len()], rec.hashes());
+        assert!(
+            rec.hashes()
+                .eq(hashes[..rec.hashes().count()].iter().copied())
+        );
     }
 }
 
@@ -181,7 +187,7 @@ fn recording_the_script_again_gives_the_same_hashes() {
     run_script(&mut runner);
     let fresh = runner.recording();
     assert_eq!(fresh.ticks(), rec.ticks());
-    if let Some(t) = (0..fresh.hashes().len()).find(|&t| fresh.hashes()[t] != rec.hashes()[t]) {
+    if let Some(t) = (0..fresh.ticks()).find(|&t| fresh.hash(t) != rec.hash(t)) {
         panic!("tick {t} differs from the recording: see this file's docs");
     }
 }

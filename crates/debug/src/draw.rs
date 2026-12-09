@@ -11,6 +11,12 @@
 //! shows them, and a frame that runs three ticks shows only the last one's.
 //! Shapes queued anywhere else (in `render`) last one frame.
 //!
+//! Another thread's shapes follow the main thread: queued while the main
+//! thread is inside a tick (a job pool's worker running the tick's jobs),
+//! they are that tick's and last until the next one, whenever the worker
+//! hands them over (D90, R7: they used to show for one frame only, as
+//! workers hand over when going idle, usually after the tick ended).
+//!
 //! Without the `enabled` feature every function here is empty and
 //! `#[inline]`, so the calls compile to nothing.
 
@@ -192,15 +198,37 @@ pub struct DrawStats {
 mod queue {
     use super::Shapes;
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{
+        AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
+    };
     use std::sync::{Mutex, PoisonError};
 
     /// Shapes dropped because a queue was full.
     pub(super) static DROPPED: AtomicU64 = AtomicU64::new(0);
     /// Batches other threads handed over ([`super::flush_thread`]).
-    static INBOX: Mutex<Option<Shapes>> = Mutex::new(None);
+    static INBOX: Mutex<Option<Inbox>> = Mutex::new(None);
     /// Something is in the inbox: saves taking the lock when not.
     static INBOX_FULL: AtomicBool = AtomicBool::new(false);
+    /// The main thread is inside a tick: other threads' shapes are tick
+    /// shapes.
+    static IN_TICK: AtomicBool = AtomicBool::new(false);
+    /// Ticks started so far: stamps other threads' tick shapes.
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    pub(super) struct Inbox {
+        /// Tick shapes, all from tick `tick_stamp`.
+        tick: Shapes,
+        tick_stamp: u64,
+        frame: Shapes,
+    }
+
+    /// [`Queue::mode`]: another thread.
+    pub(super) const OTHER: u8 = 0;
+    /// The main thread, outside a tick.
+    pub(super) const MAIN: u8 = 1;
+    /// The main thread, inside a tick.
+    pub(super) const MAIN_IN_TICK: u8 = 2;
 
     #[derive(Default)]
     pub(super) struct Queue {
@@ -208,7 +236,13 @@ mod queue {
         pub tick: Shapes,
         /// Shapes from outside ticks; drawn once, then cleared.
         pub frame: Shapes,
-        pub in_tick: bool,
+        /// Which batch the next shape goes into: [`OTHER`] for a thread
+        /// that isn't the main one (until it runs a tick), [`MAIN`] or
+        /// [`MAIN_IN_TICK`] for the main thread. One byte, one compare
+        /// per shape.
+        pub mode: u8,
+        /// Another thread's: the tick its `tick` batch belongs to.
+        pub tick_stamp: u64,
     }
 
     thread_local! {
@@ -217,45 +251,104 @@ mod queue {
 
     /// Runs `f` on this thread's queue. Does nothing while the thread is
     /// being torn down.
+    #[inline(always)]
     pub(super) fn with_queue(f: impl FnOnce(&mut Queue)) {
         let _ = QUEUE.try_with(|q| f(&mut q.borrow_mut()));
     }
 
     /// Runs `f` on the batch the next shape goes into.
-    #[inline]
+    #[inline(always)]
     pub(super) fn with_current(f: impl FnOnce(&mut Shapes)) {
-        with_queue(|q| f(if q.in_tick { &mut q.tick } else { &mut q.frame }));
+        with_queue(|q| {
+            // One call of `f`, so its shape code is inlined once.
+            let tick = match q.mode {
+                MAIN_IN_TICK => true,
+                MAIN => false,
+                _ => other_thread_in_tick(q),
+            };
+            let batch = if tick { &mut q.tick } else { &mut q.frame };
+            f(batch);
+        });
     }
 
-    /// Moves `from` into the inbox.
-    pub(super) fn hand_over(from: &mut Shapes) {
-        if from.is_empty() {
+    /// Whether another thread's next shape is a tick shape: the main
+    /// thread is inside a tick. Starts the thread's tick batch over when
+    /// the tick is a new one: only the latest tick's shapes are kept (a
+    /// frame that runs two ticks shows the second's).
+    #[cold]
+    #[inline(never)]
+    fn other_thread_in_tick(q: &mut Queue) -> bool {
+        if !IN_TICK.load(Acquire) {
+            return false;
+        }
+        let tick = TICKS.load(Acquire);
+        if q.tick_stamp != tick {
+            q.tick.clear();
+            q.tick_stamp = tick;
+        }
+        true
+    }
+
+    /// The main thread starts a tick.
+    pub(super) fn begin_tick(q: &mut Queue) {
+        q.mode = MAIN_IN_TICK;
+        q.tick.clear();
+        TICKS.fetch_add(1, Release);
+        IN_TICK.store(true, Release);
+    }
+
+    /// The main thread ends its tick.
+    pub(super) fn end_tick(q: &mut Queue) {
+        q.mode = MAIN;
+        IN_TICK.store(false, Release);
+    }
+
+    /// Moves another thread's batches into the inbox.
+    pub(super) fn hand_over(q: &mut Queue) {
+        if q.tick.is_empty() && q.frame.is_empty() {
             return;
         }
         let mut inbox = INBOX.lock().unwrap_or_else(PoisonError::into_inner);
-        inbox.get_or_insert_with(Shapes::default).extend_from(from);
-        INBOX_FULL.store(true, Relaxed);
-        from.clear();
+        let inbox = inbox.get_or_insert_with(Inbox::default);
+        if !q.tick.is_empty() {
+            if q.tick_stamp > inbox.tick_stamp {
+                // A newer tick: what the inbox holds is stale.
+                inbox.tick.clear();
+                inbox.tick_stamp = q.tick_stamp;
+            }
+            if q.tick_stamp == inbox.tick_stamp {
+                inbox.tick.extend_from(&q.tick);
+            }
+            q.tick.clear();
+        }
+        inbox.frame.extend_from(&q.frame);
+        q.frame.clear();
+        INBOX_FULL.store(true, Release);
     }
 
     /// Reserves the inbox's memory.
     pub(super) fn reserve_inbox() {
-        INBOX
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(Shapes::default)
-            .reserve();
+        let mut inbox = INBOX.lock().unwrap_or_else(PoisonError::into_inner);
+        let inbox = inbox.get_or_insert_with(Inbox::default);
+        inbox.tick.reserve();
+        inbox.frame.reserve();
     }
 
-    /// Moves the inbox's shapes into `to`.
-    pub(super) fn take_inbox(to: &mut Shapes) {
-        if !INBOX_FULL.swap(false, Relaxed) {
+    /// The main thread takes in what other threads handed over: tick
+    /// shapes of the latest tick join its tick batch (older ones are
+    /// dropped), frame shapes its frame batch.
+    pub(super) fn take_inbox(q: &mut Queue) {
+        if !INBOX_FULL.swap(false, Acquire) {
             return;
         }
         let mut inbox = INBOX.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = inbox.as_mut() {
-            to.extend_from(i);
-            i.clear();
+            if i.tick_stamp == TICKS.load(Relaxed) {
+                q.tick.extend_from(&i.tick);
+            }
+            i.tick.clear();
+            q.frame.extend_from(&i.frame);
+            i.frame.clear();
         }
     }
 }
@@ -265,15 +358,20 @@ mod queue {
 pub(crate) fn with_main(f: impl FnOnce(&Shapes, &Shapes)) {
     #[cfg(feature = "enabled")]
     queue::with_queue(|q| {
-        queue::take_inbox(&mut q.frame);
+        queue::take_inbox(q);
         f(&q.tick, &q.frame);
     });
 }
 
-/// Ends the frame on the main thread: this frame's shapes are gone.
+/// Ends the frame on the main thread: this frame's shapes are gone,
+/// including any other thread handed over, so a frame that draws nothing
+/// (minimized) lets nothing pile up (R16).
 pub(crate) fn end_frame() {
     #[cfg(feature = "enabled")]
-    queue::with_queue(|q| q.frame.clear());
+    queue::with_queue(|q| {
+        queue::take_inbox(q);
+        q.frame.clear();
+    });
 }
 
 /// Reserves the calling thread's debug-draw queue now (about 0.5 MB), so
@@ -293,6 +391,7 @@ pub fn reserve_main_thread() {
     #[cfg(feature = "enabled")]
     {
         queue::with_queue(|q| {
+            q.mode = queue::MAIN;
             q.tick.reserve();
             q.frame.reserve();
         });
@@ -306,39 +405,34 @@ pub fn reserve_main_thread() {
 #[inline]
 pub fn begin_tick() {
     #[cfg(feature = "enabled")]
-    queue::with_queue(|q| {
-        q.tick.clear();
-        q.in_tick = true;
-    });
+    queue::with_queue(queue::begin_tick);
 }
 
-/// Ends the tick [`begin_tick`] started. Shapes other threads handed over
-/// during the tick join it.
+/// Ends the tick [`begin_tick`] started. Shapes other threads queued
+/// during the tick join it, whether handed over yet or later.
 #[inline]
 pub fn end_tick() {
     #[cfg(feature = "enabled")]
     queue::with_queue(|q| {
-        q.in_tick = false;
-        queue::take_inbox(&mut q.tick);
+        queue::end_tick(q);
+        queue::take_inbox(q);
     });
 }
 
 /// Hands the calling thread's queued shapes to the main thread, under one
 /// lock. A thread of the game's own calls it when its work for the tick or
 /// frame is done; the job pool's workers call it when they go idle (the
-/// runtime passes it as `JobsConfig::on_idle`, D71). Shapes handed over
-/// during a tick last as tick shapes; shapes handed over after the tick
-/// ended join the next frame's. The main thread never needs it.
+/// runtime passes it as `JobsConfig::on_idle`, D71). Shapes queued while
+/// the main thread was in a tick last as that tick's shapes (until the
+/// next tick), even when handed over after it ended; others join the next
+/// frame. The main thread never needs it.
 pub fn flush_thread() {
     #[cfg(feature = "enabled")]
-    queue::with_queue(|q| {
-        queue::hand_over(&mut q.tick);
-        queue::hand_over(&mut q.frame);
-    });
+    queue::with_queue(queue::hand_over);
 }
 
 /// What the calling thread's queues hold now (the main thread's: what the
-/// overlay will draw).
+/// overlay will draw, including what other threads handed over, R17).
 #[must_use]
 pub fn stats() -> DrawStats {
     #[cfg(feature = "enabled")]
@@ -348,6 +442,9 @@ pub fn stats() -> DrawStats {
             ..DrawStats::default()
         };
         queue::with_queue(|q| {
+            if q.mode != queue::OTHER {
+                queue::take_inbox(q);
+            }
             for b in [&q.tick, &q.frame] {
                 s.lines += b.lines.len();
                 s.shapes += b.canvas.len();
@@ -590,6 +687,77 @@ mod tests {
         assert_eq!(counts(), (5, 0, 1));
         frame_done();
         assert_eq!(counts(), (5, 0, 1), "tick shapes outlive the frame");
+    }
+
+    /// R7: a worker's shapes from a tick last until the next tick, even
+    /// handed over after the tick ended; a stale tick's are dropped.
+    #[test]
+    fn late_worker_tick_shapes_last_until_the_next_tick() {
+        let _serial = serial();
+        reserve_main_thread();
+        let (go, wait) = std::sync::mpsc::channel::<u8>();
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            while let Ok(step) = wait.recv() {
+                match step {
+                    0 => cross(Vec3::ZERO, 1.0, Color::GREEN), // 3 lines
+                    _ => flush_thread(),
+                }
+                done.send(()).unwrap();
+            }
+        });
+        let step = |n| {
+            go.send(n).unwrap();
+            finished.recv().unwrap();
+        };
+        begin_tick();
+        step(0); // queued during the tick
+        end_tick();
+        step(1); // handed over after it
+        assert_eq!(counts(), (3, 0, 0));
+        frame_done();
+        assert_eq!(counts(), (3, 0, 0), "still there the next frame");
+        frame_done();
+        begin_tick();
+        end_tick();
+        assert_eq!(counts(), (0, 0, 0), "gone with the next tick");
+
+        // Queued in one tick, handed over after the next began: stale.
+        begin_tick();
+        step(0);
+        end_tick();
+        begin_tick();
+        step(1);
+        end_tick();
+        assert_eq!(counts(), (0, 0, 0), "an older tick's shapes are dropped");
+        frame_done();
+        drop(go);
+        worker.join().unwrap();
+    }
+
+    /// R16, R17: frames that draw nothing still empty the inbox, and the
+    /// counts include handed-over shapes.
+    #[test]
+    fn the_inbox_is_emptied_every_frame() {
+        let _serial = serial();
+        reserve_main_thread();
+        std::thread::spawn(|| {
+            screen_text(Vec2::ZERO, Color::WHITE, "late");
+            flush_thread();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(counts(), (0, 0, 1), "counted before the draw");
+        frame_done();
+        assert_eq!(counts(), (0, 0, 0));
+        std::thread::spawn(|| {
+            screen_rect(Vec2::ZERO, Vec2::ONE, Color::WHITE);
+            flush_thread();
+        })
+        .join()
+        .unwrap();
+        frame_done(); // minimized: nothing drawn
+        assert_eq!(counts(), (0, 0, 0), "nothing piles up");
     }
 
     #[test]

@@ -7,6 +7,10 @@
 //! renderer that owns the shader rebuilds its pipeline at its next draw. A
 //! shader with an error is reported and the old pipeline kept.
 //!
+//! A file several renderers use (the overlay's line renderers and the
+//! game's share `lines3d.wgsl`) is checked once, not once per renderer
+//! (D90, P4), and each of them gets the new text.
+//!
 //! Why polling and not file-change notifications: kiln runs as a Windows
 //! program while its files live in WSL, and Windows never hears about those
 //! edits. Each check costs about 1 ms per file there, which is why it runs
@@ -47,8 +51,8 @@ struct Watched {
     path: PathBuf,
     /// Bumped by the watcher each time it stores new text.
     generation: AtomicU32,
-    /// The newest text, waiting to be taken.
-    pending: Mutex<Option<String>>,
+    /// The newest text, for every renderer using the file.
+    pending: Mutex<Option<Arc<str>>>,
     /// Modification time last seen (only the watcher touches it).
     modified: Mutex<Option<SystemTime>>,
 }
@@ -73,16 +77,9 @@ impl ShaderFile {
         embedded: &'static str,
         source_path: &'static str,
     ) -> ShaderFile {
-        let watched = reachable_path(source_path).map(|path| {
-            let w = Arc::new(Watched {
-                modified: Mutex::new(modified(&path)),
-                path,
-                generation: AtomicU32::new(0),
-                pending: Mutex::new(None),
-            });
-            watch(Arc::clone(&w));
-            w
-        });
+        let watched = reachable_path(source_path).map(watch);
+        // A file already watched and since edited gives this renderer the
+        // edited text at its first draw.
         ShaderFile {
             name,
             embedded,
@@ -98,7 +95,7 @@ impl ShaderFile {
 
     /// The file's new text, if it changed since the last call. One atomic
     /// read when nothing changed.
-    pub(crate) fn changed(&mut self) -> Option<String> {
+    pub(crate) fn changed(&mut self) -> Option<Arc<str>> {
         let w = self.watched.as_ref()?;
         let generation = w.generation.load(Acquire);
         if generation == self.seen {
@@ -108,7 +105,7 @@ impl ShaderFile {
         w.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .clone()
     }
 }
 
@@ -136,18 +133,30 @@ fn modified(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Adds a file to the watcher, starting its thread on first use.
-fn watch(file: Arc<Watched>) {
+/// The watcher's entry for `path`: the existing one if another renderer
+/// watches it already, else a new one. Starts the thread on first use.
+fn watch(path: PathBuf) -> Arc<Watched> {
     static FILES: OnceLock<Arc<Mutex<Vec<Arc<Watched>>>>> = OnceLock::new();
     let mut started = false;
     let files = FILES.get_or_init(|| {
         started = true;
         Arc::new(Mutex::new(Vec::new()))
     });
-    files
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(file);
+    let file = {
+        let mut list = files.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = list.iter().find(|w| w.path == path) {
+            Arc::clone(w)
+        } else {
+            let w = Arc::new(Watched {
+                modified: Mutex::new(modified(&path)),
+                path,
+                generation: AtomicU32::new(0),
+                pending: Mutex::new(None),
+            });
+            list.push(Arc::clone(&w));
+            w
+        }
+    };
     if started {
         let files = Arc::clone(files);
         let spawned = std::thread::Builder::new()
@@ -157,6 +166,7 @@ fn watch(file: Arc<Watched>) {
             eprintln!("kiln: couldn't start the shader watcher ({e}): no hot reload");
         }
     }
+    file
 }
 
 /// The watcher thread: checks every file, every [`POLL`], for as long as
@@ -190,7 +200,7 @@ fn poll_forever(files: &Mutex<Vec<Arc<Watched>>>) {
                 continue;
             };
             *last = now;
-            *w.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+            *w.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.into());
             w.generation.fetch_add(1, Release);
         }
     }
@@ -287,6 +297,12 @@ mod tests {
         let path_str: &'static str =
             Box::leak(path.to_string_lossy().into_owned().into_boxed_str());
         let mut file = ShaderFile::new("watched.wgsl", "// built in", path_str);
+        // P4: a second renderer on the same file shares the watch entry.
+        let mut other = ShaderFile::new("watched.wgsl", "// built in", path_str);
+        assert!(Arc::ptr_eq(
+            file.watched.as_ref().unwrap(),
+            other.watched.as_ref().unwrap()
+        ));
         assert!(file.reloading());
         assert_eq!(file.changed(), None, "nothing changed yet");
         // Some filesystems keep modification times to the second.
@@ -302,6 +318,8 @@ mod tests {
         }
         assert_eq!(got.as_deref(), Some("// second"));
         assert_eq!(file.changed(), None, "taken once");
+        assert_eq!(other.changed().as_deref(), Some("// second"), "both get it");
+        assert_eq!(other.changed(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -14,9 +14,11 @@ pub const MAGIC: [u8; 8] = *b"KILNRPLY";
 /// with another is refused.
 pub const LAYOUT_VERSION: u32 = 1;
 
-/// Room reserved at the start: about 20 minutes of mouse-look (D57).
-const START_INPUT_BYTES: usize = 1 << 20;
-const START_TICKS: usize = 1 << 16;
+/// The size of each block of recorded input: about 20 minutes of
+/// mouse-look (D57). A tick's bytes never straddle two blocks.
+const INPUT_BLOCK: usize = 1 << 20;
+/// Hashes per block: 1 MB, about 36 minutes at 60 ticks a second.
+const HASH_BLOCK: usize = 1 << 17;
 
 /// What a recording was made by, and how to start a replay of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,9 +74,12 @@ impl std::error::Error for ReplayError {}
 ///
 /// The runtime keeps one always: [`push`](Recording::push) once a tick
 /// costs a few nanoseconds and 1–13 bytes, plus 8 for the hash (D57, D58).
-/// Its buffers start with room for about 20 minutes and double when full,
-/// in the developer tools' allocation scope (`Scope::Dev`), so kiln's own
-/// per-frame count stays 0.
+/// It stores them in fixed 1 MB blocks (about 20 minutes of input, 36 of
+/// hashes): when one is full the next is allocated, in the developer
+/// tools' allocation scope (`Scope::Dev`), so kiln's own per-frame count
+/// stays 0. Nothing is ever copied to grow, however long the game runs
+/// (D90, P3: a doubling buffer copied 16–32 MB in one frame after hours).
+/// Memory grows by about 4–5 MB an hour of play.
 ///
 /// [`write`](Recording::write) and [`read`](Recording::read) turn it into
 /// a replay file and back; a [`ReplayCursor`] reads its ticks back in
@@ -83,8 +88,15 @@ impl std::error::Error for ReplayError {}
 pub struct Recording {
     /// What made it, and how to start it again.
     pub header: Header,
-    inputs: Vec<u8>,
-    hashes: Vec<u64>,
+    /// The encoded inputs, block by block; the last is being filled.
+    inputs: Vec<Vec<u8>>,
+    /// The hashes, [`HASH_BLOCK`] a block; the last is being filled.
+    hashes: Vec<Vec<u64>>,
+    /// Emptied blocks kept by [`restart`](Recording::restart) for reuse.
+    spare_inputs: Vec<Vec<u8>>,
+    spare_hashes: Vec<Vec<u64>>,
+    ticks: u64,
+    input_bytes: usize,
     last: TickInput,
 }
 
@@ -94,53 +106,69 @@ impl Recording {
     pub fn new(header: Header) -> Recording {
         Recording {
             header,
-            inputs: Vec::with_capacity(START_INPUT_BYTES),
-            hashes: Vec::with_capacity(START_TICKS),
+            inputs: vec![Vec::with_capacity(INPUT_BLOCK)],
+            hashes: vec![Vec::with_capacity(HASH_BLOCK)],
+            spare_inputs: Vec::new(),
+            spare_hashes: Vec::new(),
+            ticks: 0,
+            input_bytes: 0,
             last: TickInput::default(),
         }
     }
 
     /// Empties it to record from tick 0 again with `seed`, keeping its
-    /// buffers.
+    /// blocks for reuse.
     pub fn restart(&mut self, seed: u64) {
         self.header.seed = seed;
-        self.inputs.clear();
-        self.hashes.clear();
+        restart_blocks(&mut self.inputs, &mut self.spare_inputs);
+        restart_blocks(&mut self.hashes, &mut self.spare_hashes);
+        self.ticks = 0;
+        self.input_bytes = 0;
         self.last = TickInput::default();
     }
 
     /// Records one tick: the input it saw and the hash of the state it
-    /// left. Grows the buffers (in `Scope::Dev`) when they are full.
+    /// left. Starts a new block (in `Scope::Dev`) when one is full.
     pub fn push(&mut self, tick: &TickInput, hash: u64) {
-        if self.inputs.capacity() - self.inputs.len() < MAX_TICK_BYTES
-            || self.hashes.len() == self.hashes.capacity()
-        {
-            let _dev = kiln_alloc::enter(Scope::Dev);
-            self.inputs
-                .reserve(self.inputs.capacity().max(START_INPUT_BYTES));
-            self.hashes.reserve(self.hashes.capacity().max(START_TICKS));
-        }
-        encode(&mut self.inputs, &self.last, tick);
+        let inputs = last_block(
+            &mut self.inputs,
+            &mut self.spare_inputs,
+            MAX_TICK_BYTES,
+            INPUT_BLOCK,
+        );
+        let before = inputs.len();
+        encode(inputs, &self.last, tick);
+        self.input_bytes += inputs.len() - before;
+        last_block(&mut self.hashes, &mut self.spare_hashes, 1, HASH_BLOCK).push(hash);
         self.last = *tick;
-        self.hashes.push(hash);
+        self.ticks += 1;
     }
 
     /// Ticks recorded.
     #[must_use]
     pub fn ticks(&self) -> u64 {
-        self.hashes.len() as u64
+        self.ticks
+    }
+
+    /// Tick `tick`'s state hash; `None` past the last tick recorded.
+    #[must_use]
+    pub fn hash(&self, tick: u64) -> Option<u64> {
+        let t = usize::try_from(tick).ok()?;
+        self.hashes
+            .get(t / HASH_BLOCK)?
+            .get(t % HASH_BLOCK)
+            .copied()
     }
 
     /// Every tick's state hash, from tick 0.
-    #[must_use]
-    pub fn hashes(&self) -> &[u64] {
-        &self.hashes
+    pub fn hashes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.hashes.iter().flatten().copied()
     }
 
     /// Bytes the recorded input takes (without the hashes).
     #[must_use]
     pub fn input_bytes(&self) -> usize {
-        self.inputs.len()
+        self.input_bytes
     }
 
     /// Writes the replay file into `out` (D60): the magic, the layout
@@ -153,6 +181,9 @@ impl Recording {
         let mut header = Vec::new();
         let h = &self.header;
         for s in [&h.game, &h.build_id, &h.kiln_version] {
+            // Over 64 KB, cut at a character's start, or the file wouldn't
+            // read back as text (D90, R21).
+            let s = &s[..s.floor_char_boundary(usize::from(u16::MAX))];
             let n = u16::try_from(s.len()).unwrap_or(u16::MAX);
             header.extend_from_slice(&n.to_le_bytes());
             header.extend_from_slice(&s.as_bytes()[..usize::from(n)]);
@@ -163,10 +194,12 @@ impl Recording {
         h.actions.write_to(&mut header);
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
         out.extend_from_slice(&header);
-        out.extend_from_slice(&(self.inputs.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.inputs);
-        out.reserve(8 * self.hashes.len() + 8);
-        for h in &self.hashes {
+        out.extend_from_slice(&(self.input_bytes as u64).to_le_bytes());
+        for block in &self.inputs {
+            out.extend_from_slice(block);
+        }
+        out.reserve(8 * self.hashes.len() * HASH_BLOCK + 8);
+        for h in self.hashes() {
             out.extend_from_slice(&h.to_le_bytes());
         }
         let sum = xxh3_64(&out[start..]);
@@ -175,21 +208,26 @@ impl Recording {
 
     /// Reads a replay file written by [`write`](Recording::write).
     ///
+    /// Every layout, present and future, starts with the magic and the
+    /// layout number and ends with the XXH3-64 of everything before it, so
+    /// the checksum is checked first: damage anywhere, the layout number
+    /// included, reads as [`ReplayError::Damaged`] (D90, R22).
+    ///
     /// # Errors
-    /// If it isn't a replay, has an unknown layout, is cut off or damaged
-    /// (its checksum), or doesn't make sense.
+    /// If it isn't a replay, is cut off or damaged (its checksum), has an
+    /// unknown layout, or doesn't make sense.
     pub fn read(bytes: &[u8]) -> Result<Recording, ReplayError> {
         let mut r = Reader(bytes);
         if r.take(8).ok() != Some(&MAGIC[..]) {
             return Err(ReplayError::NotAReplay);
         }
-        let layout = r.u32().map_err(|_| ReplayError::Damaged)?;
-        if layout != LAYOUT_VERSION {
-            return Err(ReplayError::UnknownLayout(layout));
-        }
         let (body, sum) = bytes.split_last_chunk::<8>().ok_or(ReplayError::Damaged)?;
         if body.len() < 12 || xxh3_64(body) != u64::from_le_bytes(*sum) {
             return Err(ReplayError::Damaged);
+        }
+        let layout = r.u32().map_err(|_| ReplayError::Damaged)?;
+        if layout != LAYOUT_VERSION {
+            return Err(ReplayError::UnknownLayout(layout));
         }
         let mut r = Reader(&body[12..]);
         let header_len = r.u32()? as usize;
@@ -211,11 +249,24 @@ impl Recording {
             return Err(ReplayError::Malformed("hash count"));
         }
         let hashes =
-            r.0.as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| u64::from_le_bytes(*c))
-                .collect();
+            r.0.chunks(8 * HASH_BLOCK)
+                .map(|block| {
+                    let mut v = Vec::with_capacity(HASH_BLOCK);
+                    v.extend(
+                        block
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c)),
+                    );
+                    v
+                })
+                .collect::<Vec<_>>();
+        let hashes = if hashes.is_empty() {
+            vec![Vec::with_capacity(HASH_BLOCK)]
+        } else {
+            hashes
+        };
         let rec = Recording {
             header: Header {
                 game,
@@ -225,8 +276,12 @@ impl Recording {
                 seed,
                 actions,
             },
-            inputs,
+            input_bytes: inputs.len(),
+            inputs: vec![inputs],
             hashes,
+            spare_inputs: Vec::new(),
+            spare_hashes: Vec::new(),
+            ticks,
             last: TickInput::default(),
         };
         // Every tick must decode, and use up the inputs exactly.
@@ -235,11 +290,38 @@ impl Recording {
         while let Some(t) = cursor.next(&rec) {
             last = t;
         }
-        if cursor.tick != rec.ticks() || cursor.pos != rec.inputs.len() {
+        if cursor.tick != rec.ticks() || cursor.pos != rec.input_bytes {
             return Err(ReplayError::Malformed("tick records"));
         }
         Ok(Recording { last, ..rec })
     }
+}
+
+/// Empties `blocks` down to its first, moving the rest to `spare`.
+fn restart_blocks<T>(blocks: &mut Vec<Vec<T>>, spare: &mut Vec<Vec<T>>) {
+    while blocks.len() > 1 {
+        let mut b = blocks.pop().expect("more than one");
+        b.clear();
+        spare.push(b);
+    }
+    blocks[0].clear();
+}
+
+/// The block to append to: the last one if it has room for `need` more,
+/// else a new one of `size` (a spare one if there is one).
+fn last_block<'a, T>(
+    blocks: &'a mut Vec<Vec<T>>,
+    spare: &mut Vec<Vec<T>>,
+    need: usize,
+    size: usize,
+) -> &'a mut Vec<T> {
+    let full = blocks.last().is_none_or(|b| b.capacity() - b.len() < need);
+    if full {
+        let _dev = kiln_alloc::enter(Scope::Dev);
+        let b = spare.pop().unwrap_or_else(|| Vec::with_capacity(size));
+        blocks.push(b);
+    }
+    blocks.last_mut().expect("just made sure")
 }
 
 /// Reads fields from the front of a slice; a short read is malformed (the
@@ -275,7 +357,11 @@ impl<'a> Reader<'a> {
 /// order, without borrowing it between ticks.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReplayCursor {
+    /// Bytes read, over all blocks.
     pos: usize,
+    /// The block being read, and how far into it.
+    block: usize,
+    in_block: usize,
     tick: u64,
     prev: TickInput,
 }
@@ -298,7 +384,14 @@ impl ReplayCursor {
         if self.tick >= rec.ticks() {
             return None;
         }
-        let (t, used) = decode(rec.inputs.get(self.pos..)?, &self.prev)?;
+        let mut block = rec.inputs.get(self.block)?;
+        while self.in_block == block.len() {
+            self.block += 1;
+            self.in_block = 0;
+            block = rec.inputs.get(self.block)?;
+        }
+        let (t, used) = decode(block.get(self.in_block..)?, &self.prev)?;
+        self.in_block += used;
         self.pos += used;
         self.tick += 1;
         self.prev = t;
@@ -325,6 +418,69 @@ mod tests {
             ticks_per_second: 60,
             seed: 0xDEAD_BEEF,
             actions,
+        }
+    }
+
+    /// Reads `bytes` as a replay and, if that works, walks every tick and
+    /// hash. Must not panic, whatever the bytes.
+    fn read_all(bytes: &[u8]) {
+        if let Ok(rec) = Recording::read(bytes) {
+            let mut cursor = ReplayCursor::new();
+            while cursor.next(&rec).is_some() {}
+            for t in 0..rec.ticks() + 2 {
+                let _ = rec.hash(t);
+            }
+            let _ = rec.hashes().count();
+        }
+    }
+
+    /// The review's fuzzer, smaller (D90): damaged replays (the checksum
+    /// recomputed, so the damage reaches the parser) and random bodies
+    /// behind a good magic and layout never make reading panic.
+    #[test]
+    fn damaged_files_never_panic() {
+        let mut rng = Rng::new(31);
+        let mut file = Vec::new();
+        sample(300).0.write(&mut file);
+        let n = |rng: &mut Rng, k: usize| rng.below(k as u32) as usize;
+        for _ in 0..if cfg!(miri) { 5 } else { 4_000 } {
+            let mut f = file[..file.len() - 8].to_vec();
+            for _ in 0..1 + n(&mut rng, 4) {
+                match n(&mut rng, 4) {
+                    0 => {
+                        let i = n(&mut rng, f.len());
+                        f[i] ^= 1 << n(&mut rng, 8);
+                    }
+                    1 => {
+                        let i = n(&mut rng, f.len());
+                        f[i] = rng.next_u32() as u8;
+                    }
+                    2 => f.truncate(12 + n(&mut rng, f.len() - 12)),
+                    _ => {
+                        let i = n(&mut rng, f.len());
+                        f.insert(i, rng.next_u32() as u8);
+                    }
+                }
+            }
+            let sum = xxh3_64(&f);
+            f.extend_from_slice(&sum.to_le_bytes());
+            let damaged = f.clone();
+            assert!(
+                std::panic::catch_unwind(|| read_all(&damaged)).is_ok(),
+                "a damaged file made reading panic"
+            );
+        }
+        for _ in 0..if cfg!(miri) { 5 } else { 2_000 } {
+            let mut f = file[..12].to_vec();
+            for _ in 0..n(&mut rng, 400) {
+                f.push(rng.next_u32() as u8);
+            }
+            let sum = xxh3_64(&f);
+            f.extend_from_slice(&sum.to_le_bytes());
+            assert!(
+                std::panic::catch_unwind(|| read_all(&f)).is_ok(),
+                "a random body made reading panic"
+            );
         }
     }
 
@@ -359,7 +515,7 @@ mod tests {
         rec.write(&mut bytes);
         let back = Recording::read(&bytes).expect("reads");
         assert_eq!(back.header, rec.header);
-        assert_eq!(back.hashes(), rec.hashes());
+        assert!(back.hashes().eq(rec.hashes()));
         let mut c = ReplayCursor::new();
         for t in &ticks {
             assert_eq!(c.next(&back).as_ref(), Some(t));
@@ -369,7 +525,8 @@ mod tests {
         let (mut a, mut b) = (rec.clone(), back);
         a.push(&ticks[0], 1);
         b.push(&ticks[0], 1);
-        assert_eq!(a.inputs, b.inputs);
+        assert_eq!(a.inputs.concat(), b.inputs.concat());
+        assert_eq!(a.input_bytes(), b.input_bytes());
     }
 
     #[test]
@@ -393,33 +550,101 @@ mod tests {
                 "byte {i}"
             );
         }
+        // R22: a damaged layout number is damage; a whole file of
+        // another layout (its checksum right) is an unknown layout.
         let mut b = bytes.clone();
         b[8] = 2;
+        assert_eq!(Recording::read(&b).unwrap_err(), ReplayError::Damaged);
+        let n = b.len() - 8;
+        let sum = xxh3_64(&b[..n]);
+        b[n..].copy_from_slice(&sum.to_le_bytes());
         assert_eq!(
             Recording::read(&b).unwrap_err(),
             ReplayError::UnknownLayout(2)
         );
     }
 
+    /// R21: a name over 64 KB is cut at a character's start, so the file
+    /// still reads.
+    #[test]
+    fn long_names_are_cut_between_characters() {
+        let (mut rec, _) = sample(10);
+        // 65,535 is the cut; "é" is 2 bytes, so byte 65,535 is mid-"é".
+        rec.header.game = "é".repeat(40_000);
+        let mut bytes = Vec::new();
+        rec.write(&mut bytes);
+        let back = Recording::read(&bytes).expect("reads");
+        assert_eq!(back.header.game.len(), 65_535 - 1);
+        assert!(rec.header.game.starts_with(&back.header.game));
+    }
+
     #[test]
     fn restart_empties_but_keeps_room() {
         let (mut rec, _) = sample(50);
-        let room = rec.inputs.capacity();
+        let room = rec.inputs[0].capacity();
         rec.restart(5);
         assert_eq!((rec.ticks(), rec.input_bytes(), rec.header.seed), (0, 0, 5));
-        assert_eq!(rec.inputs.capacity(), room);
+        assert_eq!(rec.inputs[0].capacity(), room);
         assert_eq!(rec.last, TickInput::default());
+        assert_eq!(rec.hash(0), None);
     }
 
-    /// Past the first reservation the buffers double (in `Scope::Dev`;
-    /// the sandbox's zero-alloc test checks kiln's count in real frames).
+    /// P3: past a block, the next is started and nothing is copied: the
+    /// first blocks stay where they are. Ticks and hashes read back across
+    /// the boundaries, and a restart reuses the blocks.
     #[test]
-    fn full_buffers_double() {
+    fn full_blocks_start_new_ones() {
         let mut rec = Recording::new(header());
-        let t = TickInput::default();
-        for i in 0..=START_TICKS {
-            rec.push(&t, i as u64);
+        let mut rng = Rng::new(3);
+        let mut ticks = Vec::new();
+        let mut s = kiln_input::InputState::default();
+        let first_inputs = rec.inputs[0].as_ptr();
+        let first_hashes = rec.hashes[0].as_ptr();
+        // Big ticks (motion and the cursor every tick) fill input blocks
+        // fast: ~2 blocks of hashes and many of input.
+        for i in 0..(2 * HASH_BLOCK + 10) {
+            s.end_tick();
+            s.add_motion(Vec2::new(rng.range_f32(-9.0, 9.0), 1.5));
+            s.cursor_moved(Vec2::new(rng.range_f32(0.0, 99.0), 2.5), false);
+            let t = TickInput {
+                input: s,
+                window: TickWindow::default(),
+            };
+            rec.push(&t, i as u64 * 7);
+            if i % 997 == 0 {
+                ticks.push((i, t));
+            }
         }
-        assert!(rec.hashes.capacity() >= 2 * START_TICKS);
+        assert_eq!(rec.hashes.len(), 3);
+        assert!(rec.inputs.len() > 3, "{} input blocks", rec.inputs.len());
+        assert_eq!(rec.inputs[0].as_ptr(), first_inputs, "never moved");
+        assert_eq!(rec.hashes[0].as_ptr(), first_hashes, "never moved");
+        assert!(rec.inputs.iter().all(|b| b.capacity() == INPUT_BLOCK));
+        assert_eq!(
+            rec.input_bytes(),
+            rec.inputs.iter().map(Vec::len).sum::<usize>()
+        );
+        for i in [0, HASH_BLOCK - 1, HASH_BLOCK, 2 * HASH_BLOCK + 9] {
+            assert_eq!(rec.hash(i as u64), Some(i as u64 * 7));
+        }
+        assert_eq!(rec.hash(2 * HASH_BLOCK as u64 + 10), None);
+        let mut c = ReplayCursor::new();
+        let mut want = ticks.iter().peekable();
+        let mut n = 0;
+        while let Some(t) = c.next(&rec) {
+            if want.peek().is_some_and(|w| w.0 == n) {
+                assert_eq!(want.next().expect("peeked").1, t, "tick {n}");
+            }
+            n += 1;
+        }
+        assert_eq!(n, 2 * HASH_BLOCK + 10);
+        // Through a file and back.
+        let mut bytes = Vec::new();
+        rec.write(&mut bytes);
+        let back = Recording::read(&bytes).expect("reads");
+        assert!(back.hashes().eq(rec.hashes()));
+        let blocks = rec.inputs.len();
+        rec.restart(1);
+        assert_eq!((rec.inputs.len(), rec.spare_inputs.len()), (1, blocks - 1));
     }
 }

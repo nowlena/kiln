@@ -111,7 +111,7 @@ engine design more than anything else, so it is decided up front:
 |---|---|---|
 | Window and event loop | `platform` | nothing |
 | GPU device, surface, pipelines, GPU buffers | `render` (a `Gpu` value the platform creates at startup) | handles (`MeshHandle`, ...) and a command recorder during render |
-| Meshes | the game's `MeshRenderer` (shared GPU buffers; rebuilt in `setup_gpu` after a lost GPU, D83) | `MeshHandle`: an index plus a generation, so a stale handle is detected (D79) |
+| Meshes | the game (a `Meshes` store: plain memory, so handles outlive the GPU; D90). Each `MeshRenderer` keeps the GPU copy (shared buffers), uploading what changed in `prepare` | `MeshHandle`: an index plus a generation, so a stale handle is detected (D79) |
 | Instances | the game (an `Instances`: plain memory, so it outlives the GPU; D83) | `InstanceHandle`s; `&mut` to `MeshRenderer::prepare`, which sends what changed |
 | Scene targets (HDR colour, depth) | `runtime` (D82) | `ctx.scene_pass(..)` during render |
 | Textures | an asset store (Phase 11) | handles |

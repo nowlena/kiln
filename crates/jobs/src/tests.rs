@@ -316,3 +316,54 @@ fn named_jobs() {
         .reduce(&v, 100, 0u32, |_, c| c.iter().sum(), |a, b| a + b);
     assert_eq!(total as usize, 2 * v.len());
 }
+
+/// R9: a worker that panics while starting makes `Jobs::new` panic with
+/// its message, not wait forever.
+#[test]
+fn a_worker_that_panics_at_start_is_reported() {
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    fn on_start() {
+        if STARTS.fetch_add(1, Relaxed) == 1 {
+            panic!("worker start failed");
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| {
+            Jobs::new(&JobsConfig {
+                workers: Some(3),
+                worker_arena: 1024,
+                caller_arena: 1024,
+                on_start: Some(on_start),
+                ..JobsConfig::default()
+            })
+        });
+        let message = result
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+        let _ = tx.send(message);
+    });
+    let got = rx
+        .recv_timeout(Duration::from_secs(if cfg!(miri) { 600 } else { 20 }))
+        .expect("Jobs::new hung");
+    assert_eq!(got.as_deref(), Some("worker start failed"));
+}
+
+/// R24: right after a job returns, `worker_chunks` counts exactly the
+/// chunks workers ran in it.
+#[test]
+fn worker_chunks_are_exact_when_the_job_returns() {
+    let jobs = pool(3);
+    for _ in 0..scale(400) {
+        let before = jobs.stats();
+        let on_workers = AtomicUsize::new(0);
+        jobs.run(8, |_| {
+            if is_worker() {
+                on_workers.fetch_add(1, Relaxed);
+            }
+            std::hint::black_box((0..200).sum::<u32>());
+        });
+        let d = jobs.stats().since(before);
+        assert_eq!(d.worker_chunks, on_workers.load(Relaxed) as u64);
+    }
+}

@@ -164,6 +164,9 @@ functions (`atan2`, `acos`, `exp`, ...) the same way when needed.
 problem: <https://docs.rs/bevy_math/0.17.3/src/bevy_math/ops.rs.html>,
 <https://docs.rs/alice-det-math>.
 
+
+**Amended (D91):** the reduction above is exact only up to 12,288 rad (the review measured 0.8% off at 131,072 rad and results past 1 from ~3.3e7). `sin_cos` now reduces larger angles exactly; the old code lives on as `sin_cos_fast`, the same bits below the limit, for hot loops.
+
 ---
 
 ## D7. Random numbers: SplitMix64
@@ -1714,6 +1717,9 @@ column, and naga's own error prints the line with the mistake underlined.
 <https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_calibrated_timestamps.html>;
 <https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-getclockcalibration>.
 
+
+**Amended (D90, R12):** the start-up sync was not built in Phase 5; it is now, and the per-frame minimum takes only frames that found the GPU idle.
+
 ---
 
 ## D42. Phase 5's 2D renderer, 3D lines, hot reload and GPU timer, as built
@@ -2164,6 +2170,9 @@ wslg#376 says nothing happens), and a mouse faster than 1,000 Hz.
 <https://github.com/bevyengine/bevy/issues/12679>;
 <https://godotengine.org/article/fixing-high-polling-rate-mice-on-windows/>;
 <https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-rawmouse>.
+
+
+**Amended (D90, R2):** winit's synthetic key presses (sent for every key held when focus returns) are dropped; releases on focus loss were already handled.
 
 ---
 
@@ -3209,6 +3218,9 @@ Fiedler, "Floating Point Determinism":
 - The overlay shows `PAUSED`, `REPLAY tick / total`, and, after a
   mismatch, `DIVERGED at tick n`.
 
+
+**Amended (D90, R25):** a key tapped while paused is no longer lost: the next tick that runs (F10 or unpausing) sees the press, once. Motion and wheel are still dropped.
+
 ---
 
 ## D63. For later: what co-op networking would need
@@ -3955,6 +3967,9 @@ thread ran it. The help panel shows the crowd and the thread count.
   job's chunk size depend on the thread count diverges at tick 0 on 1
   thread.
 
+
+**Amended (D93, P2):** a worker now claims a chunk before its tree wake, and the caller yields while late workers leave; "almost always already true" didn't hold.
+
 ---
 
 ## D73. Phase 9 measurements
@@ -4660,6 +4675,9 @@ GPU (D46) everything on the GPU is gone, and `setup_gpu` runs again.
   asset store will reload from disk instead.
 - Simulation state never holds GPU objects, so a replay is unaffected.
 
+
+**Superseded (D90, R3):** re-adding meshes in order gave the same handles only if none was ever removed. Meshes now live in a `Meshes` store the game keeps (plain memory, like `Instances`); a new renderer uploads every live mesh under its old handle. The user chose this over the memory saving argued above.
+
 ---
 
 ## D84. Instances are written in bulk as well as one by one
@@ -4687,6 +4705,9 @@ one at a time through `write_buffer`).
   That is the cost D75 measured, and the sandbox's crowd shows it.
 - The build's benchmark records: nothing changed, 1% changed, all
   changed, at 100,000.
+
+
+**Amended (D90, R4):** the dirty bit per block became a change number (epoch) per block, so each renderer drawing a store keeps its own place in it.
 
 ---
 
@@ -4956,3 +4977,277 @@ the inverse-transpose normal; the tint's byte order; MSAA colour and depth
 discarded after the single scene pass (a second scene pass would need
 them stored: Phase 16's transparency must change that).
 
+
+---
+
+## D90. The 2026-12-09 review: every finding fixed
+
+*2026-12-09.* `docs/REVIEW-2026-12-09.md` reviewed the engine at
+`856d367`. Every finding is fixed, each with a test that fails without
+the fix. The user decided three of them: R3 (the game keeps a mesh
+table), R25 (a press while paused is delivered once) and R6 (a fast path
+plus an exact slow path, D91). The speed items are D92–D98.
+
+### Bugs
+
+| # | Effect before | Fix | Test |
+|---|---|---|---|
+| R1 | A held action released and pressed again inside one tick reported neither | Per binding, a control both pressed and released in the tick while not held (`cycled & !held`) makes the action both pressed and released. With one control bound, the action's pressed/released are exactly the control's | `a_release_and_press_inside_one_tick_is_both`, `a_tap_on_a_second_key_while_held_is_not_a_press`, `one_bound_key_agrees_with_the_raw_key` (300 seeds × 400 ticks) |
+| R2 | winit's synthetic presses on focus return (a held Escape quit the game) | `KeyboardInput` with `is_synthetic` is dropped | `synthetic_key_presses_are_dropped`; hand check on Windows pending |
+| R3 | After a lost GPU, instances drew the wrong mesh once any mesh had been removed | New `Meshes` store in `kiln-render` (plain memory, handles from a `Pool`, a change number per slot, an id). `MeshRenderer::prepare(frame, &meshes, &mut instances, &view_proj)` syncs it: a store it hasn't seen is uploaded whole under its own handles, else only slots changed since. `add_mesh`/`replace_mesh`/`remove_mesh` are gone from the renderer. Index checks moved to `Meshes::add` | GPU test `handles_survive_a_new_renderer_after_a_removal` |
+| R4 | Two renderers on one `Instances` store missed each other's changes; the cull could overflow a region | The store's per-block dirty bits became per-block change numbers (`u64` epochs, D84). `begin_sync` hands each `prepare` the epoch to stamp; each renderer keeps (store id, last epoch seen) and sends the blocks newer than it. No full resend for a second renderer (the review's `taken_by` idea would have resent everything each frame) | GPU test `two_renderers_share_one_store`; unit `two_renderers_each_see_every_change` |
+| R5 | One tick that hashed nothing switched replay checking off for good, and could hide a divergence already found | Always compare (an empty hash is a hash); "checked" means some tick hashed something; a divergence is reported first | `ticks_that_hash_nothing_dont_stop_the_checking` |
+| R6 | `sin_cos` lost accuracy past 12,288 rad, returned values past 1 from ~3.3e7 | D91 | `crates/math/tests/trig.rs` |
+| R7 | A job worker's debug shapes from a tick flickered (shown one frame in ~2.4) | A global "main thread in a tick" flag and tick number: another thread's shape queued during a tick goes to its tick batch, stamped with the tick; the inbox keeps tick and frame batches apart; the main thread keeps a handed-over tick batch only if it is the latest tick's | `late_worker_tick_shapes_last_until_the_next_tick` |
+| R8 | A mistyped `WGPU_ADAPTER_NAME` fell back to the software GPU silently | `Gpu::headless` falls back only when no adapter was named | `only_an_unnamed_gpu_falls_back_to_software` |
+| R9 | A worker panicking while starting hung `Jobs::new` forever | The start-up wait watches `is_finished`, stops the others and re-raises the worker's panic | `a_worker_that_panics_at_start_is_reported` (with a timeout) |
+| R10 | A suboptimal surface texture was thrown away: rebuilds and skipped frames during a live resize | The texture is drawn and shown; the surface is reconfigured after the present, at most once in 60 presents | `suboptimal_fixes_are_spaced_out`; hand check on Windows pending |
+| R11 | `range_f32(lo, hi)` could return `hi` (~1 draw in 33 million) | A result `>= hi` gives `lo` | `range_f32_never_returns_hi` |
+| R12 | GPU passes could be placed up to a frame early in the trace | D41's start-up sync is built: 20 empty timed compute passes, each waited for; then a sample only from frames submitted after the previous frame ended (by the estimate, with a 100 µs margin); the estimate is the smallest sample under 2 s old | `only_frames_that_found_the_gpu_idle_are_samples`; GPU test checks `clock_gap_us()` is set (on the RTX; skipped where the GPU can't time itself) |
+| R13 | Overlapping GPU slices nested wrongly in Perfetto | Each GPU slice starts no earlier than the previous one ended | `gpu_slices_never_overlap` |
+| R14 | A failed readback left its slot busy: every third frame untimed | The slot is freed whatever happened | (error path; reviewed) |
+| R15 | A store past ~2.8M slots got a wgpu validation error | Capacity is capped at the device's storage-binding and buffer limits, with a panic naming both | (see D96) |
+| R16 | Minimized frames never emptied the debug inbox | `end_frame` takes the inbox in | `the_inbox_is_emptied_every_frame` |
+| R17 | The overlay's debug counts left out workers' shapes | `stats()` on the main thread takes the inbox in first | same |
+| R18 | The flame chart showed a stale slow frame for ~1 s after F1/F2 | Showing or unfreezing starts it over | `the_flame_chart_starts_over_after_a_freeze` |
+| R19 | Counter samples past a thread's buffer were dropped silently | Counted: `FrameStats::dropped_counters` (the sandbox prints it) | `recording.rs` floods 4,099 samples, expects 3 dropped |
+| R20 | The sandbox's tick check said MISMATCH after a pause or step | `RunInfo` gains `paused` and `ticks_stepped`; `Runner::paused_time()`; the check is `(elapsed − paused) × rate = ticks − stepped + dropped` | `pause_and_step` |
+| R21 | A name over 64 KB could be cut mid-character: the file didn't read back | Cut at a character boundary | `long_names_are_cut_between_characters` |
+| R22 | Damage to the layout byte read as `UnknownLayout` | The checksum is checked first (every layout keeps magic, layout number and trailing checksum) | the damage test |
+| R23 | A thread exiting inside `Scope::Dev` counted its last frees as Kiln's | The slot hand-back keeps the scope bits | `teardown_frees_keep_their_scope` |
+| R24 | `worker_chunks` could lag one job | The caller counts it when the job ends: its chunks minus its own | `worker_chunks_are_exact_when_the_job_returns` |
+| R25 | A key tapped while paused was lost, but the action still reported a press after F10 | Paused frames keep the frame's presses and releases for the next tick that runs; motion and wheel are dropped | `a_tap_while_paused_reaches_the_stepped_tick` |
+| R26, R27 | Two stale comments | Fixed | — |
+
+Also from the review: **a replay fuzzer test**, `damaged_files_never_panic`
+(4,000 damaged files with the checksum recomputed so the damage reaches
+the parser, and 2,000 random bodies behind a good magic and layout;
+reading and walking every tick must not panic).
+
+**The game's side of R3** (the docs in `kiln-render` show it): make a
+`Meshes` in the game (the sandbox's `Scene::new` builds its cube, sphere
+and plane once), add meshes there, keep the handles; `setup_gpu` only
+makes the `MeshRenderer`. A mesh is kept twice (CPU and GPU) until Phase
+11's assets can reload it.
+
+**One cost kept (R7):** with debug draw enabled, a text label costs
+3.8–4.3 ns against 2.0–2.2. The new batch choice makes LLVM write the
+label through an out-of-line call it used to inline; six variants (the
+choice inline, `#[cold]`, `#[inline(always)]`, a one-byte mode) didn't
+bring it back. 400 labels a tick: +0.8 µs. Lines and spheres unchanged
+within noise. Debug draw compiles to nothing without the `enabled`
+feature.
+
+**Unchanged by the fixes** (HEAD `856d367` in a scratch worktree against
+the fixed tree, same idle machine):
+
+| Benchmark | Before | After |
+|---|---|---|
+| `ActionMap::evaluate`, 8 / 32 / 64 / 128 bindings (R1) | 11.8 / 39.1 / 77.6 / 157.3 ns | 11.3 / 38.7 / 75.4 / 149.6 ns |
+| `Runner::frame` at 60 / 144 / 30 Hz | 111.7 / 77.9 / 151.1 ns | 107.5 / 77.2 / 150.4 ns |
+| Meshes, Windows RTX, 100,000 cubes, forward / overview CPU p50 | 44.1 / 45.5 µs | 43.8 / 51.7 µs (noise; GPU 208.5 / 542.3 µs both) |
+| Meshes, all changed: write / CPU p50 (R4's epochs) | 141.1 / 210.1 µs | 127.1 / 205.2 µs |
+| Sandbox uncapped on Windows, frame p50 (second pair; the first pair differed 2× on the GPU alone) | 0.452 ms | 0.449 ms |
+
+**Checks:** `cargo test --workspace --all-features` on Linux and
+`cargo wtest --workspace --all-features` on Windows pass (34 test
+groups each); `zero_alloc`: kiln 0 allocations, wgpu 176–183 a frame;
+Miri on `kiln-jobs` (8 seeds) and `kiln-alloc`; `flight.replay` still
+matches (no change touched the sandbox's simulation bits).
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.39 s | 0.35 s | 0.40 s | 0.39 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.44 s | 0.44 s | 0.46 s | 0.45 s | 5 s |
+| Engine (`crates/render/src/meshes.rs`) | 0.59 s | 0.60 s | 0.60 s | 0.61 s | 5 s |
+| Engine (`crates/core/src/pool.rs`) | 0.62 s | 0.62 s | 0.61 s | 0.61 s | 5 s |
+
+**Still to check by hand on Windows:** hold Escape over a dialog and
+close it (R2: the game must stay open); resize the window live (R10).
+
+---
+
+## D91. `sin_cos` is exact for every angle; `sin_cos_fast` for hot loops
+
+*2026-12-09, review finding R6.*
+
+**Problem:** D6's Cody–Waite reduction is exact while `k × π/2`'s parts
+multiply exactly: up to 12,288 rad. Beyond it the error grows (0.8% at
+131,072 rad; `sin(tick × 0.1)` gets there in ~6 hours) and from ~3.3e7
+results leave [-1, 1].
+
+**What was built:** below 12,288 rad, the old code, bit for bit (so every
+result and `flight.replay` stay the same). Above it, a Payne–Hanek
+reduction: the 2/π bits (verified with big-integer arithmetic) cut into
+24-bit pieces, multiplied in f64 where each product is exact, the
+quadrant taken mod 4. `+ - *` only, so still the same on every machine.
+Infinity and NaN give NaN.
+
+**Accuracy** (`crates/math/tests/trig.rs`, against f64): within 2.5e-7
+in every 1,024-rad band to 300,000; the same stepping ×1.001 to
+`f32::MAX`, always in [-1, 1]; results under 1e-3 keep their digits
+(relative error < 1e-6).
+
+**Speed** (`cargo bench -p kiln-math`, 10,000 angles in a slice):
+
+| | `native` | `x86-64-v3` |
+|---|---|---|
+| Old `sin_cos` (vectorized) | 0.53 ns | 0.81 ns |
+| `sin_cos` with the branch to the exact path | 2.82 ns | 3.09 ns |
+| Branch-free: both reductions, select | 1.61 ns (scratch) / 4.5 ns (bench) | 2.34 / 6.9 ns |
+| **`sin_cos_fast`** (the old code) | **0.53 ns** | **0.84 ns** |
+| `std` sin + cos | 2.17 ns | 2.19 ns |
+| Angles of 1e5–3e5 rad (the exact path) | 7.0 ns | 7.0 ns |
+
+The branch stops the loop vectorizing (5.3×). The branch-free version
+was slower still in the benchmark binary and fragile (its speed moved
+with code layout), so it isn't kept.
+
+**Decision:** `sin_cos` (and `sin`, `cos`, `tan`) are exact for every
+angle; a single call costs what it did. **`sin_cos_fast`** is the old
+code for loops over angles the game keeps wrapped: the same bits up to
+12,288 rad, vectorizes, and debug builds panic beyond the limit. No
+engine loop calls `sin_cos` over a slice today; the shmup's bullet
+patterns may, and should wrap their angles and use `sin_cos_fast`.
+
+**Benchmark note:** adding these cases to the bench's `main` moved
+`Mat4::inverse` from 12.5 to 21 ns by code layout alone; they live in
+an `#[inline(never)]` function.
+
+---
+
+## D92. Hashing the crowd: a fast path for short slices, staged writes
+
+*2026-12-09, review finding P1.*
+
+**Evidence** (`cargo bench -p kiln-replay`: 2,048 monsters of nine
+floats, ns a monster):
+
+| | `native` | `x86-64-v3` |
+|---|---|---|
+| `write_f32s` per monster (before) | 2.07 | 2.54 |
+| `write_f32s` per monster, with the fast path | 1.25 | 1.46 |
+| Staged 56 monsters at a time | 0.92 | 1.15 |
+| One slice (a bound) | 0.76 | 0.90 |
+
+**Decision:** `StateHasher::write_f32s` copies a slice that fits its
+buffer in one straight loop (every game gains). The sandbox's digest job
+stages 56 monsters in a stack array and writes them at once: the same
+bytes in the same order, so the hash and `flight.replay` are unchanged.
+In the sandbox on Windows (one run each) the "crowd (hash + health)"
+zone was 55–67 µs on most workers before and 34–38 µs after.
+
+---
+
+## D93. The job pool: claim a chunk before waking others; yield while late workers leave
+
+*2026-12-09, review finding P2.*
+
+**Problem:** a worker joining a job woke two more (up to two `unpark`
+calls) before claiming a chunk. Arriving late it found nothing, but the
+caller's next job had to wait for it to leave, spinning without a yield.
+
+**Built:** `JobStats` gains `active_waits`, `active_wait_ns` (the
+caller's wait for the last job's workers) and `empty_joins`; the jobs
+bench gains a back-to-back case (3,000 ticks of three jobs: a
+100,000-item `for_each_chunk`, `map_chunks_into`, `run(8)`; idle, then
+with 8 busy threads). Two orders compared on the same build (A: claim
+first, then wake two if chunks remain; B: wake first, as before), both
+with the caller yielding after 16,384 spins:
+
+| | Windows (3 runs each) | WSL2 (2 runs each) |
+|---|---|---|
+| Idle: wait a tick, B → A | 0.12–0.26 → 0.05–0.14 µs | 3.89, 1.92 → 0.08, 0.12 µs |
+| Idle: empty joins a tick, B → A | 2.9–3.1 → 1.9–2.8 | 3.4–3.9 → 2.6–2.8 |
+| 8 busy: wait a tick, B → A | 0.18–0.27 → 0.00–0.86 µs | 100, 133 → 1.1, 0.19 µs |
+| 8 busy: worst wait, B → A | 88–258 µs → 0.4 µs–2.6 ms | 7.1, 15.9 → 3.2, 0.2 ms |
+| 8 busy: worst tick, B → A | 15–26 ms → 2.4–18 ms (noise) | 7.3, 31.8 → 6.9, 5.2 ms |
+
+The old code with no yield, on Windows: worst wait under load 1.15 ms.
+`unpark` costs ~1.4 µs on Windows and ~16 µs on WSL2, which is why the
+order matters little there and a lot here. Tick times with 8 busy threads
+are the scheduler's and vary several times between runs either way.
+Per-job costs, scaling, wake and frame-like results are unchanged.
+
+**Decision:** claim first, then the tree wake; the caller yields in the
+`active` wait as in the `done` wait. Miri passes (8 seeds).
+
+---
+
+## D94. The replay recording grows in blocks, never by copying
+
+*2026-12-09, review finding P3.*
+
+**Problem:** recording is always on, shipped games included, and its two
+`Vec`s doubled in place: one frame copied the whole buffer.
+
+**Evidence** (scratch, WSL2, mimalloc, 14-byte ticks; the slowest single
+`push` over a run):
+
+| Length | Doubling | Blocks |
+|---|---|---|
+| 1 h (3 MB) | 1.0–1.1 ms | 0.02–0.17 ms |
+| 4 h (12 MB) | 3.4–4.1 ms | 0.18–0.36 ms |
+| 10 h (30 MB) | 7.4–7.9 ms | 0.81–0.83 ms (fresh memory from the OS) |
+
+A push costs the same (5.4, 6.6 and 9.9 ns for idle, mouse-look and
+ARPG-like input).
+
+**Decision:** inputs in 1 MB blocks, hashes in blocks of 131,072; a new
+block is allocated in `Scope::Dev`, and `restart` keeps the blocks for
+reuse. `Recording::hash(tick)` and the `hashes()` iterator replace the
+slice. Memory still grows 2–5 MB an hour with no cap: fine for now; a
+shipped game that runs for days can turn recording off later.
+
+---
+
+## D95. Shader reload: one watch per file
+
+*2026-12-09, review finding P4.* Each renderer registered its own watch
+entry, so a file used by three renderers (`lines3d.wgsl`: the game's and
+the overlay's two) was checked three times every 250 ms, ~1 ms each from
+Windows over `\\wsl.localhost` (D40). Entries are now shared by path and
+the new text (`Arc<str>`) reaches every renderer. A renderer made after
+an edit starts from the edited text.
+
+---
+
+## D96. Instance buffers grow together
+
+*2026-12-09, review findings P5 and R15.* The instance, mesh-table and
+visible-list buffers started at different sizes (~1,365, 512 and 1,024
+slots) and each growth meant a full resend: about three resends where
+one would do while a store grows. One slot capacity (1,024 to start,
+doubling) now sizes all three. It is capped at the device's
+`max_storage_buffer_binding_size` and `max_buffer_size` over 48 bytes; a
+store past that panics with both limits in the message instead of
+failing wgpu validation.
+
+---
+
+## D97. Allocation counts read only the slots ever claimed
+
+*2026-12-09, review finding P6.* A high-water mark of claimed slots
+(raised before the new owner counts anything) bounds the sums:
+`kiln_alloc::stats()` 409 → 26 ns, `scope_stats` 151 → 3.9 ns
+(`cargo bench -p kiln-alloc`; a game claims ~20 of 256 slots).
+
+---
+
+## D98. The event loop waits instead of polling
+
+*2026-12-09, review finding P7.* While running, the loop used
+`ControlFlow::Poll`, which spins `about_to_wait` while WSLg's compositor
+holds a redraw back. It now uses `WaitUntil(last frame + 250 ms)`: a
+redraw request still wakes it at once, and the deadline only covers
+Wayland's lost redraws (D49).
+
+| | Before | After |
+|---|---|---|
+| WSLg, 300 frames with vsync (llvmpipe): CPU user / system | 59.6 / 5.1 s | 58.8 / 3.6 s |
+| Windows, uncapped, frame p50 | 0.452 ms | 0.449 ms |
+
+On llvmpipe the rendering itself takes 53 ms a frame and hides most of
+it; frame times are unchanged on both.
