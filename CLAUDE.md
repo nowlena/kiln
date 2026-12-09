@@ -109,7 +109,7 @@ only while the user is at the machine.
 - `docs/ROADMAP.md`: the phases, which are done, and **the game kiln is
   heading for** (a 3D action RPG with decay, slow and drain effects;
   each phase's research checks it stays possible)
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D56)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D63)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -303,9 +303,42 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   `read_pixels` → PNG (Read shows it). Not kept in the repo.
 - Not yet checked by hand at the machine: F1/F2/F12 in the window.
 
-**Next session: Phase 8 research** (ROADMAP Phase 8: determinism,
-record, replay, step). Research and benchmark first, record D57+, then
-build.
+**Phase 8 research decided** (D57–D63; numbers in DECISIONS):
+- D57: the runtime **records every tick from tick 0** (input + state
+  hash; ~5 MB an hour, <0.01 µs a tick), buffer in `Scope::Dev`. New
+  required **`Game::reset(&mut self, seed)`**: back to the first-tick
+  state; called before tick 0 and before each replay. Seed from
+  `Config::seed` / `KILN_SEED` (else the clock). F5 saves
+  `kiln-*.replay` on the export thread; F6 replays in session;
+  `KILN_REPLAY=path` plays a file at startup; at the end the player takes
+  over. Capture/quit requests are ignored while replaying.
+- D58: a tick record = its `InputState` + `WindowState` as a mask byte
+  plus the fields that changed / are non-zero (3–11 ns, 1–13 B a tick).
+  Actions are recomputed from the action map saved in the file.
+- D59: **`StateHasher`**: 512-byte block buffer → **XXH3-64**
+  (`xxhash-rust`, BSL-1.0, no deps), golden-tested; `-0.0`→`+0.0` and one
+  NaN (`x + 0.0`, branch-free). Provided `Game::hash_state(&self, h)`
+  (empty by default: replay warns). Every tick, 64-bit. 64 KB as slices
+  1.7 µs; field by field ~0.5 ns a field.
+- D60: file = `KILNRPLY`, layout version (refuse unknown), header length,
+  header (game, build id, kiln version, tick rate, seed, ticks, action
+  map), inputs, u64 hashes, XXH3 checksum. A build-id mismatch only warns.
+- D61: the crowd sim hashed identically on Linux/Windows, SSE2/AVX2/
+  AVX-512, debug/release; with std trig they differ from tick 1.
+  **`f32::min/max` of ±0 differ between debug and release** (the hasher
+  ignores the sign of zero). No driver sets FTZ/DAZ; check once a frame
+  (2.4 ns). Ban `Instant::now`/`SystemTime::now` in clippy (engine timing
+  sites allow per item). `render` must not change simulation state.
+- D62: F9 pause (render goes on, alpha frozen, presses dropped while
+  paused), F10 one tick; F5/F6/F9/F10 join `DebugKeys`.
+- D63: co-op note: lockstep (PoE offers it) fits crowds and needs exactly
+  this phase; rollback is too costly for crowds; client-server is the
+  usual ARPG choice. Nothing ruled out.
+
+**Next session: Phase 8 build** from D57–D63, then D64+ for as-built and
+measurements. The cross-OS replay test needs a recording in the repo
+(make it on Windows with scripted input or by hand) and CI checks it on
+both OSes.
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in

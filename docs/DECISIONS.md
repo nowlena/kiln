@@ -2897,3 +2897,354 @@ headless and saves the frame as a PNG): the graph, the three spread lines,
 the panel, the gizmo, the flame chart and the world labels all draw where
 expected. Not checked by hand at the machine yet: F1, F2 and F12 in the
 window, mouse-look with the overlay on.
+
+---
+
+## D57. Replays: a recorder that always runs from tick 0, and `Game::reset(seed)`
+
+*2026-12-08, Phase 8 research.*
+
+**Question:** a replay needs the same starting state, seed and per-tick
+input. When does recording start, and how does a replay get the game
+back to its starting state?
+
+**Options:**
+- **F5 starts recording mid-game.** The replay must then begin from the
+  game's state at that moment, so every game would need save and restore
+  (Handmade Hero's looped live code saves the whole game's memory).
+  kiln has no save system until Phase 12, and a field left out of a
+  hand-written save shows up as a mismatch on replay.
+- **Record from the first tick, always** (StarCraft II, Factorio and Doom
+  replays all start at the start of the game or level). The game only has
+  to be able to start again: one `reset` that puts its simulation in its
+  first-tick state from a seed. A bug is already recorded when it
+  happens; F5 just saves what was recorded.
+
+**Cost of always recording** (scratch program, D58's encoding,
+10-minute input streams; ns to record one tick, bytes per tick):
+
+| Input | ns per tick | Bytes per tick | MB per hour |
+|---|---|---|---|
+| Idle | 3.3 | 1.0 | 0.22 |
+| Walking (WASD, a change every second or so) | 3.5 | 1.6 | 0.34 |
+| Walking + mouse-look (motion 85% of ticks) | 5.2 | 8.3 | 1.80 |
+| ARPG: cursor moving 70% of ticks, clicks, skills | 7.0 | 12.9 | 2.79 |
+| Everything changing every tick (worst case) | 11.1 | 79.1 | 17.1 |
+
+Plus 8 bytes a tick of state hash (D59): 1.7 MB an hour. An hour of play
+is about 5 MB. Recording a tick costs less than a hundredth of a
+microsecond.
+
+**Decision:**
+- **The runtime records every tick from tick 0**, into a buffer it
+  owns: the input the tick saw (D58) and the game's state hash (D59). The
+  buffer starts at 1 MB and doubles when full (about once an hour),
+  counted under `Scope::Dev`, as F12's export is (D54). Kiln's own
+  per-frame count stays 0.
+- **`Game::reset(&mut self, seed: u64)`**, a required trait method: put
+  the simulation back to its first-tick state, deriving every random
+  stream from `seed`. The runtime calls it before tick 0 and before each
+  replay. GPU objects and loaded data can stay; only simulation state
+  must start over.
+- **The seed** is the runtime's: `Config::seed` (`None`: taken from the
+  clock at startup, which the runtime may read) and `KILN_SEED=n`. It is
+  saved with the recording.
+- **F5** saves the recording so far to `kiln-YYYYMMDD-HHMMSS.replay` on a
+  background thread (D54's export thread); **F6** replays the in-memory
+  recording in the session: `reset(seed)`, then each tick reads its
+  recorded input instead of the player's. `KILN_REPLAY=path` plays a
+  file from startup. When a replay reaches its last tick, the player takes
+  over and recording carries on from there.
+- During a replay the game's mouse-capture and quit requests are ignored
+  (the recording, not the window, says what the tick saw), and the
+  overlay shows `REPLAY tick / total`.
+- **Later (Phase 12):** with save and load, recordings can carry a
+  snapshot every N seconds, so a long session replays from the nearest
+  snapshot instead of from tick 0.
+
+---
+
+## D58. What a tick records: the input the tick saw, as changed fields
+
+*2026-12-08, Phase 8 research.*
+
+**What the tick sees** (`UpdateCtx`): `input` (the frame inputs folded
+into the tick's, D47), `actions` (computed from `input` and the action
+map), `dt` and `tick` (fixed), and `window` (size, scale, focus, minimized,
+mouse captured). The sandbox's flight already reads
+`window.mouse_captured`. So the record is the tick's `InputState` plus its
+`WindowState`. `actions` is not recorded: it is recomputed from the
+recorded input and the action map saved in the file header (D60), so a
+replay still works after the player rebinds a key.
+
+**Encodings measured** (scratch program; the streams of D57; ns and
+bytes per tick):
+
+| Input | Raw copy, 88 B | **Changed fields** | Toggle lists + i16 pairs | gzip -9 of raw (reference) |
+|---|---|---|---|---|
+| Idle | 5.3 ns, 88 B | **3.3 ns, 1.0 B** | 5.8 ns, 1.0 B | 0.3 B |
+| Walking | 5.3 ns, 88 B | **3.5 ns, 1.6 B** | 5.9 ns, 1.0 B | 0.4 B |
+| Walk + mouse-look | 5.3 ns, 88 B | **5.2 ns, 8.3 B** | 9.5 ns, 4.4 B | 2.9 B |
+| ARPG | 5.3 ns, 88 B | **7.0 ns, 12.9 B** | 12.0 ns, 6.8 B | 6.5 B |
+| Worst case | 5.3 ns, 88 B | **11.1 ns, 79 B** | 26.9 ns, 41 B | |
+
+- *Changed fields:* one mask byte, then each field that changed since the
+  previous tick (held keys, mouse buttons, cursor, window) or is non-zero
+  (presses, releases, motion, wheel), whole.
+- *Toggle lists:* keys as lists of key numbers, presses only when they
+  can't be derived from the held keys, whole-number pairs as `i16`.
+  Half the size, but twice the time and much more code.
+
+**Decision:** **changed fields**: the fastest, and the simplest to read
+back. The smaller encodings save under 1.5 MB an hour, less than the
+hashes take. No compression library: a later need (sharing replays
+online) can compress the file when it is written.
+
+---
+
+## D59. The state hash: XXH3-64, fed through a block buffer, every tick
+
+*2026-12-08, Phase 8 research.*
+
+**Question:** each tick the game hashes its simulation state; a replay
+compares its hashes with the recorded ones, and the first mismatch names
+the tick that went wrong. Which hash, how does the game feed it, how
+often, and how wide?
+
+**Not std's hasher:** `DefaultHasher`'s algorithm is unspecified and may
+change between Rust versions, and foldhash (hashbrown's) says the same.
+A recorded hash must stay valid forever, so the algorithm is fixed and
+pinned by a golden test.
+
+**Bulk speed** (scratch program, Linux, `target-cpu=native`; ns per hash,
+GB/s in brackets):
+
+| Bytes | FNV-1a | Fx (rustc's) | 1-lane multiply-fold | 3-lane multiply-fold | rapidhash v3 | **XXH3-64** |
+|---|---|---|---|---|---|---|
+| 80 | 37.6 (2.1) | 3.2 (25) | 2.7 (30) | 3.0 (27) | 2.4 (33) | 2.8 (28) |
+| 1 KB | 791 (1.3) | 106 (9.7) | 53 (19) | 24 (42) | 30 (35) | **9.9 (104)** |
+| 64 KB | 51,872 (1.3) | 8,063 (8.1) | 4,803 (14) | 1,717 (38) | 2,639 (25) | **433 (152)** |
+| 1 MB | 830,819 (1.3) | 129,175 (8.1) | 77,339 (14) | 27,473 (38) | 42,462 (25) | **7,331 (143)** |
+
+**How the game feeds it** (1,000 monsters × 16 fields = 64 KB of state;
+µs per hash):
+
+| | 4-lane multiply-fold | **XXH3** |
+|---|---|---|
+| Each field mixed in as written (Fx-style, one chain) | 15.9 | |
+| Fields written into a 512-byte block, blocks hashed | 8.8 | **7.5–7.9** |
+| 16 `f32` slices (structure of arrays) into blocks | 4.4 | **1.7** |
+| 1 MB as slices into blocks | 44 | **26** |
+| Same, `target-cpu=x86-64-v3` (AVX2, no AVX-512) | 46 | 30 |
+
+Writing field by field costs about 0.5 ns a field whatever the hash: the
+write itself is the cost. Slices are 4–5× faster. Phase 12's world keeps
+components in arrays, so slices are the path that matters. Turning NaN
+and `-0.0` into one value each (below) costs 2–3% on slices (1.74 against
+1.70 µs) and nothing on fields. Branch-free form: `y = x + 0.0` turns
+`-0.0` into `+0.0`, then one NaN replaces any NaN; the compiler
+vectorizes it. (Testing `x == 0.0` with a branch instead cost 30% on
+fields.)
+
+**Width and collision odds:** with 64 bits, the chance that a diverged
+state hashes equal on a given tick is 2⁻⁶⁴. A divergence persists, so it
+is seen on its first tick or the next. 32 bits would also do, but would
+only save 0.9 MB an hour.
+
+**Decision:**
+- **`StateHasher`**: values are written into a 512-byte block buffer
+  (`write_u32`, `write_u64`, `write_f32`, `write_bool`, and slice
+  versions `write_f32s`, `write_u32s`, ...). Each full block goes to
+  **XXH3-64** from the `xxhash-rust` crate (pure Rust, no dependencies,
+  BSL-1.0, output fixed by the XXH3 spec). A golden test pins its output.
+  No allocation.
+- **Floats are made canonical before hashing:** every NaN becomes one
+  NaN and `-0.0` becomes `+0.0`. Rust leaves NaN bit patterns
+  unspecified (RFC 3514). `f32::min`/`max` may return either zero for
+  `-0.0` vs `+0.0`, and do differ between debug and release builds
+  (D61). Neither is a real divergence; when one leads to a different
+  result later, the hash sees that result.
+- **`Game::hash_state(&self, h: &mut StateHasher)`**, a provided method
+  that hashes nothing by default. The runtime calls it after every tick
+  and records the 64-bit result. When a game hashes nothing, a replay
+  says once that it can't check for divergence.
+- **Every tick.** 64 KB costs 2–8 µs, under 0.05% of a 60 Hz frame.
+- A replay reports the first tick whose hash differs, on the console and
+  on the overlay, and keeps playing (what follows may still be useful to
+  watch).
+
+**Sources:** RFC 3514, "float semantics":
+<https://rust-lang.github.io/rfcs/3514-float-semantics.html>; rapidhash's
+README (its SMHasher3 claims): <https://github.com/Nicoshev/rapidhash>;
+XXH3 in Rust: <https://crates.io/crates/xxhash-rust>.
+
+---
+
+## D60. The replay file: one binary file, versioned twice
+
+*2026-12-08, Phase 8 research.*
+
+**Two kinds of version:**
+- **The file's layout** changes when kiln changes how it writes replays.
+  A reader can't guess at an unknown layout, so it refuses one, with a
+  clear message.
+- **The game's code** changes far more often, and any change to the
+  simulation can make an old replay play out differently. StarCraft II and
+  Factorio keep replays tied to the build that made them (a mismatched
+  version won't play). kiln is a debugging tool first, so it plays the
+  replay anyway with a warning, and the hashes show whether and where the
+  new code differs. That is itself useful for checking that a refactor
+  changed nothing.
+
+**Decision:** little-endian binary, written and read by hand (no serde):
+
+```text
+"KILNRPLY"          8 bytes, the magic
+layout version      u32 (1); a reader refuses others
+header length       u32, so a newer header can add fields an older reader skips
+header:             game name, game build id (Config::build_id: the game's
+                    version, ideally with its git commit), kiln's version,
+                    ticks per second, seed, tick count, the action map
+inputs              u64 length + D58's bytes
+hashes              u64 per tick (D59)
+checksum            XXH3-64 of everything before it
+```
+
+A file whose checksum fails is refused (a cut-off copy, a bad disk). A
+build id that differs is a warning. The action map is saved as plain
+bindings (control, action), so a replay doesn't depend on the player's
+current key bindings.
+
+---
+
+## D61. What keeps a tick deterministic, and what guards it
+
+*2026-12-08, Phase 8 research.*
+
+**Evidence: the same simulation on every build** (scratch program: 1,000
+monsters chasing a scripted player, poison, slows, decay, respawns from
+an `Rng`, an order-dependent separation pass, a vectorizable sum, a
+quaternion, a matrix inverse; XXH3 of every tick's state, folded over
+20,000 ticks):
+
+| Build | kiln's `sin`/`cos` | std's `sin`/`cos` |
+|---|---|---|
+| Linux, release, `target-cpu=native` (AVX-512) | `699d4cc07781ff23` | `3ac7ee71e38a7855` |
+| Linux, release, `x86-64` (SSE2 only) | `699d4cc07781ff23` | |
+| Linux, release, `x86-64-v4` | `699d4cc07781ff23` | |
+| Linux, debug (opt-level 0) and opt-level 1 | `699d4cc07781ff23` | |
+| Windows (gnullvm), release, native | `699d4cc07781ff23` | `c2fd81198b82c562` |
+| Windows, release, `x86-64` | `699d4cc07781ff23` | |
+
+With kiln's maths, every build agrees bit for bit: two OSes, SSE2 to
+AVX-512, debug to release. With std's trig, Linux and Windows differ **from
+the first tick**. One last-bit difference in one monster's `sin` is
+enough. D6 and D30 were right, and Rust/LLVM neither fuse `a * b + c` nor
+reorder float sums without being told, so vector width doesn't matter.
+
+**Found: `f32::min` and `max` with signed zeros differ between builds.**
+`(-0.0).min(0.0)` and a vectorized `min` over a slice give:
+
+| | `(-0.0).min(0.0)` / `0.0.min(-0.0)` | `min` over a slice of ±0 |
+|---|---|---|
+| release (Linux = Windows) | `0.0` / `0.0` | `-0.0` |
+| opt-level 1 (kiln's `dev`) | `0.0` / `0.0` | `0.0` |
+| opt-level 0 | `0.0` / `-0.0` | `0.0` |
+
+Rust documents this ("either may be returned"). The two zeros compare
+equal, so a simulation almost never notices. The hasher treats them as
+one value (D59). `f32::minimum` (which orders them) isn't stable in Rust
+1.100.1.
+
+**Found: no GPU driver here turns on flush-to-zero.** Denormals still
+work on the main thread after opening the device (Vulkan and DX12 on the
+RTX 5070 Ti, Vulkan on llvmpipe) and after closing it. Some DLLs (audio
+plugins, injected overlays) are known to set FTZ/DAZ, which changes
+float results. A safe check (`MIN_POSITIVE * 0.5 != 0` and a denormal
+input `!= 0`, through `black_box`) costs 2.4 ns.
+
+**Decision: the rules, and what enforces each:**
+
+| Rule | Enforced by |
+|---|---|
+| No platform maths functions | clippy (D30), and now the cross-OS replay test |
+| **The simulation never reads the clock**: no `Instant::now` / `SystemTime::now` in game code | clippy `disallowed-methods` bans both; the engine's few timing sites (platform, trace, export) allow it per item with a reason; benchmarks and tests too |
+| No iteration over hash maps (their order is random per process) | clippy (D1) |
+| No decisions on pointer addresses (they change each run) | the replay test; documented |
+| Threads combine results in a fixed order (by job index, never by which finished first) | Phase 9's job system, by design |
+| `render` doesn't change simulation state (it runs a different number of times per tick on each machine) | the replay hashes; documented on `Game::render` |
+| The tick sees only `UpdateCtx`: input and window state recorded per tick (D58) | the type |
+| Denormals stay on | the runtime checks once a frame (2.4 ns); if one is flushed it says so once, naming the likely cause |
+| A recorded replay plays bit-identically on Linux and Windows | a test in CI on both, against hashes in a file in the repo |
+
+CI's two machines are themselves a test of codegen: each builds with
+`target-cpu=native` for whatever CPU GitHub gives it, and Windows CI
+builds with MSVC's linker and C runtime.
+
+**Sources:** Rust's `f32::min` documentation (signed zeros); Glenn
+Fiedler, "Floating Point Determinism":
+<https://gafferongames.com/post/floating_point_determinism/>.
+
+---
+
+## D62. Pause and step, and the new debug keys
+
+*2026-12-08, Phase 8 research.*
+
+**Decision:**
+- **F9 pauses the simulation; rendering goes on.** The clock stops
+  handing out ticks and keeps its leftover time, so `alpha` holds still
+  and the picture freezes between the same two ticks. While paused, each
+  frame's presses, motion and wheel are thrown away (held keys are kept).
+  Otherwise they would pile up and all arrive in the first tick after
+  unpausing.
+- **F10 runs exactly one tick** while paused, with this frame's input:
+  hold W and tap F10 to walk one tick at a time.
+- Ticks that don't run aren't recorded, so a paused, stepped session
+  replays exactly. Pause and step work during a replay too: stop just
+  before the tick that diverged, then step into it.
+- F5 save the recording, F6 replay it, F9 pause, F10 step join F1, F2 and
+  F12 in `DebugKeys`, taken from the game's input like the others (D52).
+  Each can be changed or turned off.
+- The overlay shows `PAUSED`, `REPLAY tick / total`, and, after a
+  mismatch, `DIVERGED at tick n`.
+
+---
+
+## D63. For later: what co-op networking would need
+
+*2026-12-08, Phase 8 research.* No networking is built; ROADMAP asks
+whether Phase 8's determinism would serve it.
+
+**The three ways:**
+- **Deterministic lockstep:** send only inputs; every machine simulates
+  everything. Bandwidth grows with players, not monsters (Glenn Fiedler,
+  "Deterministic Lockstep"), so it suits crowds. Every input waits for
+  every player's input for its tick (input delay ≈ the slowest
+  connection). Factorio runs entirely on it and catches desyncs by
+  comparing state checksums. **Path of Exile, an ARPG with crowds, offers
+  it** as one networking mode ("lockstep" against "predictive").
+- **Rollback (GGPO):** predict the others' input, then re-simulate the
+  last few ticks when the real input arrives. The 1,000-monster scratch
+  simulation takes 12.5 µs a tick; a real one, with physics, AI and
+  pathfinding, will take much more. Re-simulating 8 ticks in every frame
+  multiplies that cost by up to 8, and needs a full snapshot and restore
+  every tick. Built for fighting games with two characters, not crowds.
+- **Client-server with prediction:** one machine (a player hosting, or a
+  server) owns the simulation and sends state; each player predicts their
+  own character. The usual choice for ARPGs, at bandwidth that grows with
+  what's on screen.
+
+**What Phase 8 gives each:** lockstep needs exactly this phase: the
+simulation driven only by per-tick input, bit-identical across OSes and
+CPUs, and per-tick state hashes to detect a desync on its first tick.
+Rollback would also need cheap snapshots (Phase 12). Client-server doesn't
+need determinism, but uses replays and hashes for debugging. **Nothing in
+kiln rules out any of the three.** Choose when co-op is decided; lockstep
+with prediction of the player's own character (PoE's approach) is the
+natural first thing to try with this engine.
+
+**Sources:** <https://gafferongames.com/post/deterministic_lockstep/>;
+Factorio's wiki, "Desynchronization":
+<https://wiki.factorio.com/Desynchronization>; Path of Exile wiki,
+"Networking mode": <https://poewiki.net/wiki/Desync>.

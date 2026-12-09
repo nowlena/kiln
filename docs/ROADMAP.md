@@ -511,6 +511,11 @@ client-server; see the target game above). No networking is built here.
 **Done when:** a session recorded on one OS replays bit-identically on the
 other, and CI proves it on every push.
 
+**Research done** (D57–D63): record from tick 0 and restart with
+`Game::reset(seed)`; changed-field tick records; XXH3 state hashes every
+tick; a versioned binary file; the determinism rules and their guards;
+pause and step; a note on co-op networking. Build next.
+
 ---
 
 ## Phase 9: `kiln-jobs` and the frame arena
