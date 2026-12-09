@@ -121,7 +121,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D71)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D80)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -395,9 +395,9 @@ a crash there again, the last `gpu: <name> ...` line names the test.
   times 5–8× worse. Wait for 30 s of >92% idle in `/proc/stat` first
   (a 10-line script; D66, D73).
 
-**CI for the Phase 9 push (5148023, 2026-12-09):** the Linux and
-Windows jobs passed. The new `miri` job's result isn't confirmed yet:
-ask the user.
+**CI for the Phase 9 push (5148023, 2026-12-09):** the Linux,
+Windows and `miri` jobs all passed (confirmed 2026-12-09). The Phase 10
+research push (96263c4) was running: ask the user for its result.
 
 **Phase 10 research decided** (D74–D80; numbers in DECISIONS):
 - D74: **GPU-driven.** Instances are GPU-resident slots (uploaded only
@@ -440,7 +440,55 @@ ask the user.
   (100,000 cubes 623 vs 332 µs); 8 draws of 12,500 match within 4%.
   The build's benchmark checks it. Vulkan stays the Windows default.
 
-**Next: the Phase 10 build** (steps in ROADMAP; D74–D80).
+**Next session: the Phase 10 build** (steps in ROADMAP; D74–D80;
+decisions from D81). A suggested order, each step tested before the next:
+1. `kiln-core` (layer 0): `Handle<T>`, `Pool<T>` (free list, retire on
+   generation wrap), unit + property tests (insert/remove/reuse never
+   lets a stale handle match).
+2. `kiln-math`: `Frustum` (5 planes from a reversed infinite
+   view-projection, sphere test). Then **D80's to-do first**: `cargo bench
+   -p kiln-math` under `native` and `x86-64-v3`, and find out why AVX-512
+   builds matrices 2.5–3× slower (`from_scale_rotation_translation`);
+   record the finding as a decision.
+3. Render targets (D78): HDR `Rgba16Float` + `Depth32Float` (cleared to
+   0, `Greater`) + MSAA 4× with `resolve_target`, a PBR Neutral tonemap
+   pass into the surface's `*Srgb` format, overlay after it. 3D lines and
+   debug draw move into the depth-tested HDR pass (they need sample count
+   and depth format to match). `Config` gains an MSAA switch.
+4. Meshes (D76): 24-byte vertex, shared vertex + `u16` index buffers
+   (`base_vertex`), a `u32` pool for big meshes; `add`/`replace`/`remove`
+   behind handles; built-in cube, sphere, plane in strip order.
+5. Instances (D74, D75): 48-byte GPU-resident records + 4-byte batch
+   number, uploaded only when changed (built in normal memory, copied in
+   ≥16 KB blocks through the belt); the cull compute pass (workgroups of
+   64, atomic counts into per-batch regions); one
+   `multi_draw_indexed_indirect` per pipeline; the no-
+   `INDIRECT_FIRST_INSTANCE` fallback. One Lambert + ambient material
+   that reads the tint and the four effect values.
+6. Counters (submitted, culled, draws, triangles) into the overlay; the
+   `kiln-render` bench (CPU, GPU, allocs; Vulkan and DX12, which also
+   answers D74's open DX12 single-draw question); CPU benches both ways.
+7. The sandbox demo: fly through 100,000 lit cubes at 60 fps, 0 kiln
+   allocations (`zero_alloc` must still pass).
+
+Notes for the build:
+- **The research scratch programs are gone** with the old scratchpad.
+  Their setup is in D74–D78: offscreen 1920 × 1080, timestamp queries per
+  pass, p50 of 120 frames after 20 warm-up, waiting for the GPU each
+  frame; 100,000 cubes in a 400 × 40 × 400 m box, cameras *forward*
+  (eye (0, 2, 0), looking (0.3, −0.1, −1)), *overview* and *sky*. The
+  GPU's visible count must equal the CPU `Frustum`'s exactly: make that
+  a GPU test.
+- wgpu 31 API: `get_mapped_range()` returns a `Result`; mapped writes go
+  through `WriteOnly` (`slice`, `split_at`, `copy_from_slice`); indirect
+  validation is `WGPU_VALIDATION_INDIRECT_CALL` (on in release).
+- **Don't change the sandbox's simulation** (its crowd and flight) unless
+  you mean to: that means re-recording `tests/data/flight.replay` on
+  Windows. Rendering the crowd as instances changes no simulation state.
+- The GPU timing and anything readback-related must also run on the RTX
+  (`cargo wtest`); llvmpipe hides timing bugs.
+- Record the edit-to-run times (D28) and write "as built" and
+  "measurements" decisions at the end, as Phases 8 and 9 did.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept
