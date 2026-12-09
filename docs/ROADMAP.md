@@ -20,8 +20,44 @@ build the renderer and the tools on top.
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
 
-**The game it is heading for** (the user's direction, 2026-12-08; nothing
-is fixed yet): a **3D action RPG** seen from above. Fights against crowds
+**The games it is heading for** (the user's direction; nothing is fixed
+yet). In order (2026-12-09):
+1. **First: a vertical shoot-'em-up** (Phase 15), in the genre of the
+   Strike Gunner (STG) the user grew up with: a ship flying up through
+   scrolling levels, picking up weapons and abilities, blasting waves of
+   enemies. An original game in the genre. Chosen first because it
+   stresses what an engine must get right early (thousands of moving
+   objects, a steady frame rate, tight controls) and because it is quick
+   to iterate on, a good way to explore game design.
+2. **Second: a maze tower defense.** A map generated from a seed, mobs
+   walking a path shown on the ground, and the player placing towers to
+   lengthen that path ("mazing") but never block it, then killing the
+   mobs on the way.
+3. **Later: the 3D action RPG** below, the biggest and longest-term game.
+
+What the shoot-'em-up needs:
+- **Hundreds to thousands of bullets and enemies:** instanced drawing
+  (Phase 10), ticked on the job pool (Phase 9), collision on a uniform
+  grid of circles and boxes (Phase 13).
+- **Tight controls:** input age under 0.4 ms already (D25); a gamepad.
+- **Enemy waves and bullet patterns as data or scripts run on the fixed
+  tick:** a whole run replays exactly (Phase 8), which makes "how did
+  that hit me?" answerable.
+- **Scrolling levels, pickups, weapon upgrades; sound for every shot and
+  hit** (Phase 14); a score and a HUD (simple text exists already).
+
+What the tower defense needs beyond the action RPG's list:
+- **A path that can be lengthened but never blocked:** a grid **flow
+  field** (every cell knows the way to the goal; all mobs share it),
+  rebuilt when a tower is placed, which is refused if it would seal off
+  the goal or trap a mob (Phase 13b).
+- **Generated maps:** navigation and terrain meshes built **at run time**
+  from the seed, not baked offline (Phases 10, 13b). The seed makes the
+  map the same on every machine, so replays and co-op still work.
+- **Picking a grid cell** under the mouse: a ray against the ground
+  (Phase 10 or 13).
+
+**The action RPG** (2026-12-08): a **3D action RPG** seen from above. Fights against crowds
 of monsters, levelling up, and **effects that decay, slow and drain**
 (poison that eats away at a monster's health and its look, slows that
 visibly drag it down, life drained across to the player), growing bigger
@@ -81,9 +117,9 @@ edit-to-run time checked against its budget (D28).
 | 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded |
 | 12 | `kiln-world` | Entities, scenes, save and load |
 | 13 | `kiln-physics` | Collision, ray casts, a character controller |
-| 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move |
+| 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move (after Phase 15: the shoot-'em-up doesn't need it, the tower defense does) |
 | 14 | `kiln-audio` | Mixed, positional sound |
-| 15 | First game | A small complete game |
+| 15 | First game | A small complete game: a vertical shoot-'em-up |
 | 16 | Lighting, materials, effects | PBR, shadows, post-processing, particles, decals |
 | 17 | `kiln-anim` | Skeletal animation |
 | 18 | UI and fonts | Menus, HUDs, sharp text |
@@ -625,6 +661,9 @@ are written for `ctx.jobs` from the start.
 - **Per-instance shader values** (a tint, a 0–1 "decay" amount and the
   like) carried in the instance data, so one material shows a monster at
   every stage of an effect (the target game's poison and decay looks).
+- **Meshes built at run time** as well as loaded: the tower defense
+  (the second game) generates its terrain from a seed (2026-12-09). Uploading and replacing
+  a mesh while the game runs must be as easy as a built-in one.
 
 **Steps:**
 1. Depth buffer (`Depth32Float`, reversed, D5), an HDR colour target, and a
@@ -752,7 +791,9 @@ through walls, identically in a replay on both operating systems.
 ## Phase 13b: `kiln-nav`: pathfinding
 
 Added for the target game (2026-12-08); numbered 13b so the phase numbers
-DECISIONS cites stay valid.
+DECISIONS cites stay valid. **Built after Phase 15** (2026-12-09): the
+first game, a shoot-'em-up, doesn't need pathfinding; the tower defense
+after it does.
 
 **Engine ideas:** monsters walk around walls to reach the player, and a
 click on the ground moves the player there. A navigation grid or navmesh
@@ -762,6 +803,9 @@ don't pile into one spot.
 **Research first:** grid against navmesh (bake time, memory, path
 quality); A* with precomputed data and no per-query allocation; crowd
 avoidance and flow fields for hundreds of monsters chasing one target;
+**for the tower defense (the second game): a grid flow field built at
+run time on a generated map, rebuilt when a tower is placed, and a fast
+"would this block the path or trap a mob?" check before placing**;
 per-agent speed so slows affect movement; deterministic results (Phase
 8); queries on the job system. Compare against `recast`-style navmeshes
 as the baseline.
@@ -790,10 +834,14 @@ while the frame rate swings, and the callback allocates nothing.
 ## Phase 15: the first real game
 
 `games/<name>`, depending only on `kiln`. Small but complete: a menu, a
-level, win and lose, sound, a gamepad. What it is, is your call. One
-option: a small slice of the target action RPG (one dungeon floor, a few
-monster types, a poison skill, loot), which would exercise nearly every
-system.
+level, win and lose, sound, a gamepad. **The user's choice (2026-12-09):
+a vertical shoot-'em-up** (see "The games it is heading for"): a ship,
+weapon pickups, scrolling levels, waves of enemies and their bullets.
+It stresses the engine where it matters first (thousands of objects at
+a steady frame rate, input latency) and is quick to iterate on, which
+suits exploring game design. Its specifics get explored before the phase
+starts. The maze tower defense comes after it (with Phase 13b), then the
+action RPG.
 
 **Budgets to hold:**
 - 0 kiln allocations per frame after loading

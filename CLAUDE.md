@@ -115,9 +115,12 @@ only while the user is at the machine.
 
 ## Where things are
 
-- `docs/ROADMAP.md`: the phases, which are done, and **the game kiln is
-  heading for** (a 3D action RPG with decay, slow and drain effects;
-  each phase's research checks it stays possible)
+- `docs/ROADMAP.md`: the phases, which are done, and **the games kiln is
+  heading for**: first a vertical shoot-'em-up (Phase 15), then a maze
+  tower defense (generated maps, towers that lengthen but never block
+  the mobs' path; Phase 13b comes before it), later a 3D action RPG with
+  decay, slow and drain effects. Each phase's research checks they stay
+  possible.
 - `docs/DECISIONS.md`: every decision with its evidence (D1–D71)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -391,6 +394,10 @@ a crash there again, the last `gpu: <name> ...` line names the test.
   vitest suites that take most cores, which made one sandbox run's job
   times 5–8× worse. Wait for 30 s of >92% idle in `/proc/stat` first
   (a 10-line script; D66, D73).
+
+**CI for the Phase 9 push (5148023, 2026-12-09):** the Linux and
+Windows jobs passed. The new `miri` job's result isn't confirmed yet:
+ask the user.
 
 **Next session: Phase 10 research** (3D meshes: the core scene
 renderer). Research first, D74+.
