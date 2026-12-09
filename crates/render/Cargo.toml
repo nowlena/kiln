@@ -27,9 +27,12 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 bench = false
 
 # Headless GPU tests: render offscreen and read the pixels back. One test
-# program for the crate, so wgpu is linked once (D28).
+# program for the crate, so wgpu is linked once (D28). A plain program:
+# it runs the tests in turn and closes the GPU before exiting (see its
+# docs).
 [[test]]
 name = "gpu"
+harness = false
 
 # `cargo bench -p kiln-render`: CPU cost of submitting draws (D21's table).
 [[bench]]

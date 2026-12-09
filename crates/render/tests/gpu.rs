@@ -4,29 +4,159 @@
 //! They need a GPU, but a software one is enough (llvmpipe on Linux, WARP
 //! on Windows). On a machine with none at all they print a note and pass,
 //! unless `KILN_REQUIRE_GPU=1` is set (CI sets it), when they fail.
+//!
+//! A plain program, not the test framework (`harness = false`): it runs
+//! the tests one after another on one GPU, printing each name before it
+//! starts, and closes the GPU before it exits. CI once saw this program
+//! die of a segfault inside the driver (llvmpipe, Phase 7's push, never
+//! reproduced in 500 runs here), with no way to tell which test was
+//! running. The framework ran the tests on several threads at once and
+//! left its shared GPU open at exit, both known ways to trip llvmpipe.
+//! Now a crash names its test, and nothing is left running at exit. The
+//! tests take 0.5 s either way.
+//!
+//! `cargo test -p kiln-render --test gpu -- text` runs the tests whose
+//! names contain "text".
 
 use kiln_math::{Color, LinearRgba, Mat4, Vec2, Vec3};
 use kiln_render::{
     Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Offscreen, Pass,
     Triangle, TriangleRenderer,
 };
-use std::sync::OnceLock;
+use std::io::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// One GPU shared by every test (opening one takes tens of milliseconds).
-fn gpu() -> Option<&'static Gpu> {
-    static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| match Gpu::headless() {
-        Ok(g) => {
-            eprintln!("GPU tests on {}", g.info());
-            Some(g)
+/// A test that draws: it gets the shared GPU.
+type GpuTest = fn(&Gpu);
+
+/// Every test, by name. The shader check needs no GPU.
+const TESTS: &[(&str, GpuTest)] = &[
+    (
+        "clears_every_pixel_to_the_exact_colour",
+        clears_every_pixel_to_the_exact_colour,
+    ),
+    (
+        "linear_colours_are_encoded_to_srgb",
+        linear_colours_are_encoded_to_srgb,
+    ),
+    (
+        "a_triangle_lands_where_expected_pointing_up",
+        a_triangle_lands_where_expected_pointing_up,
+    ),
+    (
+        "rotation_turns_counter_clockwise",
+        rotation_turns_counter_clockwise,
+    ),
+    (
+        "shapes_keep_their_proportions_in_a_wide_target",
+        shapes_keep_their_proportions_in_a_wide_target,
+    ),
+    (
+        "later_triangles_draw_on_top_and_the_buffer_grows",
+        later_triangles_draw_on_top_and_the_buffer_grows,
+    ),
+    (
+        "ten_thousand_triangles_in_one_draw",
+        ten_thousand_triangles_in_one_draw,
+    ),
+    (
+        "a_rect_covers_exactly_its_pixels",
+        a_rect_covers_exactly_its_pixels,
+    ),
+    ("text_matches_the_font_bitmap", text_matches_the_font_bitmap),
+    (
+        "a_one_pixel_line_is_crisp_across_and_soft_at_the_ends",
+        a_one_pixel_line_is_crisp_across_and_soft_at_the_ends,
+    ),
+    (
+        "draw_order_is_kept_across_rects_lines_and_text",
+        draw_order_is_kept_across_rects_lines_and_text,
+    ),
+    ("alpha_blends_in_linear_space", alpha_blends_in_linear_space),
+    (
+        "several_draws_and_passes_in_one_frame",
+        several_draws_and_passes_in_one_frame,
+    ),
+    (
+        "lines_3d_project_and_clip_at_the_near_plane",
+        lines_3d_project_and_clip_at_the_near_plane,
+    ),
+    (
+        "the_gpu_timer_reports_frame_times",
+        the_gpu_timer_reports_frame_times,
+    ),
+    (
+        "frames_on_several_threads_at_once",
+        frames_on_several_threads_at_once,
+    ),
+    (
+        "a_lost_gpu_is_rebuilt_and_draws_again",
+        a_lost_gpu_is_rebuilt_and_draws_again,
+    ),
+];
+
+fn main() {
+    // Arguments not starting with '-' filter by name, as libtest's do;
+    // flags (`--quiet`, `--nocapture`, `--test-threads 1`) are ignored.
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-') && !a.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    let wanted =
+        |name: &str| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str()));
+    let mut failed: Vec<&str> = Vec::new();
+    let mut ran = 0;
+    let mut run = |name: &'static str, f: &mut dyn FnMut()| {
+        if !wanted(name) {
+            return;
+        }
+        // Printed before it starts, so a crash shows which test it was.
+        eprint!("gpu: {name} ... ");
+        let _ = std::io::stderr().flush();
+        ran += 1;
+        if catch_unwind(AssertUnwindSafe(f)).is_ok() {
+            eprintln!("ok");
+        } else {
+            eprintln!("FAILED");
+            failed.push(name);
+        }
+    };
+    run(
+        "every_shader_file_is_valid_wgsl",
+        &mut every_shader_file_is_valid_wgsl,
+    );
+    match Gpu::headless() {
+        Ok(gpu) => {
+            eprintln!("gpu: on {}", gpu.info());
+            for &(name, test) in TESTS {
+                run(name, &mut || {
+                    test(&gpu);
+                    // Nothing left running when the next test starts.
+                    gpu.wait_idle();
+                });
+            }
+            gpu.wait_idle();
+            // The GPU closes here, before the program exits.
+            drop(gpu);
         }
         Err(e) if std::env::var_os("KILN_REQUIRE_GPU").is_none() => {
-            eprintln!("skipping GPU tests: {e}");
-            None
+            eprintln!("gpu: skipping the GPU tests: {e}");
         }
-        Err(e) => panic!("KILN_REQUIRE_GPU is set, but {e}"),
-    })
-    .as_ref()
+        Err(e) => {
+            eprintln!("gpu: KILN_REQUIRE_GPU is set, but {e}");
+            std::process::exit(1);
+        }
+    }
+    if failed.is_empty() {
+        eprintln!("gpu: ok ({ran} tests)");
+    } else {
+        eprintln!(
+            "gpu: {} of {ran} FAILED: {}",
+            failed.len(),
+            failed.join(", ")
+        );
+        std::process::exit(1);
+    }
 }
 
 const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -75,16 +205,12 @@ fn px(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     pixels[i..i + 4].try_into().unwrap()
 }
 
-#[test]
-fn clears_every_pixel_to_the_exact_colour() {
-    let Some(gpu) = gpu() else { return };
+fn clears_every_pixel_to_the_exact_colour(gpu: &Gpu) {
     let pixels = render(gpu, 33, 17, [1.0, 0.0, 1.0, 1.0], &[]);
     assert!(pixels.chunks(4).all(|p| p == [255, 0, 255, 255]));
 }
 
-#[test]
-fn linear_colours_are_encoded_to_srgb() {
-    let Some(gpu) = gpu() else { return };
+fn linear_colours_are_encoded_to_srgb(gpu: &Gpu) {
     // Linear 0.5 is sRGB 0.7354, which is byte 187.5: the GPU may round
     // either way.
     let pixels = render(gpu, 4, 4, [0.5, 0.5, 0.5, 1.0], &[]);
@@ -95,9 +221,7 @@ fn linear_colours_are_encoded_to_srgb() {
 
 /// A 64 × 64 target is 2 view units tall: 32 pixels per unit, centre at
 /// pixel (32, 32), and +y is up (smaller rows).
-#[test]
-fn a_triangle_lands_where_expected_pointing_up() {
-    let Some(gpu) = gpu() else { return };
+fn a_triangle_lands_where_expected_pointing_up(gpu: &Gpu) {
     let t = Triangle {
         center: [0.0, 0.0],
         size: 0.5, // apex at y = 0.5 (row 16), base at y = -0.25 (row 40)
@@ -127,9 +251,7 @@ fn a_triangle_lands_where_expected_pointing_up() {
     }
 }
 
-#[test]
-fn rotation_turns_counter_clockwise() {
-    let Some(gpu) = gpu() else { return };
+fn rotation_turns_counter_clockwise(gpu: &Gpu) {
     let down = Triangle {
         size: 0.5,
         rotation: std::f32::consts::PI,
@@ -158,9 +280,7 @@ fn rotation_turns_counter_clockwise() {
 /// A 128 × 64 target has aspect 2: x runs from -2 to 2 view units, still
 /// 32 pixels per unit. A triangle there is pixel for pixel the same shape
 /// as in a square target.
-#[test]
-fn shapes_keep_their_proportions_in_a_wide_target() {
-    let Some(gpu) = gpu() else { return };
+fn shapes_keep_their_proportions_in_a_wide_target(gpu: &Gpu) {
     let t = Triangle {
         size: 0.4,
         rotation: 0.3,
@@ -201,9 +321,7 @@ fn shapes_keep_their_proportions_in_a_wide_target() {
     );
 }
 
-#[test]
-fn later_triangles_draw_on_top_and_the_buffer_grows() {
-    let Some(gpu) = gpu() else { return };
+fn later_triangles_draw_on_top_and_the_buffer_grows(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     let mut r = TriangleRenderer::new(gpu, target.format(), 1);
     let under = Triangle {
@@ -236,9 +354,7 @@ fn later_triangles_draw_on_top_and_the_buffer_grows() {
     assert!(p.chunks(4).all(|c| c == [0, 0, 0, 255]));
 }
 
-#[test]
-fn ten_thousand_triangles_in_one_draw() {
-    let Some(gpu) = gpu() else { return };
+fn ten_thousand_triangles_in_one_draw(gpu: &Gpu) {
     // A 100 × 100 grid of tiny triangles, one per 4 × 4 pixel cell of a
     // 400 × 400 target.
     let mut ts = Vec::with_capacity(10_000);
@@ -273,9 +389,7 @@ const BLACK_PX: [u8; 4] = [0, 0, 0, 255];
 
 /// A rect with whole-pixel edges covers exactly its pixels, on every GPU
 /// (D37), and nothing else.
-#[test]
-fn a_rect_covers_exactly_its_pixels() {
-    let Some(gpu) = gpu() else { return };
+fn a_rect_covers_exactly_its_pixels(gpu: &Gpu) {
     let mut c = Canvas::new();
     c.rect(Vec2::new(3.0, 5.0), Vec2::new(7.0, 4.0), Color::WHITE);
     let p = render_canvas(gpu, 16, 16, &c);
@@ -289,9 +403,7 @@ fn a_rect_covers_exactly_its_pixels() {
 }
 
 /// Text comes out pixel for pixel as the font's bitmap, at scale 1 and 3.
-#[test]
-fn text_matches_the_font_bitmap() {
-    let Some(gpu) = gpu() else { return };
+fn text_matches_the_font_bitmap(gpu: &Gpu) {
     // 'T' in Spleen 5x8: a five-pixel bar on row 1, then a stem in column 2.
     let rows: [u8; 8] = [0x00, 0xF8, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00];
     for scale in [1u32, 3] {
@@ -318,9 +430,7 @@ fn text_matches_the_font_bitmap() {
 
 /// A 1-pixel line along a row of pixel centres covers that row fully and
 /// leaves the rows beside it untouched; its ends are softened.
-#[test]
-fn a_one_pixel_line_is_crisp_across_and_soft_at_the_ends() {
-    let Some(gpu) = gpu() else { return };
+fn a_one_pixel_line_is_crisp_across_and_soft_at_the_ends(gpu: &Gpu) {
     let mut c = Canvas::new();
     c.line(
         Vec2::new(4.0, 10.5),
@@ -352,9 +462,7 @@ fn a_one_pixel_line_is_crisp_across_and_soft_at_the_ends() {
 
 /// Later primitives draw over earlier ones, whatever their kind: one draw
 /// keeps the order (D37).
-#[test]
-fn draw_order_is_kept_across_rects_lines_and_text() {
-    let Some(gpu) = gpu() else { return };
+fn draw_order_is_kept_across_rects_lines_and_text(gpu: &Gpu) {
     let mut c = Canvas::new();
     c.rect(Vec2::new(0.0, 0.0), Vec2::new(16.0, 16.0), Color::RED);
     c.line(Vec2::new(0.0, 8.5), Vec2::new(16.0, 8.5), 3.0, Color::GREEN);
@@ -367,9 +475,7 @@ fn draw_order_is_kept_across_rects_lines_and_text() {
 
 /// Straight alpha in, premultiplied blending: half-transparent white over
 /// black is linear 0.5, sRGB 188.
-#[test]
-fn alpha_blends_in_linear_space() {
-    let Some(gpu) = gpu() else { return };
+fn alpha_blends_in_linear_space(gpu: &Gpu) {
     let mut c = Canvas::new();
     c.rect(
         Vec2::ZERO,
@@ -384,9 +490,7 @@ fn alpha_blends_in_linear_space() {
 
 /// Several draws and passes in one frame each keep their own data: uploads
 /// don't overwrite each other.
-#[test]
-fn several_draws_and_passes_in_one_frame() {
-    let Some(gpu) = gpu() else { return };
+fn several_draws_and_passes_in_one_frame(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 16, 16);
     let mut r = CanvasRenderer::new(gpu, target.format(), 1);
     let (mut a, mut b, mut d) = (Canvas::new(), Canvas::new(), Canvas::new());
@@ -422,9 +526,7 @@ fn several_draws_and_passes_in_one_frame() {
 /// A 3D line through the camera's view lands where the projection says;
 /// a line partly behind the camera is cut at the near plane instead of
 /// flipping across the screen; one wholly behind draws nothing.
-#[test]
-fn lines_3d_project_and_clip_at_the_near_plane() {
-    let Some(gpu) = gpu() else { return };
+fn lines_3d_project_and_clip_at_the_near_plane(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     let mut r = LineRenderer::new(gpu, target.format(), 4);
     let proj = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
@@ -480,9 +582,7 @@ fn lines_3d_project_and_clip_at_the_near_plane() {
 
 /// With a GpuTimer, frame times arrive a frame or two later, and nothing
 /// waits for them.
-#[test]
-fn the_gpu_timer_reports_frame_times() {
-    let Some(gpu) = gpu() else { return };
+fn the_gpu_timer_reports_frame_times(gpu: &Gpu) {
     let mut timer = GpuTimer::new(gpu);
     if !gpu.can_time_gpu() {
         assert!(!timer.enabled());
@@ -525,7 +625,6 @@ fn the_gpu_timer_reports_frame_times() {
 /// Every `.wgsl` file in the repository parses and validates, so a broken
 /// shader fails `cargo test` instead of the game. Walks the whole workspace,
 /// so games' shaders are checked too.
-#[test]
 fn every_shader_file_is_valid_wgsl() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -568,9 +667,7 @@ fn every_shader_file_is_valid_wgsl() {
 
 /// Frames built on several threads at once each get their own staging
 /// belt, so their uploads never get mixed up or reused too early.
-#[test]
-fn frames_on_several_threads_at_once() {
-    let Some(gpu) = gpu() else { return };
+fn frames_on_several_threads_at_once(gpu: &Gpu) {
     std::thread::scope(|s| {
         for t in 0..4u8 {
             s.spawn(move || {
@@ -599,11 +696,7 @@ fn frames_on_several_threads_at_once() {
 
 /// D46's recovery, headless: after a loss, dropping every GPU object and
 /// the `Gpu`, then making them again, draws exactly as before.
-#[test]
-fn a_lost_gpu_is_rebuilt_and_draws_again() {
-    if gpu().is_none() {
-        return;
-    }
+fn a_lost_gpu_is_rebuilt_and_draws_again(_shared: &Gpu) {
     let mut canvas = Canvas::new();
     canvas.rect(Vec2::new(4.0, 4.0), Vec2::new(8.0, 8.0), Color::WHITE);
     let draw = |gpu: &Gpu, renderer: &mut CanvasRenderer, target: &Offscreen| {

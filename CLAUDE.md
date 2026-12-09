@@ -341,6 +341,12 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   `Runner`; `KILN_REPLAY` was run in the window: every tick matched).
 - D63 (co-op): lockstep fits crowds and needs exactly this phase.
 
+**CI note (2026-12-09):** Phase 7's push once segfaulted in
+`kiln-render`'s `gpu` test on Linux (llvmpipe; never reproduced). That
+test is now a plain program that runs tests in turn, prints each name
+first and closes the GPU before exiting (D65's follow-up). If CI shows
+a crash there again, the last `gpu: <name> ...` line names the test.
+
 **Next session: Phase 9 research** (ROADMAP Phase 9: `kiln-jobs` and the
 frame arena). Research and benchmark first, record D66+, then build.
 

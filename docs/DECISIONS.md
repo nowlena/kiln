@@ -3399,3 +3399,16 @@ recording's buffers reserve 1.5 MB at startup.
 **Not checked by hand at the machine yet:** F5, F6, F9 and F10 in the
 window (the unit tests drive each through the real `Runner`), and the
 status line's look.
+
+**CI follow-up (2026-12-09).** Phase 7's push (20ead67) failed once on
+Linux: `kiln-render`'s `gpu` test program died of a segfault (SIGSEGV)
+inside the driver (llvmpipe), with no sign of which test. The same file
+passed in every other push, Phase 8's included, and 500 runs here on 8,
+4 and 2 cores never crashed. kiln has no `unsafe` there, so the fault is
+in wgpu or Mesa. The test framework ran the tests on several threads at
+once and left their shared, static GPU open when the program exited,
+both known ways to trip llvmpipe. The program is now `harness = false`:
+it runs the tests one at a time on one GPU, waits for the GPU after
+each, prints each name before it starts, carries on past a failure and
+reports them all, and closes the GPU before exiting. Same speed (0.5 s).
+If it crashes again, the log names the test.
