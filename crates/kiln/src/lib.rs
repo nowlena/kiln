@@ -15,7 +15,9 @@
 //! impl Game for MyGame {
 //!     fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
 //!     fn update(&mut self, _ctx: &mut UpdateCtx<'_>) {}
-//!     fn render(&mut self, _ctx: &mut RenderCtx<'_>) {}
+//!     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+//!         let _pass = ctx.pass(Some(kiln::math::LinearRgba::BLACK), "scene");
+//!     }
 //! }
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,6 +25,16 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! F1 shows the debug overlay (frame times, a flame chart, allocations),
+//! F12 writes a Perfetto trace, and `kiln::debug::line(..)` and friends
+//! draw shapes from anywhere in the game's code.
+//!
+//! ## Features
+//! - `trace` (on): profiling zones and counters.
+//! - `debug-draw` (on): the `kiln::debug` drawing calls.
+//! - `mimalloc` (on): the fast allocator under the counting one.
+//! - `alloc-backtraces`: "who allocated?" reports.
 //!
 //! See `docs/ARCHITECTURE.md` for the crate map.
 
@@ -36,7 +48,7 @@ pub use kiln_runtime as runtime;
 pub use kiln_trace as trace;
 
 pub use kiln_platform::PlatformError;
-pub use kiln_runtime::{Config, Game, RenderCtx, RunInfo, UpdateCtx};
+pub use kiln_runtime::{Config, DebugKeys, Game, RenderCtx, RunInfo, UpdateCtx};
 
 /// Opens the window and runs `game` until it quits, the window closes or
 /// [`Config::max_frames`] is reached: the one call a game makes. Must be

@@ -16,10 +16,13 @@ kiln-debug.workspace = true
 kiln-runtime.workspace = true
 
 [features]
-default = ["trace", "mimalloc"]
+default = ["trace", "mimalloc", "debug-draw"]
 # Profiling zones on. A game removes them by depending on
 # `kiln = { workspace = true, default-features = false }`.
 trace = ["kiln-trace/enabled"]
+# `kiln::debug::line(..)` and the other debug-draw calls. Off, they compile
+# to nothing (D53).
+debug-draw = ["kiln-debug/enabled"]
 # kiln-alloc counts over mimalloc (docs/DECISIONS.md D16, D26). Off: over the
 # system allocator.
 mimalloc = ["kiln-alloc/mimalloc"]

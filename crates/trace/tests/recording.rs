@@ -32,9 +32,10 @@ fn record_read_back_and_export() {
 
     let mut zones: Vec<ZoneView> = Vec::new();
     kiln_trace::last_frame_zones(&mut zones);
+    // In the order they ended (D52: no sort): the inner zone first.
     let names: Vec<(&str, u8)> = zones.iter().map(|z| (z.name, z.depth)).collect();
-    assert_eq!(names, [("outer", 0), ("inner", 1)]);
-    let (outer, inner) = (zones[0], zones[1]);
+    assert_eq!(names, [("inner", 1), ("outer", 0)]);
+    let (inner, outer) = (zones[0], zones[1]);
     // The spins are timed by the OS clock and the zones by the calibrated
     // tick counter, which agree to about 0.01%, so "at least 1 ms" needs a
     // margin: without one this failed 17 runs in 30 on Windows (D23).
@@ -104,16 +105,35 @@ fn record_read_back_and_export() {
         "worker slot not reused"
     );
 
-    // --- More frames of known length, for the statistics.
-    for _ in 0..20 {
+    // --- More frames of known length, for the statistics: 2 ms each, the
+    // second half of it reported as a wait (as the platform reports vsync).
+    for i in 0..20 {
         spin(Duration::from_millis(1));
+        let t = kiln_trace::now();
+        spin(Duration::from_millis(1));
+        kiln_trace::add_wait(kiln_trace::now() - t);
+        kiln_trace::add_gpu_frame(0.25 + i as f32 * 0.01);
         kiln_trace::end_frame();
     }
     let stats = kiln_trace::frame_stats();
     assert_eq!(stats.frames, 23);
-    assert!(stats.p50_ms >= 0.9 && stats.p50_ms < 5.0, "{stats:?}");
+    assert!(stats.p50_ms >= 1.9 && stats.p50_ms < 6.0, "{stats:?}");
     assert!(stats.worst_ms >= stats.p99_ms && stats.p99_ms >= stats.p50_ms);
+    // CPU time is the frame without its wait.
+    assert!(
+        stats.cpu.p50_ms >= 0.9 && stats.cpu.p50_ms < stats.p50_ms - 0.9,
+        "{stats:?}"
+    );
+    assert_eq!(stats.gpu_frames, 20);
+    assert!((stats.gpu.p50_ms - 0.34).abs() < 0.011, "{stats:?}");
+    assert!((stats.gpu.worst_ms - 0.44).abs() < 1e-3, "{stats:?}");
     assert_eq!(stats.dropped_zones, 0);
+    let last = kiln_trace::last_frame().unwrap();
+    assert_eq!(last.index, 22);
+    assert!(
+        last.wait_ns >= 990_000 && last.cpu_ns() >= 990_000,
+        "{last:?}"
+    );
 
     // --- GPU work, as the renderer reports it: spans in trace ticks.
     let rate = kiln_trace::ns_per_tick();
@@ -126,6 +146,20 @@ fn record_read_back_and_export() {
     // --- Export, then decode the protobuf and check its contents.
     let mut bytes = Vec::new();
     kiln_trace::write_perfetto(&mut bytes).unwrap();
+    // A snapshot (D54) encodes to the same bytes, wherever it is encoded,
+    // and refilling it reuses its memory.
+    let mut snapshot = kiln_trace::TraceSnapshot::new();
+    kiln_trace::snapshot_into(&mut snapshot);
+    let copied = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        snapshot.encode_perfetto(&mut out);
+        (out, snapshot)
+    });
+    let (encoded, mut snapshot) = copied.join().unwrap();
+    assert_eq!(encoded, bytes);
+    assert_eq!((snapshot.zones(), snapshot.frames()), (4 + 50, 23));
+    kiln_trace::snapshot_into(&mut snapshot);
+    assert_eq!(snapshot.zones(), 4 + 50);
     let summary = decode(&bytes);
     assert_eq!(summary.slice_begins, summary.slice_ends);
     // 4 zones (outer, inner, main work, work), 50 more "work", 23 frames,

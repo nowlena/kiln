@@ -79,6 +79,25 @@ fn main() {
         kiln_trace::last_frame_zones(&mut zones);
         black_box(&zones);
     });
+    // Nested zones, as a game records them: each ends after its children,
+    // so the order they are recorded in isn't the order they start in.
+    for _ in 0..4 {
+        for i in 0..250 {
+            zone!("system");
+            for _ in 0..3 {
+                zone!("step");
+                {
+                    zone!("leaf");
+                    black_box(i);
+                }
+            }
+        }
+        kiln_trace::end_frame();
+    }
+    bench("last_frame_zones (1,750 nested zones)", 1, || {
+        kiln_trace::last_frame_zones(&mut zones);
+        black_box(&zones);
+    });
     let mut out = Vec::with_capacity(16 << 20);
     let mut best = f64::MAX;
     for _ in 0..5 {

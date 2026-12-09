@@ -1,15 +1,18 @@
 //! Sandbox: a scratch program for trying each engine piece as it is built.
 //!
-//! Right now (Phase 6) it:
+//! Right now (Phase 7) it:
 //! 1. shows which everyday Rust lines allocate and which don't;
 //! 2. runs the sandbox game through `kiln::run`: fly through a 10×10 grid
 //!    of spinning wireframe cubes (WASD, Q/E, Shift; click for mouse-look,
 //!    Escape to free the mouse or quit; T for Phase 4's triangle swarm).
 //!    The simulation runs 60 ticks a second at any frame rate, and frames
 //!    draw between ticks (see `lib.rs`);
-//! 3. draws an overlay with live numbers: frame time, GPU time, ticks per
-//!    second, allocations per frame by scope (kiln's own must be 0), and a
-//!    frame-time graph;
+//! 3. shows the engine's debug overlay (F1): a frame-time graph with CPU
+//!    and GPU lines, p50 / p99 / worst, a flame chart of the slowest frame
+//!    of each second (F2 freezes it), allocations per frame by scope
+//!    (kiln's own must be 0), draws and counters; and debug-draws boxes,
+//!    labels and arrows round the cubes near the camera. F12 writes a
+//!    Perfetto trace while it runs;
 //! 4. reloads its shaders when you edit them: change a file in
 //!    `crates/render/src/shaders/` while it runs;
 //! 5. prints the GPU, ticks, frame timings and allocations at the end, and
@@ -25,6 +28,7 @@
 //! - `KILN_FRAMES=600`: close by itself after that many frames;
 //! - `KILN_LOSE_GPU_AT=300`: destroy the GPU device after that frame, to
 //!   watch it be rebuilt (D46);
+//! - `KILN_OVERLAY=0`: start with the overlay hidden;
 //! - `KILN_SHADER_RELOAD=0`: don't watch the shader files;
 //! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!
@@ -120,8 +124,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  frame time  p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms   (dropped zones: {})",
         s.p50_ms, s.p99_ms, s.worst_ms, s.dropped_zones
     );
+    println!(
+        "  cpu time    p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms   (the frame without its waits)",
+        s.cpu.p50_ms, s.cpu.p99_ms, s.cpu.worst_ms
+    );
+    if s.gpu_frames > 0 {
+        println!(
+            "  gpu time    p50 {:.3} ms   p99 {:.3} ms   worst {:.3} ms",
+            s.gpu.p50_ms, s.gpu.p99_ms, s.gpu.worst_ms
+        );
+    }
     let mut zones = Vec::new();
     trace::last_frame_zones(&mut zones);
+    // Grouped by thread, not sorted (D52): sort for a readable list.
+    zones.sort_unstable_by_key(|z| (z.thread, z.start_ns, z.depth));
     println!("  last frame:");
     for z in &zones {
         println!(

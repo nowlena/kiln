@@ -41,6 +41,18 @@ const WINDOW: usize = 64;
 pub struct GpuTimer {
     inner: Option<Inner>,
     last_frame_us: Option<f32>,
+    /// Frames read back and not yet cleared, oldest first.
+    arrived: [GpuFrameTime; RING],
+    arrived_len: usize,
+}
+
+/// One frame's GPU time, as [`GpuTimer::arrived`] reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuFrameTime {
+    /// The frame, as [`FrameEncoder::id`](crate::FrameEncoder::id) numbered it.
+    pub frame: u64,
+    /// From its first pass's start to its last pass's end, in µs.
+    pub us: f32,
 }
 
 impl std::fmt::Debug for GpuTimer {
@@ -82,6 +94,8 @@ struct Slot {
     passes: usize,
     /// Trace ticks just before the frame was submitted.
     submitted: u64,
+    /// The frame's `FrameEncoder` id.
+    frame: u64,
 }
 
 impl GpuTimer {
@@ -103,6 +117,7 @@ impl GpuTimer {
                 names: [""; MAX_TIMED_PASSES],
                 passes: 0,
                 submitted: 0,
+                frame: 0,
             };
             #[allow(clippy::cast_possible_truncation, reason = "48 queries")]
             let count = (RING * MAX_TIMED_PASSES * 2) as u32;
@@ -132,6 +147,8 @@ impl GpuTimer {
         GpuTimer {
             inner,
             last_frame_us: None,
+            arrived: [GpuFrameTime::default(); RING],
+            arrived_len: 0,
         }
     }
 
@@ -150,8 +167,25 @@ impl GpuTimer {
         self.last_frame_us
     }
 
-    /// Reads any frames the GPU has finished, then claims this frame's slot.
-    pub(crate) fn begin_frame(&mut self) {
+    /// Frames whose GPU times were read back since the last
+    /// [`clear_arrived`](GpuTimer::clear_arrived), oldest first: each
+    /// frame's time arrives once, a frame or two after it ran. At most 3
+    /// are kept; older ones are dropped.
+    #[must_use]
+    pub fn arrived(&self) -> &[GpuFrameTime] {
+        &self.arrived[..self.arrived_len]
+    }
+
+    /// Forgets the frames [`arrived`](GpuTimer::arrived) lists.
+    pub fn clear_arrived(&mut self) {
+        self.arrived_len = 0;
+    }
+
+    /// Reads the times of any frames the GPU has finished, into
+    /// [`arrived`](GpuTimer::arrived). Never waits. Every
+    /// [`FrameEncoder`](crate::FrameEncoder) made with this timer calls it
+    /// first; call it yourself to see the times before starting a frame.
+    pub fn poll(&mut self) {
         let Some(inner) = self.inner.as_mut() else {
             return;
         };
@@ -164,8 +198,26 @@ impl GpuTimer {
                 && let Some(us) = inner.read(s)
             {
                 self.last_frame_us = Some(us);
+                if self.arrived_len == RING {
+                    self.arrived.copy_within(1.., 0);
+                    self.arrived_len -= 1;
+                }
+                self.arrived[self.arrived_len] = GpuFrameTime {
+                    frame: inner.slots[s].frame,
+                    us,
+                };
+                self.arrived_len += 1;
             }
         }
+    }
+
+    /// Reads any frames the GPU has finished, then claims this frame's slot
+    /// for frame `id`.
+    pub(crate) fn begin_frame(&mut self, id: u64) {
+        self.poll();
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
         // If the GPU is so far behind that this slot's last frame is still
         // in flight, this frame goes untimed and the slot is left alone:
         // its results arrive later and are read as they were recorded.
@@ -173,6 +225,7 @@ impl GpuTimer {
         inner.active = !slot.in_flight;
         if inner.active {
             slot.passes = 0;
+            slot.frame = id;
         }
     }
 
@@ -298,6 +351,7 @@ impl Inner {
         #[allow(clippy::cast_possible_truncation, reason = "a duration in µs")]
         let us = (total / 1000.0) as f32;
         counter!("gpu frame µs", us);
+        kiln_trace::add_gpu_frame(us / 1000.0);
         Some(us)
     }
 }

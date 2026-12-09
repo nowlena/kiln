@@ -2705,3 +2705,195 @@ frames); the overlay marks the frame. Everything the rings hold is
 exported: at least 4 s at 1,000 zones a frame and 60 fps, and longer with
 fewer zones. A faster encoder (no global sort) can wait: once off the
 frame, its speed only delays the file.
+
+---
+
+## D55. Phase 7 as built
+
+*2026-12-08, Phase 7 build.* D51–D54 were built as decided. This entry
+lists what the code does where those entries left a choice open, and
+where it differs from them.
+
+**The frame** (D51). The runtime makes one `FrameEncoder` a frame and
+owns the `GpuTimer`. `RenderCtx` holds the encoder by value; the game
+opens passes with `ctx.pass(clear, name)` or reaches the encoder with
+`ctx.encoder()`. After `render` returns, the runtime takes the encoder
+back, the overlay records its pass, and the frame is submitted once.
+`Pass` counts draw calls and instances (one addition per draw);
+`submit` returns the frame's `DrawCounts`. The timer matches each GPU
+time to the encoder's id, so a time that arrives 1–2 frames late lands
+on the frame it measured. The game hands the overlay its camera with
+`ctx.set_camera(&view, &proj)`, for shapes drawn in 3D.
+
+**The trace** (D52, D54). `end_frame` also records the frame's waits:
+the platform adds the time spent in `acquire` and in its frame limiter
+(`kiln_trace::add_wait`), so "cpu" is the frame without its waits.
+`frame_stats` gives p50 / p99 / worst for the frame, its CPU time and the
+GPU time (`add_gpu_frame`, fed by the timer). `last_frame_zones` no
+longer sorts: each thread's zones come in the order they started (a
+1,750-zone nested frame: 4.95 µs, against 24.4 µs with the sort).
+`snapshot_into` copies everything the rings hold into a reusable
+`TraceSnapshot`, which encodes on any thread.
+
+**The overlay** (D52). `kiln_debug::Overlay`, owned by the runtime:
+`record` once a frame (the numbers; a frame becomes the flame chart's
+only if it is the slowest so far in its second, so `last_frame_zones`
+runs rarely), `draw` into the frame's encoder. Counters the panel already
+shows elsewhere (allocations, ticks, GPU time) are left out of its list.
+Its frame graph has one entry a frame for the frame *before*: a frame's
+time is known only once the next one starts. Numbers are written by
+`write_fixed`, exact and rounded like `format!` (ties to even). Checked
+against `format!` on 200,000 random values at 0–6 decimals.
+
+**Debug draw** (D53). The shapes are free functions
+(`kiln::debug::line`, `arrow`, `aabb`, `obb`, `sphere`, `cross`, `axes`,
+`text`, and `screen_*` for 2D) rather than macros. With the feature off
+they do nothing, and the optimizer removes their arguments when those
+are pure. A macro would skip evaluating them even when they aren't, but
+that wasn't worth the less natural API. Capacities are fixed: 8,192 lines, 8,192
+shapes, 512 texts, 16,384 characters per queue; more are dropped and
+counted (the panel shows them). Each thread's queues are reserved
+before its first frame: the runtime reserves the main thread's at
+startup (`reserve_main_thread`), and a worker calls `reserve_thread`
+once. Otherwise a worker's first shape reserved ~0.5 MB in the middle of
+a frame: found by the window run's "kiln worst 12". A worker hands its
+shapes over with `flush_thread`; they go into the current tick's list if
+a tick is running, else the frame's.
+
+**F12** (D54). The export runs on one thread kept for the whole game,
+started with the overlay, and talks to it over bounded channels. A thread
+per export allocated and freed in the frame's scope (`Scope::Kiln`); a
+bounded `sync_channel` doesn't allocate per message (D34). The copy,
+the job and the reply are all counted in `Scope::Dev`, so an export
+frame still shows 0 kiln allocations, and no special frame marking was
+needed. Files are named `kiln-YYYYMMDD-HHMMSS.pftrace` (UTC) in the
+working folder (`Overlay::set_export_dir` to change it).
+
+**Keys** (D52). `DebugKeys` (default F1 overlay, F2 freeze, F12 export;
+each can be changed or turned off with `None`). The runtime removes them
+from the input before the game sees it (`InputState::forget`).
+
+**The `kiln` crate's features:** `debug-draw` (on by default) turns on
+`kiln-debug/enabled`. Without it the shape functions do nothing; the
+overlay itself is always there, and `Config::overlay` / `KILN_OVERLAY`
+says whether it starts visible.
+
+**Allocations the test allows.** wgpu's own count per frame moves by up
+to ±4 with the size of what is uploaded (its buffer-range tracking): the
+sandbox's debug boxes and labels come and go as the camera flies past
+the cubes. `zero_alloc` allowed ±2 before; it now allows ±4. kiln's
+count must still be 0 every frame.
+
+**`unused_dependencies`** is back on (root `Cargo.toml`), and passes.
+
+**Also fixed while building:** the sandbox's worker thread never
+flushed its zones, so they reached the trace only when it exited. The
+overlay's flame chart showed no worker row, which is how it was found. In
+the font, `µ` now draws as `u` (it showed as `?` in counter names).
+
+---
+
+## D56. Phase 7 measurements
+
+*2026-12-08.* Windows: native `.exe`, release, RTX 5070 Ti, Vulkan
+unless noted. Linux: WSL2, llvmpipe for the GPU.
+
+**The overlay's own cost** (`cargo bench -p kiln-debug --features
+enabled`). A trace of 300 zones a frame on two threads, 40 boxes and 40
+labels queued each frame, drawing into a 1920×1080 offscreen target;
+p50 / p99 of 1,000 frames after the first 200:
+
+| | Linux (llvmpipe) | Windows Vulkan | Windows DX12 |
+|---|---|---|---|
+| `Overlay::record` | 1.49 / 7.3 µs | 0.40 / 5.0 µs | 0.60 / 5.5 µs |
+| `Overlay::draw` (build and record the pass) | 12.0 / 51.9 µs | 9.0 / 50.1 µs | 9.4 / 20.4 µs |
+| Its pass on the GPU | 1,974 µs | 6.8 / 7.1 µs | 7.0 / 8.5 µs |
+
+In the window (900 frames at 144 Hz, read from the Perfetto export):
+`debug::record` averaged 1.4 µs, `debug overlay` 8.1 µs; the worst of each
+in one run was 16 µs and 32 µs. **Far under the 0.2 ms budget.** One
+earlier run had a single `record` of 792 µs that no later run repeated,
+most likely the thread being paused by the OS. Watch for it.
+
+**Numbers and shapes** (ns per call; Linux / Windows):
+
+| | Linux | Windows |
+|---|---|---|
+| `write!(s, "{:.2}", x)` | 40.9 | 41.9 |
+| `write_fixed(s, x, 2)` | 8.7 | 8.4 |
+| `debug::line` | 1.5 | 1.4 |
+| `debug::sphere` (72 segments) | 76 | 74 |
+| `debug::text` (12 characters) | 2.0 | 1.8 |
+
+`write_fixed` first pushed one character at a time: 10.2 ns on Linux but
+21.7 on Windows. Writing the digits into a stack buffer and appending
+once made both ~8.5 ns.
+
+**The trace** (`cargo bench -p kiln-trace --features enabled`; Linux /
+Windows):
+
+| | Linux | Windows | Phase 2 (D13) |
+|---|---|---|---|
+| `frame_stats` (512 frames) | 2.11 µs | 2.40 µs | 0.98 µs |
+| `last_frame_zones` (1,000 zones) | 2.86 µs | 2.60 µs | 3.4 µs |
+| `last_frame_zones` (1,750 nested zones) | 4.95 µs | 4.70 µs | 24.4 µs with the sort |
+| Export everything kept (11 MB) | 39.1 ms | 38.9 ms | 40 ms |
+
+`frame_stats` now picks percentiles for three series (frame, CPU, GPU)
+instead of one; it runs 4 times a second.
+
+**The loop** (`cargo bench -p kiln-runtime`): `Runner::frame` around an
+idle game is 48–101 ns (Phase 6: 20–70 ns). The difference is the
+overlay's `record` and the debug-draw tick calls. Without a target the
+benchmark draws nothing.
+
+**Allocations:** kiln **0** per frame in the window (900 frames, Vulkan;
+the panel shows it too) and in `zero_alloc` (llvmpipe and the RTX, with
+an F12 export in the middle). wgpu 164–185 per frame in the window
+(Phase 6: 140–157; the overlay's pass and its uploads), 128–132 in
+`zero_alloc`. Warm-up allocations in `zero_alloc`: 12 → 0 once the
+debug-draw queues are reserved at setup.
+
+**The slowdown the overlay found** (the "done when" check). With the
+overlay's flame chart open, the largest cost kiln owns after the game's
+own work is `render::submit`: 115–122 µs a frame for ~7 draws. This is
+D43's open question (submit time varies about 2× between runs).
+Temporary zones inside `submit`, then the same 900 frames at vsync and
+uncapped (p50 of averages):
+
+| Zone | Vsync (waits ~15 ms per frame) | Uncapped (no wait) |
+|---|---|---|
+| wgpu: finishing the two encoders | 58.5 µs | 33.2 µs |
+| wgpu: `queue.submit` | 59.3 µs | 33.4 µs |
+| Poll, timer resolve, staging belt | 1.1 µs | 0.5 µs |
+| The sandbox's sort (pure CPU, no wgpu) | 1,020 µs | 795 µs |
+
+Everything is slower after a wait, kiln's own code and the plain sort
+included. **The cause is the CPU, not wgpu or kiln:** while a core waits
+for vsync its clock drops and its caches go cold, and the frame after
+the wait runs on it. That closes D43's question. Rules from it:
+
+- **Compare CPU costs in uncapped runs** (`KILN_UNCAPPED=1`) or in
+  benchmarks. Vsync runs show what a player sees, but every number is
+  inflated, by up to 1.8× for short code.
+- No fix in the engine for now. Spinning instead of sleeping would keep
+  the core warm but burns a core's power at all times. Revisit at Phase 9,
+  when job threads keep cores busy anyway.
+
+**Edit-to-run** (D28; best of 3, launch excluded):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.41 s | 0.39 s | 0.40 s | 0.42 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.48 s | 0.49 s | 0.48 s | 0.46 s | 5 s |
+| Engine (`crates/platform/src/lib.rs`) | 0.58 s | 0.60 s | 0.52 s | 0.53 s | 5 s |
+| Engine (`crates/debug/src/overlay.rs`) | 0.57 s | 0.54 s | 0.52 s | 0.52 s | 5 s |
+
+The game edit is 0.05 s faster than Phase 6's. The sandbox lost its
+hand-made frame graph to the overlay.
+
+**Seen in an offscreen render** (a scratch program that runs the sandbox
+headless and saves the frame as a PNG): the graph, the three spread lines,
+the panel, the gizmo, the flame chart and the world labels all draw where
+expected. Not checked by hand at the machine yet: F1, F2 and F12 in the
+window, mouse-look with the overlay on.

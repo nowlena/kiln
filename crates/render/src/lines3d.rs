@@ -86,6 +86,11 @@ impl Lines3d {
         self.segments.is_empty()
     }
 
+    /// Appends every segment `other` recorded.
+    pub fn extend_from(&mut self, other: &Lines3d) {
+        self.segments.extend_from_slice(&other.segments);
+    }
+
     /// A segment from `a` to `b`, `width` pixels wide. Widths under a pixel
     /// draw fainter instead of thinner.
     #[inline]
@@ -268,6 +273,7 @@ impl LineRenderer {
         let offset = u.offset as u32;
         #[allow(clippy::cast_possible_truncation, reason = "checked by the GPU limits")]
         let count = lines.segments.len() as u32;
+        pass.count_draw(count);
         let rp = pass.rp();
         rp.set_pipeline(&self.pipeline);
         rp.set_bind_group(0, &self.bind_group, &[offset]);

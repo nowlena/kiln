@@ -32,6 +32,9 @@
 //! frame limiter             only if vsync stopped pacing (D35) or max_fps
 //! allocation counters, trace::end_frame()
 //! ```
+//! Both acquires and the limiters' sleeps are reported to kiln-trace as
+//! waits (`kiln_trace::add_wait`), so the overlay can show the CPU's own
+//! time apart from the frame's (D52).
 //!
 //! ## Rules for this crate
 //! - It doesn't know how to draw: it asks `kiln-render` to acquire and
@@ -172,6 +175,10 @@ pub struct Frame<'a> {
     pub index: u64,
     /// What the previous frame allocated, by scope.
     pub allocs: ScopedStats,
+    /// One refresh of the display the window is on, when vsync paces the
+    /// frames; `None` when uncapped (and in headless frames). The overlay
+    /// colours frame times against it (D52).
+    pub refresh: Option<Duration>,
     requests: Requests,
 }
 
@@ -197,6 +204,7 @@ impl<'a> Frame<'a> {
             dt,
             index,
             allocs: ScopedStats::default(),
+            refresh: None,
             requests: Requests::default(),
         }
     }
@@ -434,6 +442,13 @@ fn pace(elapsed: Duration, refresh: Duration, streak: u32) -> (u32, Option<Durat
     }
 }
 
+/// Sleeps for `d`, reported to the trace as waiting (D52).
+fn sleep_as_wait(d: Duration) {
+    let t = kiln_trace::now();
+    std::thread::sleep(d);
+    kiln_trace::add_wait(kiln_trace::now() - t);
+}
+
 /// How long to sleep so a frame that has taken `elapsed` lasts at least
 /// `1 / max_fps` seconds.
 fn fps_cap_sleep(elapsed: Duration, max_fps: u32) -> Option<Duration> {
@@ -601,10 +616,12 @@ impl App<'_> {
             }
         }
         // Normally already held: acquired right after the last present.
+        let t = kiln_trace::now();
         let acquired = run
             .gfx
             .as_mut()
             .map_or(Acquired::Skipped, |g| g.surface.acquire(&g.gpu));
+        kiln_trace::add_wait(kiln_trace::now() - t);
         let scale_factor = {
             let _p = kiln_alloc::enter(Scope::Platform);
             #[allow(clippy::cast_possible_truncation, reason = "a DPI scale such as 1.5")]
@@ -625,6 +642,8 @@ impl App<'_> {
             dt,
             index: self.frame_index,
             allocs: self.last_allocs,
+            refresh: (self.config.surface.present_mode == PresentMode::Vsync)
+                .then_some(self.refresh),
             requests: Requests::default(),
         };
         self.handler.frame(&mut frame);
@@ -645,8 +664,11 @@ impl App<'_> {
             // picture being handed to the display (D25).
             counter!("input age ms", start.elapsed().as_secs_f64() * 1e3);
             {
+                // The vsync wait (D25): not the CPU's work (D52).
                 zone!("platform::acquire");
+                let t = kiln_trace::now();
                 self.paused = g.surface.acquire(&g.gpu) == Acquired::Skipped;
+                kiln_trace::add_wait(kiln_trace::now() - t);
             }
             if g.surface.settings().present_mode == PresentMode::Vsync {
                 let (streak, sleep) = pace(start.elapsed(), self.refresh, self.unpaced_streak);
@@ -654,7 +676,7 @@ impl App<'_> {
                 counter!("vsync fallback limiter", u8::from(sleep.is_some()));
                 if let Some(d) = sleep {
                     zone!("platform::limit");
-                    std::thread::sleep(d);
+                    sleep_as_wait(d);
                 }
             }
         } else {
@@ -666,7 +688,7 @@ impl App<'_> {
             .and_then(|fps| fps_cap_sleep(start.elapsed(), fps))
         {
             zone!("platform::max_fps");
-            std::thread::sleep(d);
+            sleep_as_wait(d);
         }
         self.input.end_tick();
         self.last_allocs = self.counters.end_frame();

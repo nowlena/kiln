@@ -725,6 +725,7 @@ dependencies = [
 name = "kiln-debug"
 version = "0.1.0"
 dependencies = [
+ "kiln-alloc",
  "kiln-math",
  "kiln-render",
  "kiln-trace",

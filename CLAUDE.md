@@ -62,6 +62,7 @@ cargo bench -p kiln-alloc                       # --features backtraces for capt
 cargo bench -p kiln-render                      # draws + Phase 5 loads (CPU, GPU, allocs); needs a GPU
 cargo bench -p kiln-input                       # action bindings, input state
 cargo bench -p kiln-runtime                     # the loop's own cost per frame
+cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a GPU), number writer, debug draw
 KILN_WINDOW_TEST=1 cargo wtest -p kiln-platform --test window   # D46's cases in a real window (opens one)
 cargo win -p sandbox --profile fast             # everyday run: the window on Windows, on the RTX
 cargo win -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
@@ -73,7 +74,8 @@ cargo run -p sandbox --profile fast             # in WSL2 (WSLg, Vulkan on llvmp
 
 Every game (`Config::with_env`) reads `KILN_FRAMES=n` (close after n
 frames; at 144 Hz, 900 frames is only 6 s), `KILN_UNCAPPED=1` (no vsync)
-and `KILN_MAX_FPS=n`; the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
+`KILN_MAX_FPS=n` and `KILN_OVERLAY=0|1` (overlay hidden or shown at
+start); the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
 the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
 watcher; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
 variable holding several `A=1 B=2` with `env ${=v}`, not `env $v`.
@@ -104,8 +106,10 @@ only while the user is at the machine.
 
 ## Where things are
 
-- `docs/ROADMAP.md`: the phases, and which are done
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D54)
+- `docs/ROADMAP.md`: the phases, which are done, and **the game kiln is
+  heading for** (a 3D action RPG with decay, slow and drain effects;
+  each phase's research checks it stays possible)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D56)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -117,7 +121,9 @@ only while the user is at the machine.
 build D33–D36), Phase 5 2D, text, 3D lines, shader reload, GPU timing
 (research D37–D41, build D42–D43), **Phase 6 the game loop: `Game`,
 fixed ticks, input and actions, `Camera`, the failure policy** (research
-D44–D48, build D49–D50). ROADMAP.md is the source of truth.
+D44–D48, build D49–D50), **Phase 7 `kiln-debug`: the overlay, debug draw,
+F12 export** (research D51–D54, build D55–D56). ROADMAP.md is the source
+of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -218,8 +224,9 @@ Phase 5 notes worth knowing (D42, D43):
   against second: wgpu adds the odd blip (+1 every 31 frames on Windows).
 - GPU-timer bugs show only on the RTX (llvmpipe keeps up with the CPU):
   run `cargo wtest` for anything timing- or readback-related.
-- Open question (D43): kiln's CPU submit time varies between runs by up to
-  2× (about 50 or 110 µs), probably a sleeping core after each GPU wait.
+- D43's "submit time varies 2×" is answered (D56): after a vsync wait
+  *all* code runs up to 1.8× slower (the core clocks down). Compare CPU
+  costs in uncapped runs (`KILN_UNCAPPED=1`) or benchmarks.
 
 CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
 2026-12-08).
@@ -275,7 +282,30 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   background thread** (encode up to 110 ms; writing into the WSL folder
   from Windows up to 320 ms).
 
-**Next session: Phase 7 build** (ROADMAP Phase 7, steps 1–6).
+**Phase 7, as built** (D55–D56; details in DECISIONS):
+- The runtime makes the frame's `FrameEncoder` and owns the `GpuTimer`;
+  the game draws with `ctx.pass(clear, name)` and gives the overlay its
+  camera with `ctx.set_camera(&view, &proj)`. One submit a frame.
+- `kiln_debug::Overlay` lives in the runtime: `record` each frame (zone
+  "debug::record", ~1 µs), `draw` into the encoder ("debug overlay",
+  ~8 µs). Its graph shows the *previous* frame (a frame's time is known
+  only when the next starts).
+- Debug draw is free functions (`kiln::debug::line`, `sphere`, `text`, …)
+  on thread-local queues with fixed room. **A worker thread calls
+  `debug::reserve_thread()` once at start and `debug::flush_thread()` +
+  `trace::flush_thread()` after its work**, or its first shape allocates
+  mid-frame and its zones never show in the flame chart.
+- F12's export runs on a persistent thread in `Scope::Dev`; the frame
+  stays at 0 kiln allocations.
+- `zero_alloc` allows wgpu's count to move ±4 (it follows upload size).
+- To see the overlay without a window: a scratch program that runs the
+  sandbox through `Runner` + `Frame::headless` into an `Offscreen`, then
+  `read_pixels` → PNG (Read shows it). Not kept in the repo.
+- Not yet checked by hand at the machine: F1/F2/F12 in the window.
+
+**Next session: Phase 8 research** (ROADMAP Phase 8: determinism,
+record, replay, step). Research and benchmark first, record D57+, then
+build.
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in
@@ -288,5 +318,3 @@ CI doesn't build docs, so nothing fails; fix it when touching kiln-alloc.
   (Shader Model 6 on DX12). Ask when a feature needs it (D23).
 - A license, if kiln goes public. The Rust norm is MIT OR Apache-2.0. Ask
   the user; crates stay `publish = false` until then.
-- Re-enable the `unused_dependencies` lint at Phase 7 (see root
-  `Cargo.toml`).

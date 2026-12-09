@@ -165,6 +165,7 @@ impl TriangleRenderer {
         let offset = u.offset as u32;
         #[allow(clippy::cast_possible_truncation, reason = "checked by the GPU limits")]
         let count = triangles.len() as u32;
+        pass.count_draw(count);
         let rp = pass.rp();
         rp.set_pipeline(&self.pipeline);
         rp.set_bind_group(0, &self.bind_group, &[offset]);

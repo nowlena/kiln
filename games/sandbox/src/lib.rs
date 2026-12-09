@@ -1,19 +1,23 @@
 //! The sandbox game, as a library so that `tests/zero_alloc.rs` runs
 //! exactly what `main.rs` runs.
 //!
-//! Phase 6: a [`Game`] that the engine runs. You fly through a 10×10 grid
-//! of spinning wireframe cubes:
+//! A [`Game`] that the engine runs. You fly through a 10×10 grid of
+//! spinning wireframe cubes:
 //! - WASD to move, Q/E (or Ctrl/Space) down/up, Shift to go faster;
 //! - click to capture the mouse and look around; Escape frees it, and
 //!   Escape again quits; the arrow keys turn too;
-//! - T shows Phase 4's swarm of 2D triangles (`=`/`-`: twice as many, half).
+//! - T shows Phase 4's swarm of 2D triangles (`=`/`-`: twice as many, half);
+//! - F1 hides the engine's debug overlay (Phase 7), F2 freezes its flame
+//!   chart, F12 writes a Perfetto trace.
 //!
 //! Each tick (60 a second, whatever the frame rate) moves the camera and
 //! does Phase 3's fake game work on two threads: the main thread sorts
 //! 100,000 numbers and transforms 20,000 points while a worker thread sums
-//! the numbers. Each frame draws the world between the last two ticks
-//! (interpolation, D45), then an overlay of live numbers: frame time, GPU
-//! time, ticks, allocations per frame, a frame-time graph.
+//! the numbers. It also debug-draws (D53) a box, a label and the distance
+//! round each cube near the camera, an arrow over the nearest one, and the
+//! worker's own marker. Each frame draws the world between the last two
+//! ticks (interpolation, D45) and a small help panel; the engine's overlay
+//! draws the frame graph, the numbers and the flame chart.
 //!
 //! Everything is allocated in [`Sandbox::new`] and
 //! [`Game::setup_gpu`]; ticks and frames only reuse it, so once warmed up a
@@ -21,11 +25,12 @@
 //! are counted apart (D22).
 
 use kiln::alloc::{Scope, ScopedStats};
+use kiln::debug;
 use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
 use kiln::math::{Color, LinearRgba, Mat4, Rng, Vec2, Vec3, Vec4, sin_cos};
 use kiln::render::{
-    Camera, Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Target,
-    TargetFormat, Triangle, TriangleRenderer,
+    Camera, Canvas, CanvasRenderer, Gpu, LineRenderer, Lines3d, TargetFormat, Triangle,
+    TriangleRenderer,
 };
 use kiln::trace::{self, counter, zone};
 use kiln::{Config, Game, RenderCtx, UpdateCtx};
@@ -38,8 +43,8 @@ use std::thread::JoinHandle;
 pub const START_TRIANGLES: usize = 4_096;
 /// The most `=` can ask for.
 pub const MAX_TRIANGLES: usize = 262_144;
-/// Frames shown in the overlay's frame-time graph.
-const GRAPH_FRAMES: usize = 120;
+/// Cubes nearer than this (in metres) get a debug box and label.
+const LABEL_DISTANCE: f32 = 10.0;
 /// Cubes along each side of the grid.
 pub const GRID: usize = 10;
 /// Metres between cube centres.
@@ -97,12 +102,14 @@ pub fn bindings() -> ActionMap {
     m
 }
 
-/// The sandbox's [`Config`]: its title and bindings; Escape is the game's
-/// own (it frees the mouse first).
+/// The sandbox's [`Config`]: its title and bindings, the debug overlay
+/// shown from the start; Escape is the game's own (it frees the mouse
+/// first).
 #[must_use]
 pub fn config() -> Config {
     let mut c = Config {
         actions: bindings(),
+        overlay: true,
         ..Config::default()
     };
     c.window.title = "kiln sandbox: WASD fly, click to look, Esc to free the mouse or quit".into();
@@ -155,15 +162,12 @@ pub struct Sandbox {
     show_triangles: bool,
     /// The cubes, floor and axes, rebuilt every frame.
     lines: Lines3d,
-    /// The overlay, rebuilt every frame.
+    /// The help panel, rebuilt every frame.
     canvas: Canvas,
-    /// Overlay text, written with `write!` (never `format!`: it allocates).
+    /// Panel text, written with `write!` (never `format!`: it allocates).
     text: String,
-    /// Recent frame times in ms, oldest overwritten first.
-    graph: [f32; GRAPH_FRAMES],
-    frames: u64,
-    /// Frame statistics, refreshed twice a second so they're readable.
-    stats: trace::FrameStats,
+    /// One debug label at a time, written the same way.
+    label: String,
     /// Ticks per second over the last whole second, and its counting.
     tick_rate: (f32, f32, u64),
     renderers: Option<Renderers>,
@@ -181,7 +185,6 @@ struct Renderers {
     triangles: TriangleRenderer,
     lines: LineRenderer,
     canvas: CanvasRenderer,
-    timer: GpuTimer,
 }
 
 impl Sandbox {
@@ -216,12 +219,26 @@ impl Sandbox {
             .name("worker".into())
             .spawn(move || {
                 trace::set_thread_name("worker");
+                // Its debug-draw queue too, now rather than mid-frame.
+                debug::reserve_thread();
                 // Ends when the sandbox drops its sender.
-                for _tick in job_rx {
+                for tick in job_rx {
                     let sum = {
                         zone!("physics (sum)");
                         worker_data.iter().map(|&x| u64::from(x)).sum::<u64>()
                     };
+                    // A worker draws too: a marker that circles the grid,
+                    // handed to the main thread before it answers (D53).
+                    #[allow(clippy::cast_precision_loss, reason = "a tick count")]
+                    let (s, c) = sin_cos(tick as f32 * 0.01);
+                    let at = Vec3::new(c * 26.0, 4.0, s * 26.0);
+                    debug::cross(at, 1.5, Color::rgb(255, 160, 40));
+                    debug::text(at + Vec3::Y, Color::rgb(255, 160, 40), "worker");
+                    debug::flush_thread();
+                    // Its zones too, or they reach the trace only when the
+                    // thread exits: the overlay's flame chart showed no
+                    // worker row until this was added.
+                    trace::flush_thread();
                     if result_tx.send(sum).is_err() {
                         break;
                     }
@@ -253,9 +270,7 @@ impl Sandbox {
             lines: Lines3d::with_capacity(MAX_LINES),
             canvas: Canvas::with_capacity(4096),
             text: String::with_capacity(1024),
-            graph: [0.0; GRAPH_FRAMES],
-            frames: 0,
-            stats: trace::FrameStats::default(),
+            label: String::with_capacity(64),
             tick_rate: (0.0, 0.0, 0),
             renderers: None,
             allocs: AllocSummary::default(),
@@ -324,6 +339,41 @@ impl Sandbox {
         counter!("visible points", visible);
     }
 
+    /// Debug draw (D53), once a tick: a box, a label and the distance
+    /// round each cube near the camera, and an arrow over the nearest.
+    /// Drawn until the next tick, so frames between ticks still show them.
+    fn debug_shapes(&mut self) {
+        zone!("sandbox::debug_shapes");
+        let eye = self.camera.position;
+        let mut nearest = (f32::MAX, Vec3::ZERO);
+        for i in 0..GRID {
+            for j in 0..GRID {
+                let center = cube_center(i, j);
+                let d = (center - eye).length();
+                if d < nearest.0 {
+                    nearest = (d, center);
+                }
+                if d > LABEL_DISTANCE {
+                    continue;
+                }
+                let m = cube_transform(i, j, self.time) * Mat4::from_scale(Vec3::splat(1.2));
+                debug::obb(&m, Color::rgba(255, 230, 90, 200));
+                let label = &mut self.label;
+                label.clear();
+                let _ = write!(label, "({i},{j}) ");
+                debug::write_fixed(label, d, 1);
+                label.push_str(" m");
+                debug::text(center + Vec3::Y * 2.2, Color::rgb(255, 240, 160), label);
+            }
+        }
+        let (d, center) = nearest;
+        if d < 3.0 * LABEL_DISTANCE {
+            debug::arrow(center + Vec3::Y * 4.5, center + Vec3::Y * 2.6, Color::CYAN);
+            debug::sphere(center, 2.4, Color::rgba(90, 255, 255, 140));
+        }
+        debug::axes(&Mat4::from_translation(Vec3::new(0.0, 0.02, 0.0)), 1.5);
+    }
+
     /// The grid of cubes, the floor and the axes, at simulated time `t`.
     fn build_scene(&mut self, t: f32) {
         zone!("render::scene");
@@ -333,13 +383,7 @@ impl Sandbox {
         let half = (GRID - 1) as f32 * SPACING / 2.0;
         for i in 0..GRID {
             for j in 0..GRID {
-                #[allow(clippy::cast_precision_loss, reason = "a small grid")]
-                let (x, z) = (i as f32 * SPACING - half, j as f32 * SPACING - half);
-                #[allow(clippy::cast_precision_loss, reason = "a small grid")]
-                let phase = (i * GRID + j) as f32 * 0.37;
-                let spin = Mat4::from_rotation_y(t * 0.6 + phase)
-                    * Mat4::from_rotation_x(t * 0.35 + phase * 0.5);
-                let m = Mat4::from_translation(Vec3::new(x, 1.0, z)) * spin;
+                let m = cube_transform(i, j, t);
                 #[allow(
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
@@ -396,12 +440,10 @@ impl Sandbox {
             }));
     }
 
-    /// The overlay: a panel of live numbers and a frame-time graph.
-    fn build_overlay(&mut self, ctx: &RenderCtx<'_>, gpu_us: Option<f32>) {
+    /// The help panel, top left: what the sandbox is doing and its keys.
+    /// The engine's overlay (F1) shows the timings.
+    fn build_overlay(&mut self, ctx: &RenderCtx<'_>) {
         zone!("render::overlay");
-        if self.frames % 30 == 1 {
-            self.stats = trace::frame_stats();
-        }
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -410,36 +452,15 @@ impl Sandbox {
         let scale = (2.0 * ctx.window.scale_factor).round().max(1.0) as u32;
         #[allow(clippy::cast_precision_loss, reason = "a small scale")]
         let s = scale as f32;
-        let a = &ctx.allocs;
         let cam = self.camera;
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 6: the game loop)");
-        let _ = writeln!(
-            t,
-            "frame  p50 {:.2} ms  p99 {:.2} ms",
-            self.stats.p50_ms, self.stats.p99_ms
-        );
-        match gpu_us {
-            Some(us) => {
-                let _ = writeln!(t, "gpu    {us:.1} us");
-            }
-            None => {
-                let _ = writeln!(t, "gpu    (no timestamps on this GPU)");
-            }
-        }
-        let _ = writeln!(
-            t,
-            "ticks  {:.0}/s  {} this frame  {} dropped  alpha {:.2}",
-            self.tick_rate.0, ctx.ticks, ctx.total_ticks.1, ctx.alpha
-        );
-        let _ = writeln!(
-            t,
-            "allocs kiln {}  renderer {}  platform {}",
-            a.scope(Scope::Kiln).heap_requests(),
-            a.scope(Scope::Renderer).heap_requests(),
-            a.scope(Scope::Platform).heap_requests()
-        );
+        let _ = writeln!(t, "kiln sandbox  (Phase 7: the overlay)");
+        let _ = write!(t, "ticks  ");
+        debug::write_fixed(t, self.tick_rate.0, 0);
+        let _ = write!(t, "/s  alpha ");
+        debug::write_fixed(t, ctx.alpha, 2);
+        t.push('\n');
         let _ = writeln!(
             t,
             "camera ({:.1}, {:.1}, {:.1})  {} lines{}",
@@ -458,7 +479,8 @@ impl Sandbox {
         }
         let _ = write!(
             t,
-            "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles\n{}",
+            "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles\n\
+             F1 overlay  F2 freeze flame chart  F12 write trace\n{}",
             if ctx.window.mouse_captured {
                 "mouse looks around   Esc: free the mouse"
             } else {
@@ -481,54 +503,8 @@ impl Sandbox {
             t,
         );
 
-        // Frame-time graph, top right: one bar per frame, 16.7 ms marked.
-        let bar = (2.0 * s).max(2.0);
-        #[allow(clippy::cast_precision_loss, reason = "a small count")]
-        let graph_w = GRAPH_FRAMES as f32 * bar;
-        let graph_h = 60.0 * s;
-        let (w, h) = ctx.target.size();
-        #[allow(clippy::cast_precision_loss, reason = "window sizes")]
-        let right = w as f32 - 10.0 * s;
-        let min = Vec2::new(right - graph_w, 10.0 * s);
-        c.rect(
-            min,
-            Vec2::new(graph_w, graph_h),
-            Color::rgba(8, 10, 16, 200),
-        );
-        let ms_to_px = graph_h / 33.3;
-        for i in 0..GRAPH_FRAMES {
-            // Oldest on the left.
-            let ms = self.graph[(self.frames as usize + i) % GRAPH_FRAMES];
-            let hgt = (ms * ms_to_px).min(graph_h);
-            let color = if ms <= 17.5 {
-                Color::rgb(90, 200, 110)
-            } else if ms <= 34.0 {
-                Color::rgb(230, 190, 60)
-            } else {
-                Color::rgb(230, 70, 60)
-            };
-            #[allow(clippy::cast_precision_loss, reason = "a small index")]
-            let x = min.x + i as f32 * bar;
-            c.rect(
-                Vec2::new(x, min.y + graph_h - hgt),
-                Vec2::new(bar - 1.0, hgt),
-                color,
-            );
-        }
-        let budget_y = min.y + graph_h - 16.7 * ms_to_px;
-        c.line(
-            Vec2::new(min.x, budget_y),
-            Vec2::new(min.x + graph_w, budget_y),
-            1.0,
-            Color::rgba(255, 255, 255, 140),
-        );
-        c.text(
-            Vec2::new(min.x + 2.0, min.y + 2.0),
-            scale.div_ceil(2),
-            Color::rgba(255, 255, 255, 170),
-            "16.7 ms",
-        );
         // A crosshair while looking around.
+        let (w, h) = ctx.target.size();
         if ctx.window.mouse_captured {
             #[allow(clippy::cast_precision_loss, reason = "window sizes")]
             let mid = Vec2::new(w as f32, h as f32) * 0.5;
@@ -549,25 +525,23 @@ impl Sandbox {
         }
     }
 
-    /// Records the frame's GPU work into `target`.
-    fn draw(&mut self, gpu: &Gpu, target: Target<'_>, view_proj: &Mat4, t: f32) {
+    /// Records the frame's GPU work into the encoder the engine lends
+    /// (D51); the engine adds its overlay and submits.
+    fn draw(&mut self, ctx: &mut RenderCtx<'_>, view_proj: &Mat4, t: f32) {
         let Renderers {
             triangles,
             lines,
             canvas,
-            timer,
         } = self.renderers.as_mut().expect("setup_gpu wasn't called");
-        let mut frame = FrameEncoder::new(gpu, Some(timer));
         {
-            let mut pass = frame.pass(target, Some(clear_color(t)), "scene");
+            let mut pass = ctx.pass(Some(clear_color(t)), "scene");
             triangles.draw(&mut pass, &self.triangles);
             lines.draw(&mut pass, &self.lines, view_proj);
         }
         {
-            let mut pass = frame.pass(target, None, "overlay");
+            let mut pass = ctx.pass(None, "hud");
             canvas.draw(&mut pass, &self.canvas);
         }
-        frame.submit();
     }
 }
 
@@ -578,7 +552,6 @@ impl Game for Sandbox {
             triangles: TriangleRenderer::new(gpu, format, MAX_TRIANGLES),
             lines: LineRenderer::new(gpu, format, MAX_LINES),
             canvas: CanvasRenderer::new(gpu, format, 4096),
-            timer: GpuTimer::new(gpu),
         });
     }
 
@@ -609,13 +582,12 @@ impl Game for Sandbox {
         self.fly(ctx);
         self.time += ctx.dt;
         self.fake_work(ctx.tick);
+        self.debug_shapes();
     }
 
     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
         zone!("sandbox::render");
         self.allocs.add(ctx.frame, &ctx.allocs);
-        self.graph[self.frames as usize % GRAPH_FRAMES] = ctx.dt * 1000.0;
-        self.frames += 1;
         // Ticks per second, measured over each whole second of real time.
         self.tick_rate.1 += ctx.dt;
         if self.tick_rate.1 >= 1.0 {
@@ -630,17 +602,16 @@ impl Game for Sandbox {
         let (w, h) = ctx.target.size();
         #[allow(clippy::cast_precision_loss, reason = "window sizes")]
         let aspect = w.max(1) as f32 / h.max(1) as f32;
-        let view_proj = camera.view_proj(aspect);
+        let (view, proj) = (camera.view(), camera.proj(aspect));
+        let view_proj = proj * view;
+        // The debug shapes are seen through the same camera (D53).
+        ctx.set_camera(&view, &proj);
 
         self.build_triangles(t);
         counter!("triangles", self.triangles.len());
         self.build_scene(t);
-        let gpu_us = self
-            .renderers
-            .as_ref()
-            .and_then(|r| r.timer.last_frame_us());
-        self.build_overlay(ctx, gpu_us);
-        self.draw(ctx.gpu, ctx.target, &view_proj, t);
+        self.build_overlay(ctx);
+        self.draw(ctx, &view_proj, t);
 
         // D46's test: lose the GPU after a frame is submitted, as a driver
         // reset would. The next frame notices and rebuilds it.
@@ -648,6 +619,24 @@ impl Game for Sandbox {
             ctx.gpu.simulate_loss();
         }
     }
+}
+
+/// The middle of cube (`i`, `j`) of the grid.
+fn cube_center(i: usize, j: usize) -> Vec3 {
+    #[allow(clippy::cast_precision_loss, reason = "a small grid")]
+    let half = (GRID - 1) as f32 * SPACING / 2.0;
+    #[allow(clippy::cast_precision_loss, reason = "a small grid")]
+    let (x, z) = (i as f32 * SPACING - half, j as f32 * SPACING - half);
+    Vec3::new(x, 1.0, z)
+}
+
+/// Cube (`i`, `j`)'s place and spin at simulated time `t`.
+fn cube_transform(i: usize, j: usize, t: f32) -> Mat4 {
+    #[allow(clippy::cast_precision_loss, reason = "a small grid")]
+    let phase = (i * GRID + j) as f32 * 0.37;
+    let spin =
+        Mat4::from_rotation_y(t * 0.6 + phase) * Mat4::from_rotation_x(t * 0.35 + phase * 0.5);
+    Mat4::from_translation(cube_center(i, j)) * spin
 }
 
 /// A dark colour that drifts slowly through the hues (linear RGB).

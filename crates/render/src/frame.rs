@@ -31,6 +31,8 @@ use wgpu::util::StagingBelt;
 /// ```
 pub struct FrameEncoder<'a> {
     gpu: &'a Gpu,
+    /// Draws recorded so far, in every pass.
+    counts: DrawCounts,
     /// Copies into GPU buffers. Submitted before `main`, so every draw sees
     /// its data.
     upload: wgpu::CommandEncoder,
@@ -55,9 +57,6 @@ impl<'a> FrameEncoder<'a> {
     #[must_use]
     pub fn new(gpu: &'a Gpu, mut timer: Option<&'a mut GpuTimer>) -> FrameEncoder<'a> {
         let _scope = kiln_alloc::enter(Scope::Renderer);
-        if let Some(t) = timer.as_deref_mut() {
-            t.begin_frame();
-        }
         let encoder = |label| {
             gpu.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
@@ -70,14 +69,32 @@ impl<'a> FrameEncoder<'a> {
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
         let belt = pooled.unwrap_or_else(|| StagingBelt::new(gpu.device.clone(), BELT_CHUNK));
+        let id = gpu.frames.fetch_add(1, Relaxed);
+        if let Some(t) = timer.as_deref_mut() {
+            t.begin_frame(id);
+        }
         FrameEncoder {
             gpu,
+            counts: DrawCounts::default(),
             upload: encoder("kiln uploads"),
             main: encoder("kiln frame"),
             belt,
             timer,
-            id: gpu.frames.fetch_add(1, Relaxed),
+            id,
         }
+    }
+
+    /// This frame's number on its [`Gpu`]: each `FrameEncoder` made from a
+    /// GPU gets the next one, from 0. [`GpuTimer`] reports times by it.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The draws recorded so far, in every pass.
+    #[must_use]
+    pub fn counts(&self) -> DrawCounts {
+        self.counts
     }
 
     /// Starts a render pass into `target`, first clearing it to `clear` (or
@@ -96,6 +113,7 @@ impl<'a> FrameEncoder<'a> {
         let _scope = kiln_alloc::enter(Scope::Renderer);
         let FrameEncoder {
             gpu,
+            counts,
             upload,
             main,
             belt,
@@ -134,6 +152,7 @@ impl<'a> FrameEncoder<'a> {
             .forget_lifetime();
         Pass {
             gpu,
+            counts,
             upload,
             belt,
             rp: Some(rp),
@@ -145,11 +164,13 @@ impl<'a> FrameEncoder<'a> {
     }
 
     /// Hands the frame's work to the GPU. Doesn't wait for it to run.
-    pub fn submit(self) {
+    /// Returns the draws the frame recorded.
+    pub fn submit(self) -> DrawCounts {
         let _scope = kiln_alloc::enter(Scope::Renderer);
         zone!("render::submit");
         let FrameEncoder {
             gpu,
+            counts,
             upload,
             mut main,
             mut belt,
@@ -173,13 +194,26 @@ impl<'a> FrameEncoder<'a> {
         // Runs callbacks for work the GPU has finished (staging buffers
         // coming back, timestamps arriving). Never waits.
         let _ = gpu.device.poll(wgpu::PollType::Poll);
+        counts
     }
+}
+
+/// How many draw calls a frame recorded, and the instances they drew: one
+/// addition per draw, read by the overlay (D52).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawCounts {
+    /// Draw calls.
+    pub draws: u32,
+    /// Instances drawn, over every draw call (a canvas's rects and glyphs,
+    /// 3D line segments, triangles).
+    pub instances: u64,
 }
 
 /// One render pass into one target, borrowed from a [`FrameEncoder`].
 /// Renderers' `draw` methods record into it. Dropping it ends the pass.
 pub struct Pass<'f> {
     pub(crate) gpu: &'f Gpu,
+    counts: &'f mut DrawCounts,
     pub(crate) upload: &'f mut wgpu::CommandEncoder,
     pub(crate) belt: &'f mut StagingBelt,
     /// Always `Some` until dropped (taken in `drop` to end it inside the
@@ -211,6 +245,18 @@ impl Pass<'_> {
     #[must_use]
     pub fn format(&self) -> TargetFormat {
         self.format
+    }
+
+    /// Counts a draw of `instances` instances, for [`DrawCounts`].
+    pub(crate) fn count_draw(&mut self, instances: u32) {
+        self.counts.draws += 1;
+        self.counts.instances += u64::from(instances);
+    }
+
+    /// The draws recorded so far in this frame, in every pass.
+    #[must_use]
+    pub fn counts(&self) -> DrawCounts {
+        *self.counts
     }
 
     /// The wgpu pass, for recording draws.

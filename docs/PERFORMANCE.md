@@ -281,8 +281,8 @@ does for free: they compile to the same loop you'd write by hand.
 
 | Tool | What for | How |
 |---|---|---|
-| The overlay (Phase 7) | Per-frame zones, allocs, frame times | F1 in game |
-| Perfetto | Timeline of many frames | `kiln::trace::export_perfetto(path)` (F12 in game from Phase 7), open at ui.perfetto.dev |
+| The overlay | Frame graph, p50/p99/worst (frame, CPU, GPU), the slowest frame's zones, allocs, draws | On at start in the sandbox; F1 toggles, F2 freezes the flame chart |
+| Perfetto | Timeline of many frames | F12 in game (writes `kiln-….pftrace`), or `kiln::trace::write_perfetto(path)`; open at ui.perfetto.dev |
 | `cargo clippy` | Lints for slow or suspicious code | `cargo clippy --workspace` |
 | `samply` | Whole-program sampling profiler | `cargo install samply`, `cargo build --profile profiling`, `samply record target/profiling/sandbox` |
 | `perf` | The Linux kernel profiler | May need extra setup under WSL2; try samply first |
@@ -290,6 +290,11 @@ does for free: they compile to the same loop you'd write by hand.
 
 The engine's own tracing shows **which zone** is slow. samply then shows
 **which line inside it**. Use them in that order.
+
+**Compare CPU costs in uncapped runs** (`KILN_UNCAPPED=1`) or benchmarks,
+not at vsync. While a core waits ~15 ms for vsync it clocks down, and the
+next frame's code all runs up to 1.8× slower (D56). Vsync numbers are what
+a player gets, but they hide small wins and losses in that noise.
 
 ## 7. Checklist before calling a feature done
 

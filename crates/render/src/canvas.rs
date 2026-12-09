@@ -150,6 +150,12 @@ impl Canvas {
         self.quads.is_empty()
     }
 
+    /// Appends everything `other` recorded, drawn after (on top of) what
+    /// this canvas already has.
+    pub fn extend_from(&mut self, other: &Canvas) {
+        self.quads.extend_from_slice(&other.quads);
+    }
+
     /// A filled rectangle: top-left corner `min`, `size` wide and high.
     #[inline]
     pub fn rect(&mut self, min: Vec2, size: Vec2, color: Color) {
@@ -193,7 +199,8 @@ impl Canvas {
 
     /// Text in the built-in 5 × 8 pixel font (D39), its top-left at `pos`,
     /// each font pixel `scale` × `scale` screen pixels. `\n` starts a new
-    /// line. Characters outside printable ASCII show as `?`.
+    /// line. `µ` shows as `u`; other characters outside printable ASCII
+    /// show as `?`.
     ///
     /// Returns where the next character would go, so calls can be chained.
     /// No allocation: write numbers into a reused `String` with `write!`
@@ -214,6 +221,8 @@ impl Canvas {
                     continue;
                 }
                 '!'..='~' => ch as u8,
+                // "µs" in counter names reads as "us".
+                'µ' | 'μ' => b'u',
                 _ => b'?',
             };
             let mid = pen.y + height * 0.5;
@@ -447,6 +456,7 @@ impl CanvasRenderer {
         let offset = u.offset as u32;
         #[allow(clippy::cast_possible_truncation, reason = "checked by the GPU limits")]
         let count = canvas.quads.len() as u32;
+        pass.count_draw(count);
         let rp = pass.rp();
         rp.set_pipeline(&self.pipeline);
         rp.set_bind_group(0, &self.bind_group, &[offset]);
@@ -574,8 +584,9 @@ mod tests {
         assert_eq!(first.uv, glyph_uv(b'a'));
         // Unknown characters show as '?'.
         c.clear();
-        c.text(Vec2::ZERO, 1, Color::WHITE, "é");
+        c.text(Vec2::ZERO, 1, Color::WHITE, "éµ");
         assert_eq!(c.quads[0].uv, glyph_uv(b'?'));
+        assert_eq!(c.quads[1].uv, glyph_uv(b'u'));
     }
 
     #[test]

@@ -17,8 +17,9 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
-| 2 | `kiln-debug` | Overlay, flame chart, debug draw | math, render, trace | none |
-| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick (D44, D45) | everything above | none |
+| 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
+| 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
+| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys (D44, D45, D51) | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
@@ -47,20 +48,24 @@ platform   (screen buffer already acquired at the end of the last frame, D25)
 platform   OS events ─────────────► this frame's InputState; a resize is only noted
 platform   GPU lost? drop surface + GPU, open them again, game.setup_gpu()   (D46)
 platform   resize noted? reconfigure the surface once                          (D46)
+runtime    take F1/F2/F12 out of the input (DebugKeys); toggle, freeze, export (D52, D54)
 runtime    fold the frame's input into the ticks' input
 runtime    clock.advance(frame time) → 0 to 8 ticks (60 a second, exact)      (D45)
 runtime    each tick:                              zone "update"
+               debug::begin_tick (last tick's shapes cleared)                  (D53)
                actions.evaluate(input)               (bindings → bits, D47)
-               game.update(&mut ctx)                 (fixed step, deterministic)
+               game.update(&mut ctx)                 (fixed step; may queue debug shapes)
                record input (Phase 8), clear pressed/released/motion
+debug      overlay.record: last frame's times, allocs, draws  zone "debug::record"
+runtime    FrameEncoder: one per frame, made by the runtime    (D42, D51)
 runtime    game.render(&mut ctx), with alpha       zone "render" (skipped while minimized)
-game           fill Canvas / Lines3d / triangles   (plain data, no GPU)
+game           fill Canvas / Lines3d / triangles   (plain data)
 game           camera = previous.lerp(current, alpha)   (draw between ticks)
-render         FrameEncoder: one per frame         (D42)
-render           pass "scene": renderers record    "render::triangles", "render::lines3d", ...
-render           (batched: one instanced draw each; D21, D37)
-debug            pass "overlay": canvas over it    "render::canvas"
-render         submit uploads + passes at once     zone "render::submit"
+game           ctx.pass("scene"): renderers record "render::triangles", "render::lines3d", ...
+               (batched: one instanced draw each; D21, D37; each Pass counts its draws)
+debug      overlay.draw: pass "debug overlay"      zone "debug overlay"
+               debug shapes, graph, panel, flame chart, gizmo
+render     submit uploads + passes at once         zone "render::submit"
 render         (GPU timestamps per pass, read back frames later: "GPU" track, D41)
 platform   present, then acquire the next buffer   zones "platform::present", "platform::acquire"
                                                    (the vsync wait happens here, between frames;
@@ -84,7 +89,8 @@ engine design more than anything else, so it is decided up front:
 | Meshes and textures | an asset store (`Vec`s) | handles: an index plus a generation, so a stale handle is detected (Phase 10) |
 | Camera | the game | `&` passed to the renderer each frame |
 | InputState | `platform` fills one per frame; `runtime` folds it into the ticks' | `&` during update (since the last tick) and render (since the last frame) |
-| Debug-draw queue | `runtime` | `&mut` during update and render |
+| Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread`; the overlay draws them |
+| Frame encoder, GPU timer, overlay | `runtime` | the encoder lent through `RenderCtx` during render (D51) |
 | The game's own state | the game (`impl Game`) | nothing |
 | Tracer | thread-local global | `zone!()` from anywhere |
 | Allocation counts | global allocator | `kiln_alloc::stats()`, `scoped_stats()`; wgpu and winit calls run inside `kiln_alloc::enter(Scope::...)` (D34) |

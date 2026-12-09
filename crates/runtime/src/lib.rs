@@ -14,13 +14,22 @@
 //! - [`Runner`]: the loop itself, as a `kiln_platform::FrameHandler`. Tests
 //!   drive it with hand-made frames (`Frame::headless`), no window needed.
 //! - [`run`]: opens the window and runs a game until it quits.
+//! - The debug overlay (Phase 7, D51–D54): the runtime owns a
+//!   `kiln_debug::Overlay` and the frame's `GpuTimer`, takes F1 / F2 / F12
+//!   ([`DebugKeys`]) out of the game's input, and draws the overlay after
+//!   the game in the same frame encoder.
 //!
 //! ## One frame
 //! ```text
-//! fold the frame's input into the ticks' input
+//! take the debug keys out of the frame's input; fold it into the ticks'
 //! clock.advance(frame time)  → n ticks (0 to 8)
 //! n times:  actions.evaluate → game.update(ctx) → input.end_tick()   zone "update"
-//! if there is a target:      game.render(ctx), with alpha            zone "render"
+//! overlay.record(the previous frame's times, allocations, draws)
+//! if there is a target:                                              zone "render"
+//!     FrameEncoder::new(gpu, timer)    one encoder for the frame (D51)
+//!     game.render(ctx)                 its passes, through ctx.pass()
+//!     overlay.draw(encoder)            debug shapes and panels: one more pass
+//!     encoder.submit()                 once
 //! ```
 //!
 //! ## Interpolation (D45)
@@ -37,17 +46,21 @@
 //! and the allocator.
 //!
 //! ## Still to come
-//! - Phase 7: the debug overlay. Phase 8: F-key debug controls (record,
-//!   replay, pause, step) and input recording.
+//! - Phase 8: F-key debug controls (record, replay, pause, step) and input
+//!   recording, taken from the game's input like [`DebugKeys`].
 
 mod clock;
 
 pub use clock::FixedClock;
 
 use kiln_alloc::ScopedStats;
-use kiln_input::{ActionMap, ActionState, InputState};
+use kiln_debug::{FrameInfo, Overlay};
+use kiln_input::{ActionMap, ActionState, InputState, Key};
+use kiln_math::{LinearRgba, Mat4};
 use kiln_platform::{Frame, FrameHandler, PlatformError, WindowConfig, WindowState};
-use kiln_render::{Gpu, PresentMode, Target, TargetFormat};
+use kiln_render::{
+    DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, Target, TargetFormat,
+};
 use kiln_trace::{counter, zone};
 use std::time::Duration;
 
@@ -58,6 +71,7 @@ use std::time::Duration;
 /// ```no_run
 /// use kiln_runtime::{Config, Game, RenderCtx, UpdateCtx};
 /// use kiln_render::{Gpu, TargetFormat};
+/// use kiln_math::LinearRgba;
 ///
 /// struct Counter {
 ///     ticks: u64,
@@ -71,7 +85,10 @@ use std::time::Duration;
 ///             ctx.quit(); // after ten seconds
 ///         }
 ///     }
-///     fn render(&mut self, _ctx: &mut RenderCtx<'_>) {}
+///     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+///         // A pass that clears the window; renderers would draw into it.
+///         let _pass = ctx.pass(Some(LinearRgba::BLACK), "scene");
+///     }
 /// }
 ///
 /// kiln_runtime::run(Config::default(), &mut Counter { ticks: 0 })?;
@@ -89,7 +106,8 @@ pub trait Game {
     fn update(&mut self, ctx: &mut UpdateCtx<'_>);
 
     /// Draws one frame into [`RenderCtx::target`], blending the last two
-    /// ticks by [`RenderCtx::alpha`]. Not called while minimized.
+    /// ticks by [`RenderCtx::alpha`], in passes opened with
+    /// [`RenderCtx::pass`]. Not called while minimized.
     fn render(&mut self, ctx: &mut RenderCtx<'_>);
 }
 
@@ -108,6 +126,14 @@ pub struct Config {
     pub actions: ActionMap,
     /// Close after this many frames, for measurements and tests.
     pub max_frames: Option<u64>,
+    /// Show the debug overlay's panels from the start (F1 toggles them).
+    /// Off by default.
+    pub overlay: bool,
+    /// The keys the runtime keeps for itself (F1, F2, F12).
+    pub debug_keys: DebugKeys,
+    /// The frame time the overlay's graph colours against. `None` (the
+    /// default): one display refresh with vsync, otherwise 1/60 s (D52).
+    pub frame_budget: Option<Duration>,
 }
 
 impl Default for Config {
@@ -118,7 +144,67 @@ impl Default for Config {
             max_ticks_per_frame: 8,
             actions: ActionMap::new(),
             max_frames: None,
+            overlay: false,
+            debug_keys: DebugKeys::default(),
+            frame_budget: None,
         }
+    }
+}
+
+/// The keys the runtime takes out of the game's input for its debug tools
+/// (D52). `None` turns one off. Phase 8 adds its keys here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugKeys {
+    /// Shows or hides the overlay's panels. F1.
+    pub overlay: Option<Key>,
+    /// Freezes the flame chart. F2.
+    pub freeze: Option<Key>,
+    /// Writes a Perfetto trace of the last few seconds. F12.
+    pub export: Option<Key>,
+}
+
+impl Default for DebugKeys {
+    fn default() -> DebugKeys {
+        DebugKeys {
+            overlay: Some(Key::F1),
+            freeze: Some(Key::F2),
+            export: Some(Key::F12),
+        }
+    }
+}
+
+impl DebugKeys {
+    /// The overlay's help line, e.g. "F1 hide  F2 freeze  F12 export trace".
+    fn help(self) -> String {
+        let mut s = String::new();
+        for (key, what) in [
+            (self.overlay, "hide"),
+            (self.freeze, "freeze"),
+            (self.export, "export trace"),
+        ] {
+            if let Some(k) = key {
+                if !s.is_empty() {
+                    s.push_str("  ");
+                }
+                s.push_str(k.name());
+                s.push(' ');
+                s.push_str(what);
+            }
+        }
+        s
+    }
+
+    /// Removes the keys from `input`; returns which were pressed:
+    /// (overlay, freeze, export).
+    fn take(self, input: &mut InputState) -> (bool, bool, bool) {
+        let mut take = |key: Option<Key>| {
+            key.is_some_and(|k| {
+                let pressed = input.was_pressed(k);
+                input.forget(k);
+                pressed
+            })
+        };
+        (take(self.overlay), take(self.freeze), take(self.export))
     }
 }
 
@@ -126,7 +212,9 @@ impl Config {
     /// Applies the environment variables every kiln program understands:
     /// - `KILN_FRAMES=n`: close after `n` frames;
     /// - `KILN_UNCAPPED=1`: no vsync, as many frames as the GPU can draw;
-    /// - `KILN_MAX_FPS=n`: at most `n` frames a second.
+    /// - `KILN_MAX_FPS=n`: at most `n` frames a second;
+    /// - `KILN_OVERLAY=1` (or `0`): show the debug overlay from the start
+    ///   (or not).
     #[must_use]
     pub fn with_env(mut self) -> Config {
         let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
@@ -141,6 +229,9 @@ impl Config {
             let n = n as u32;
             self.window.max_fps = Some(n);
         }
+        if let Some(v) = std::env::var_os("KILN_OVERLAY") {
+            self.overlay = v != "0";
+        }
         self
     }
 }
@@ -151,6 +242,9 @@ struct Requests {
     quit: bool,
     capture: Option<bool>,
 }
+
+/// The camera the debug shapes are seen through: view, projection.
+type DebugCamera = Option<(Mat4, Mat4)>;
 
 /// What one tick gets.
 #[derive(Debug)]
@@ -182,12 +276,19 @@ impl UpdateCtx<'_> {
 }
 
 /// What one frame's drawing gets.
+///
+/// The frame's GPU work goes into one encoder that the runtime made and
+/// submits after the overlay has drawn (D51): open passes with
+/// [`pass`](RenderCtx::pass) (into the window) or
+/// [`encoder`](RenderCtx::encoder) (into any target).
 #[derive(Debug)]
 pub struct RenderCtx<'a> {
     /// The GPU.
     pub gpu: &'a Gpu,
     /// Where to draw: the window's buffer, in physical pixels.
     pub target: Target<'a>,
+    encoder: FrameEncoder<'a>,
+    camera: DebugCamera,
     /// How far real time has got into the next tick, 0 to 1: draw moving
     /// things at `previous.lerp(current, alpha)` (D45).
     pub alpha: f32,
@@ -210,7 +311,29 @@ pub struct RenderCtx<'a> {
     requests: &'a mut Requests,
 }
 
-impl RenderCtx<'_> {
+impl<'a> RenderCtx<'a> {
+    /// Starts a render pass into the window ([`target`](RenderCtx::target)),
+    /// clearing it to `clear` first, or keeping what is there with `None`.
+    /// Renderers draw into the pass; dropping it ends it. `name` labels it
+    /// in GPU debuggers and on the trace's GPU track. Passes run in the
+    /// order they are started; the overlay's comes after them all.
+    pub fn pass(&mut self, clear: Option<LinearRgba>, name: &'static str) -> Pass<'_> {
+        self.encoder.pass(self.target, clear, name)
+    }
+
+    /// The frame's encoder, to draw into other targets (an offscreen
+    /// picture) or to read the draw counts. The runtime submits it.
+    pub fn encoder(&mut self) -> &mut FrameEncoder<'a> {
+        &mut self.encoder
+    }
+
+    /// The camera this frame is seen through, for debug draw: 3D shapes,
+    /// 3D text and the overlay's axis gizmo (D53). Call it each frame;
+    /// without it they are skipped.
+    pub fn set_camera(&mut self, view: &Mat4, proj: &Mat4) {
+        self.camera = Some((*view, *proj));
+    }
+
     /// Closes the game after this frame.
     pub fn quit(&mut self) {
         self.requests.quit = true;
@@ -236,6 +359,13 @@ pub struct Runner<'g> {
     frames: u64,
     /// Real time the frames covered.
     elapsed: Duration,
+    keys: DebugKeys,
+    overlay: Overlay,
+    /// Times every frame's passes on the GPU (D41, D51).
+    timer: Option<GpuTimer>,
+    /// The previous frame's encoder id and draws, for the overlay.
+    last_encoder: Option<u64>,
+    last_draws: DrawCounts,
 }
 
 impl std::fmt::Debug for Runner<'_> {
@@ -255,7 +385,7 @@ impl<'g> Runner<'g> {
     /// If `config` asks for 0 ticks a second or 0 ticks per frame.
     #[must_use]
     pub fn new(config: &Config, game: &'g mut dyn Game) -> Runner<'g> {
-        Runner {
+        Runner::reserve(Runner {
             game,
             clock: FixedClock::new(config.ticks_per_second, config.max_ticks_per_frame),
             input: InputState::default(),
@@ -264,7 +394,41 @@ impl<'g> Runner<'g> {
             max_frames: config.max_frames,
             frames: 0,
             elapsed: Duration::ZERO,
-        }
+            keys: config.debug_keys,
+            overlay: {
+                let mut o = Overlay::new(config.overlay, &config.debug_keys.help());
+                o.set_budget(config.frame_budget);
+                o
+            },
+            timer: None,
+            last_encoder: None,
+            last_draws: DrawCounts::default(),
+        })
+    }
+
+    /// Reserves the main thread's debug-draw queues, here at setup rather
+    /// than in the first frame that draws a shape (D53, D55).
+    fn reserve(self) -> Self {
+        kiln_debug::reserve_main_thread();
+        self
+    }
+
+    /// The draw calls and instances the last drawn frame recorded (the
+    /// game's and the overlay's).
+    #[must_use]
+    pub fn last_draws(&self) -> DrawCounts {
+        self.last_draws
+    }
+
+    /// The debug overlay.
+    #[must_use]
+    pub fn overlay(&self) -> &Overlay {
+        &self.overlay
+    }
+
+    /// The debug overlay, to show it or change its budget.
+    pub fn overlay_mut(&mut self) -> &mut Overlay {
+        &mut self.overlay
     }
 
     /// The clock: ticks run and dropped.
@@ -289,12 +453,28 @@ impl<'g> Runner<'g> {
 impl FrameHandler for Runner<'_> {
     fn start(&mut self, gpu: &Gpu, format: TargetFormat) {
         zone!("runtime::setup_gpu");
+        // Everything made from an older GPU is replaced (D46).
+        self.timer = Some(GpuTimer::new(gpu));
+        self.last_encoder = None;
+        self.overlay.setup_gpu(gpu, format);
         self.game.setup_gpu(gpu, format);
     }
 
     fn frame(&mut self, frame: &mut Frame<'_>) {
         let mut requests = Requests::default();
-        self.input.accumulate(frame.input);
+        // The debug keys are the runtime's: the game never sees them.
+        let mut input = *frame.input;
+        let (toggle, freeze, export) = self.keys.take(&mut input);
+        if toggle {
+            self.overlay.toggle();
+        }
+        if freeze {
+            self.overlay.toggle_freeze();
+        }
+        if export && !self.overlay.export_trace() {
+            eprintln!("kiln: a trace export is still running");
+        }
+        self.input.accumulate(&input);
         self.elapsed += frame.dt;
         let n = self.clock.advance(frame.dt);
         let dt = self.clock.dt();
@@ -310,19 +490,43 @@ impl FrameHandler for Runner<'_> {
                 window: frame.window,
                 requests: &mut requests,
             };
+            // Debug shapes queued in a tick last until the next (D53).
+            kiln_debug::begin_tick();
             self.game.update(&mut ctx);
+            kiln_debug::end_tick();
             self.input.end_tick();
         }
         counter!("ticks this frame", n);
         counter!("ticks dropped", self.clock.dropped());
+        self.overlay.record(&FrameInfo {
+            dt: frame.dt,
+            allocs: frame.allocs,
+            draws: self.last_draws,
+            ticks: n,
+            ticks_dropped: self.clock.dropped(),
+            refresh: frame.refresh,
+            encoder: self.last_encoder,
+        });
+        self.last_encoder = None;
         if let (Some(gpu), Some(target)) = (frame.gpu, frame.target) {
             zone!("render");
+            if let Some(t) = &mut self.timer {
+                t.poll();
+                self.overlay.gpu_arrived(t.arrived());
+                t.clear_arrived();
+            }
+            // One encoder for the game and the overlay, submitted once
+            // (D51).
+            let encoder = FrameEncoder::new(gpu, self.timer.as_mut());
+            let id = encoder.id();
             let mut ctx = RenderCtx {
                 gpu,
                 target,
+                encoder,
+                camera: None,
                 alpha: self.clock.alpha(),
                 dt: frame.dt.as_secs_f32(),
-                input: frame.input,
+                input: &input,
                 window: frame.window,
                 frame: frame.index,
                 ticks: n,
@@ -331,6 +535,20 @@ impl FrameHandler for Runner<'_> {
                 requests: &mut requests,
             };
             self.game.render(&mut ctx);
+            let RenderCtx {
+                mut encoder,
+                camera,
+                ..
+            } = ctx;
+            if let Some((view, proj)) = &camera {
+                self.overlay.set_camera(view, proj);
+            }
+            self.overlay
+                .draw(&mut encoder, target, frame.window.scale_factor);
+            self.last_draws = encoder.submit();
+            self.last_encoder = Some(id);
+        } else {
+            self.overlay.end_frame();
         }
         self.frames += 1;
         if requests.quit || self.max_frames.is_some_and(|m| self.frames >= m) {
@@ -388,6 +606,15 @@ mod tests {
         jumps: u32,
         quit_at: Option<u64>,
         setups: u32,
+        /// Saw an F1, F2 or F12 in a tick or a frame (it never should).
+        saw_debug_key: bool,
+    }
+
+    /// Whether `input` shows any of the runtime's keys.
+    fn has_debug_key(input: &InputState) -> bool {
+        [Key::F1, Key::F2, Key::F12]
+            .iter()
+            .any(|&k| input.is_down(k) || input.was_pressed(k) || input.was_released(k))
     }
 
     const JUMP: Action = Action(0);
@@ -411,8 +638,11 @@ mod tests {
                 ctx.quit();
                 ctx.capture_mouse(true);
             }
+            self.saw_debug_key |= has_debug_key(ctx.input);
         }
-        fn render(&mut self, _ctx: &mut RenderCtx<'_>) {}
+        fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+            self.saw_debug_key |= has_debug_key(ctx.input);
+        }
     }
 
     fn config() -> Config {
@@ -508,6 +738,59 @@ mod tests {
         assert!(drive(&mut runner, 1, dt, &mut input).0);
         assert_eq!(runner.frames(), 5);
         assert_eq!(runner.elapsed(), Duration::from_millis(5));
+    }
+
+    /// F1 and F2 reach the overlay, never the game; other keys pass.
+    #[test]
+    fn the_debug_keys_are_the_runtimes() {
+        let mut game = Mover::default();
+        let mut runner = Runner::new(&config(), &mut game);
+        assert!(!runner.overlay().visible());
+        let mut input = InputState::default();
+        let dt = Duration::from_millis(20);
+        input.key_event(Key::F1, true);
+        input.key_event(Key::F2, true);
+        input.key_event(Key::Space, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert!(runner.overlay().visible() && runner.overlay().frozen());
+        // Held: not pressed again, so no second toggle.
+        drive(&mut runner, 3, dt, &mut input);
+        assert!(runner.overlay().visible());
+        input.key_event(Key::F1, false);
+        input.key_event(Key::F1, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert!(!runner.overlay().visible());
+        drop(runner);
+        assert!(!game.saw_debug_key, "the game saw a debug key");
+        assert_eq!(game.presses, 1, "Space still reaches the game");
+    }
+
+    #[test]
+    fn debug_keys_can_be_changed_or_turned_off() {
+        let mut c = config();
+        c.overlay = true;
+        c.debug_keys = DebugKeys {
+            overlay: Some(Key::F3),
+            freeze: None,
+            export: None,
+        };
+        assert_eq!(c.debug_keys.help(), "F3 hide");
+        assert_eq!(
+            DebugKeys::default().help(),
+            "F1 hide  F2 freeze  F12 export trace"
+        );
+        let mut game = Mover::default();
+        let mut runner = Runner::new(&c, &mut game);
+        assert!(runner.overlay().visible());
+        let mut input = InputState::default();
+        input.key_event(Key::F1, true);
+        drive(&mut runner, 1, Duration::from_millis(20), &mut input);
+        assert!(runner.overlay().visible(), "F1 is the game's now");
+        input.key_event(Key::F3, true);
+        drive(&mut runner, 1, Duration::from_millis(20), &mut input);
+        assert!(!runner.overlay().visible());
+        drop(runner);
+        assert!(game.saw_debug_key, "F1 reached the game");
     }
 
     #[test]

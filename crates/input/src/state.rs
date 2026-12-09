@@ -249,6 +249,16 @@ impl InputState {
         self.mouse_down = ButtonSet::EMPTY;
     }
 
+    /// Removes every trace of `key`: not held, not pressed, not released.
+    /// The runtime uses it to keep its own keys (F1, F2, F12: the
+    /// overlay's) from the game.
+    #[inline]
+    pub fn forget(&mut self, key: Key) {
+        self.down.remove(key);
+        self.pressed.remove(key);
+        self.released.remove(key);
+    }
+
     /// Folds `newer` (what happened since, e.g. one frame's events) into
     /// this state: held keys and the cursor become `newer`'s; presses,
     /// releases, motion and wheel add up. The result is the same as if

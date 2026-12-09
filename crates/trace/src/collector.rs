@@ -63,6 +63,11 @@ pub(crate) struct Collector {
     pub frames: Ring<FrameRecord>,
     /// Spans of GPU work, already in CPU ticks, on the "GPU" track.
     pub gpu_zones: Ring<ZoneEvent>,
+    /// Recent frames' GPU times in ms, as the renderer reports them (a
+    /// frame or two late).
+    gpu_frames: Ring<f32>,
+    /// Frames ended so far.
+    frame_count: u64,
     /// Tick count at which the current frame started.
     pub frame_start: u64,
     pub calib: Calibration,
@@ -88,6 +93,8 @@ impl Collector {
             threads: Vec::with_capacity(64),
             frames: Ring::new(FRAME_HISTORY),
             gpu_zones: Ring::new(GPU_ZONE_HISTORY),
+            gpu_frames: Ring::new(STATS_WINDOW),
+            frame_count: 0,
             frame_start: ticks(),
             calib: Calibration::start(),
             scratch: Vec::with_capacity(STATS_WINDOW),
@@ -183,14 +190,35 @@ impl Collector {
         self.gpu_zones.push(ZoneEvent::new(start, end, name, 0));
     }
 
-    /// Closes the current frame at tick `now`.
-    pub(crate) fn end_frame(&mut self, now: u64) {
+    /// Closes the current frame at tick `now`, `wait` ticks of which were
+    /// spent waiting.
+    pub(crate) fn end_frame(&mut self, now: u64, wait: u64) {
+        let start = self.frame_start;
         self.frames.push(FrameRecord {
-            start: self.frame_start,
+            start,
             end: now,
+            wait: wait.min(now.saturating_sub(start)),
         });
         self.frame_start = now;
+        self.frame_count += 1;
         self.calib.update();
+    }
+
+    /// Records a frame's GPU time.
+    pub(crate) fn gpu_frame(&mut self, ms: f32) {
+        self.gpu_frames.push(ms);
+    }
+
+    /// The last completed frame.
+    pub(crate) fn last_frame(&mut self) -> Option<crate::FrameTime> {
+        let f = self.frames.last()?;
+        let ns_per_tick = self.calib.ns_per_tick();
+        let ns = |t: u64| (t as f64 * ns_per_tick) as u64;
+        Some(crate::FrameTime {
+            index: self.frame_count - 1,
+            total_ns: ns(f.end - f.start),
+            wait_ns: ns(f.wait),
+        })
     }
 
     /// Frame time statistics over the last `STATS_WINDOW` frames.
@@ -198,32 +226,52 @@ impl Collector {
         let n = self.frames.len().min(STATS_WINDOW);
         let mut stats = crate::FrameStats {
             frames: self.frames.len() as u32,
+            gpu_frames: self.gpu_frames.len() as u32,
             dropped_zones: self.threads.iter().map(|t| t.dropped).sum(),
             ..crate::FrameStats::default()
         };
-        if n == 0 {
-            return stats;
-        }
-        self.scratch.clear();
-        self.scratch
-            .extend(self.frames.iter().rev().take(n).map(|f| f.end - f.start));
-        let last = self.scratch[0];
         let ms_per_tick = self.calib.ns_per_tick() * 1e-6;
         let to_ms = |t: u64| (t as f64 * ms_per_tick) as f32;
-        // Nearest-rank percentiles, found without a full sort.
-        let rank = |p: f64| ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
-        let p50 = *self.scratch.select_nth_unstable(rank(0.50)).1;
-        let p99 = *self.scratch.select_nth_unstable(rank(0.99)).1;
-        let worst = self.scratch.iter().copied().max().unwrap_or(0);
-        stats.last_ms = to_ms(last);
-        stats.p50_ms = to_ms(p50);
-        stats.p99_ms = to_ms(p99);
-        stats.worst_ms = to_ms(worst);
+        if n > 0 {
+            self.scratch.clear();
+            self.scratch
+                .extend(self.frames.iter().rev().take(n).map(|f| f.end - f.start));
+            stats.last_ms = to_ms(self.scratch[0]);
+            let s = spread(&mut self.scratch);
+            (stats.p50_ms, stats.p99_ms, stats.worst_ms) = (to_ms(s[0]), to_ms(s[1]), to_ms(s[2]));
+            self.scratch.clear();
+            self.scratch.extend(
+                self.frames
+                    .iter()
+                    .rev()
+                    .take(n)
+                    .map(|f| f.end - f.start - f.wait),
+            );
+            let s = spread(&mut self.scratch);
+            stats.cpu = crate::Spread {
+                p50_ms: to_ms(s[0]),
+                p99_ms: to_ms(s[1]),
+                worst_ms: to_ms(s[2]),
+            };
+        }
+        if self.gpu_frames.len() > 0 {
+            // As whole nanoseconds, so the same selection works.
+            self.scratch.clear();
+            self.scratch
+                .extend(self.gpu_frames.iter().map(|&ms| (ms.max(0.0) * 1e6) as u64));
+            let s = spread(&mut self.scratch);
+            let ms = |ns: u64| (ns as f64 * 1e-6) as f32;
+            stats.gpu = crate::Spread {
+                p50_ms: ms(s[0]),
+                p99_ms: ms(s[1]),
+                worst_ms: ms(s[2]),
+            };
+        }
         stats
     }
 
     /// The zones (on every thread) that started during the last completed
-    /// frame, ordered by thread and start time.
+    /// frame, grouped by thread; within a thread, in the order they ended.
     pub(crate) fn last_frame_zones(&mut self, out: &mut Vec<crate::ZoneView>) {
         out.clear();
         let Some(frame) = self.frames.last() else {
@@ -248,7 +296,36 @@ impl Collector {
                 }
             }
         }
-        out.sort_unstable_by_key(|z| (z.thread, z.start_ns, z.depth));
+        // No sort: a flame chart needs no order, and sorting was 90% of
+        // this call's cost (D52). Read newest first, so reverse each
+        // thread's run back into recording order.
+        let mut from = 0;
+        while from < out.len() {
+            let thread = out[from].thread;
+            let len = out[from..]
+                .iter()
+                .take_while(|z| z.thread == thread)
+                .count();
+            out[from..from + len].reverse();
+            from += len;
+        }
+    }
+
+    /// Copies everything held into `s`, reusing its memory.
+    pub(crate) fn snapshot_into(&self, s: &mut crate::TraceSnapshot) {
+        s.names.clone_from(&self.names);
+        s.threads.truncate(self.threads.len());
+        while s.threads.len() < self.threads.len() {
+            s.threads.push(crate::snapshot::ThreadSnapshot::default());
+        }
+        for (to, from) in s.threads.iter_mut().zip(&self.threads) {
+            from.name.clone_into(&mut to.name);
+            copy_ring(&from.zones, &mut to.zones);
+            copy_ring(&from.counters, &mut to.counters);
+        }
+        copy_ring(&self.frames, &mut s.frames);
+        copy_ring(&self.gpu_zones, &mut s.gpu_zones);
+        s.calib = Some(self.calib);
     }
 
     /// The last value of each counter recorded during the last completed
@@ -276,4 +353,24 @@ impl Collector {
         }
         out.sort_unstable_by_key(|c| c.name);
     }
+}
+
+/// `v` sorted just enough to read it: nearest-rank p50, p99 and the
+/// largest value, found without a full sort. `v` must not be empty.
+fn spread(v: &mut [u64]) -> [u64; 3] {
+    let n = v.len();
+    let rank = |p: f64| ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
+    let p50 = *v.select_nth_unstable(rank(0.50)).1;
+    let p99 = *v.select_nth_unstable(rank(0.99)).1;
+    let worst = v.iter().copied().max().unwrap_or(0);
+    [p50, p99, worst]
+}
+
+/// Replaces `to`'s contents with the ring's, oldest first.
+fn copy_ring<T: Copy + Default>(ring: &Ring<T>, to: &mut Vec<T>) {
+    let (a, b) = ring.as_slices();
+    to.clear();
+    to.reserve(a.len() + b.len());
+    to.extend_from_slice(a);
+    to.extend_from_slice(b);
 }

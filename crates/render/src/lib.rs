@@ -96,12 +96,12 @@ mod upload;
 
 pub use camera::Camera;
 pub use canvas::{Canvas, CanvasRenderer, GLYPH_ADVANCE, GLYPH_HEIGHT, LINE_HEIGHT};
-pub use frame::{FrameEncoder, Pass};
+pub use frame::{DrawCounts, FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};
 pub use lines3d::{LineRenderer, Lines3d};
 pub use offscreen::Offscreen;
 pub use surface::{Acquired, PresentMode, Surface, SurfaceSettings};
-pub use timer::{GpuTimer, MAX_TIMED_PASSES};
+pub use timer::{GpuFrameTime, GpuTimer, MAX_TIMED_PASSES};
 pub use triangles::{Triangle, TriangleRenderer};
 
 use std::fmt;

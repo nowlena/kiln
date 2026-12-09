@@ -1,8 +1,9 @@
 //! End-to-end: the sandbox's real frames, run by the engine's real loop
 //! (`kiln_runtime::Runner`: fixed ticks, input, actions), with both
-//! threads, profiling, allocation counters, and GPU drawing into an
-//! offscreen target, make zero heap allocations of kiln's own once warmed
-//! up (docs/DECISIONS.md D19),
+//! threads, profiling, allocation counters, the debug overlay shown and
+//! debug draw from both threads (Phase 7), an F12 trace export mid-run,
+//! and GPU drawing into an offscreen target, make zero heap allocations of
+//! kiln's own once warmed up (docs/DECISIONS.md D19, D55),
 //! and wgpu's own allocations stay steady (D22): no leak, no growth, only
 //! the odd blip.
 //!
@@ -19,12 +20,15 @@ use kiln::platform::{AllocCounters, Frame, FrameHandler, WindowState};
 use kiln::render::{Gpu, Offscreen};
 use kiln::runtime::Runner;
 use sandbox::{AllocSummary, Sandbox};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 const CHECKED: u64 = 200;
+/// The frame F12 is pressed in.
+const EXPORT_AT: u64 = 100;
 /// wgpu's own allocations per frame must stay under this (D22 measured
 /// 36–104 in a window; offscreen with one draw it is fewer).
 const RENDERER_BUDGET: u64 = 150;
@@ -48,8 +52,12 @@ fn main() {
     let mut sandbox = Sandbox::new();
     // The swarm too, so every renderer draws.
     sandbox.show_triangles(true);
+    // The sandbox's own config: the overlay is shown.
     let config = sandbox::config();
+    assert!(config.overlay);
     let mut runner = Runner::new(&config, &mut sandbox);
+    let export_dir: PathBuf = std::env::temp_dir();
+    runner.overlay_mut().set_export_dir(&export_dir);
     if let (Some(g), Some(t)) = (&gpu, &target) {
         runner.start(g, t.format());
     }
@@ -67,10 +75,14 @@ fn main() {
     let mut last = kiln::alloc::ScopedStats::default();
     // wgpu's allocations in each checked frame (an array: no allocation).
     let mut renderer = [0u64; CHECKED as usize];
+    let mut draws = [0u32; CHECKED as usize];
 
     for i in 0..AllocSummary::WARM_UP + CHECKED {
         // Looking up and down only, so the level path stays straight.
         input.add_motion(Vec2::new(0.0, -1.0));
+        // F12: the runtime takes it (the game never sees it) and exports
+        // the trace on a thread, allocating only in `Scope::Dev` (D54).
+        input.key_event(Key::F12, i == EXPORT_AT);
         {
             let t = target.as_ref().map(Offscreen::target);
             let mut frame = Frame::headless(&input, gpu.as_ref(), t, window, dt, i);
@@ -91,6 +103,7 @@ fn main() {
             .and_then(|j| renderer.get_mut(j as usize))
         {
             *slot = d.scope(Scope::Renderer).heap_requests();
+            draws[(i - AllocSummary::WARM_UP) as usize] = runner.last_draws().draws;
         }
         if i < AllocSummary::WARM_UP {
             warm_up += d.scope(Scope::Kiln).heap_requests();
@@ -104,6 +117,38 @@ fn main() {
         );
     }
     let ticks = runner.clock().ticks();
+    // The overlay's graph has every frame (each frame records the one
+    // before it), and where the GPU can time itself, GPU times reached
+    // their frames.
+    let history: Vec<_> = runner.overlay().history().collect();
+    let recorded = (AllocSummary::WARM_UP + CHECKED - 1) as usize;
+    assert_eq!(history.len(), kiln::debug::GRAPH_FRAMES.min(recorded));
+    if gpu.as_ref().is_some_and(Gpu::can_time_gpu) {
+        let timed = history.iter().filter(|s| s.gpu_ms.is_some()).count();
+        assert!(
+            timed * 10 >= history.len() * 9,
+            "{timed} of {} frames have GPU times",
+            history.len()
+        );
+    }
+    // The export finishes on its thread; the next frames take it in.
+    let mut waited = 0;
+    while runner.overlay().exporting() && waited < 500 {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut frame = Frame::headless(&input, None, None, window, dt, 0);
+        runner.frame(&mut frame);
+        counters.end_frame();
+        waited += 1;
+    }
+    let file = runner
+        .overlay()
+        .last_export()
+        .expect("F12 wrote no trace")
+        .to_owned();
+    assert!(file.starts_with(std::path::absolute(&export_dir).unwrap()));
+    let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
+    assert!(bytes > 10_000, "{} is only {bytes} bytes", file.display());
+    let _ = std::fs::remove_file(&file);
     drop(runner);
     // Exactly the whole ticks in the frames' total time (D45).
     let frames = AllocSummary::WARM_UP + CHECKED;
@@ -138,7 +183,16 @@ fn main() {
             m2 <= m1,
             "wgpu's typical allocations per frame grew from {m1} to {m2}"
         );
-        let unusual = renderer.iter().filter(|&&n| n.abs_diff(m1) > 2).count();
+        // wgpu's count also moves with how much a frame uploads (its
+        // buffer-range tracking): 3 fewer while the sandbox's debug boxes
+        // and labels come and go as it flies past cubes (D55).
+        let unusual = renderer.iter().filter(|&&n| n.abs_diff(m1) > 4).count();
+        // Every frame drew the same: the game's 3 draws, the debug shapes
+        // and the overlay's panels, counted by `Pass` (D52).
+        assert!(
+            draws[0] >= 6 && draws.iter().all(|&d| d == draws[0]),
+            "{draws:?}"
+        );
         assert!(
             unusual * 20 <= renderer.len(),
             "{unusual} of {CHECKED} frames made an unusual number of wgpu allocations \

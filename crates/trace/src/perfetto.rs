@@ -11,7 +11,7 @@
 //!
 //! Open the file at <https://ui.perfetto.dev>.
 
-use crate::collector::Collector;
+use crate::TraceSnapshot;
 
 // Field numbers (see the module docs).
 mod field {
@@ -97,9 +97,14 @@ struct Mark {
     value: f64,
 }
 
-/// Encodes everything the collector holds as a Perfetto trace.
-pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 << 20);
+/// Encodes a snapshot of the trace as a Perfetto trace, appending to
+/// `out`.
+pub(crate) fn encode(c: &TraceSnapshot, out: &mut Vec<u8>) {
+    // An empty snapshot (never filled) encodes as an empty trace.
+    let Some(mut calib) = c.calib else {
+        return;
+    };
+    out.reserve(1 << 20);
     let (mut p, mut m, mut m2) = (Vec::new(), Vec::new(), Vec::new());
     let pid = u64::from(std::process::id());
 
@@ -115,7 +120,7 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
     uint(&mut m, field::UUID, PROCESS_TRACK);
     bytes(&mut m, field::PROCESS, &m2);
     bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
-    packet(&mut out, &p);
+    packet(out, &p);
 
     p.clear();
     m.clear();
@@ -123,16 +128,16 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
     uint(&mut m, field::PARENT_UUID, PROCESS_TRACK);
     bytes(&mut m, field::DESC_NAME, b"frames");
     bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
-    packet(&mut out, &p);
+    packet(out, &p);
 
-    if c.gpu_zones.len() > 0 {
+    if !c.gpu_zones.is_empty() {
         p.clear();
         m.clear();
         uint(&mut m, field::UUID, GPU_TRACK);
         uint(&mut m, field::PARENT_UUID, PROCESS_TRACK);
         bytes(&mut m, field::DESC_NAME, b"GPU");
         bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
-        packet(&mut out, &p);
+        packet(out, &p);
     }
 
     for (i, t) in c.threads.iter().enumerate() {
@@ -146,7 +151,7 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
         uint(&mut m, field::PARENT_UUID, PROCESS_TRACK);
         bytes(&mut m, field::THREAD, &m2);
         bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
-        packet(&mut out, &p);
+        packet(out, &p);
     }
 
     let mut counter_names: Vec<u16> = c
@@ -164,7 +169,7 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
         bytes(&mut m, field::DESC_NAME, c.names[usize::from(n)].as_bytes());
         bytes(&mut m, field::COUNTER, &[]);
         bytes(&mut p, field::TRACK_DESCRIPTOR, &m);
-        packet(&mut out, &p);
+        packet(out, &p);
     }
 
     // Interned names: sent once, then events refer to them by id.
@@ -183,14 +188,13 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
         SEQ_INCREMENTAL_STATE_CLEARED | SEQ_NEEDS_INCREMENTAL_STATE,
     );
     bytes(&mut p, field::INTERNED_DATA, &m);
-    packet(&mut out, &p);
+    packet(out, &p);
 
     // Timeline: every zone becomes a begin and an end, every frame a slice on
     // the frames track, every counter sample a point; then sort by time.
     let zone_count: usize = c.threads.iter().map(|t| t.zones.len()).sum();
     let mut marks: Vec<Mark> =
         Vec::with_capacity(zone_count * 2 + c.frames.len() * 2 + c.gpu_zones.len() * 2);
-    let mut calib = c.calib;
     for (i, t) in c.threads.iter().enumerate() {
         let track = THREAD_TRACK_BASE + i as u64;
         for e in t.zones.iter() {
@@ -286,9 +290,8 @@ pub(crate) fn encode(c: &mut Collector) -> Vec<u8> {
             double(&mut m, field::DOUBLE_COUNTER_VALUE, k.value);
         }
         bytes(&mut p, field::TRACK_EVENT, &m);
-        packet(&mut out, &p);
+        packet(out, &p);
     }
-    out
 }
 
 #[cfg(test)]

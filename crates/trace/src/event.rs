@@ -63,6 +63,9 @@ pub(crate) struct CounterEvent {
 pub(crate) struct FrameRecord {
     pub start: u64,
     pub end: u64,
+    /// Ticks of the frame spent waiting (vsync, the frame limiter), as
+    /// reported with `add_wait`. The rest is the CPU's work.
+    pub wait: u64,
 }
 
 #[cfg(test)]

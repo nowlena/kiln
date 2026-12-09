@@ -55,11 +55,18 @@ mod event;
 mod local;
 mod perfetto;
 mod ring;
+mod snapshot;
+
+pub use snapshot::TraceSnapshot;
 
 use collector::collector;
 use local::LOCAL;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Ticks of waiting reported for the current frame ([`add_wait`]).
+static FRAME_WAIT: AtomicU64 = AtomicU64::new(0);
 
 #[doc(hidden)]
 pub use local::{ZoneGuard, ZoneName, record_counter};
@@ -129,7 +136,51 @@ macro_rules! counter {
 pub fn end_frame() {
     let now = clock::ticks();
     flush_thread();
-    collector().end_frame(now);
+    let wait = FRAME_WAIT.swap(0, Relaxed);
+    collector().end_frame(now, wait);
+}
+
+/// Reports `ticks` (see [`now`]) of the current frame spent waiting rather
+/// than working: for vsync, for the next screen buffer, for a frame-rate
+/// limiter. The platform calls it around each wait, and [`FrameStats::cpu`]
+/// is the frames' time without these waits. Lock-free; works with the
+/// `enabled` feature off, like frame timing.
+pub fn add_wait(ticks: u64) {
+    FRAME_WAIT.fetch_add(ticks, Relaxed);
+}
+
+/// Reports one frame's GPU time, in milliseconds, for
+/// [`FrameStats::gpu`]. The renderer's GPU timer reads a frame's time a
+/// frame or two after it ran (D41); call this when it arrives.
+pub fn add_gpu_frame(ms: f32) {
+    collector().gpu_frame(ms);
+}
+
+/// The last completed frame's timing, as [`last_frame`] returns it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTime {
+    /// The frame's number: frames ended before it, from 0.
+    pub index: u64,
+    /// From the previous frame's end to this one's, in nanoseconds.
+    pub total_ns: u64,
+    /// The part spent waiting ([`add_wait`]).
+    pub wait_ns: u64,
+}
+
+impl FrameTime {
+    /// The CPU's part: the frame without its waits, in nanoseconds.
+    #[must_use]
+    pub fn cpu_ns(&self) -> u64 {
+        self.total_ns - self.wait_ns
+    }
+}
+
+/// The last completed frame's timing, or `None` before the first
+/// [`end_frame`]. Cheap (one lock, no search): the overlay reads it every
+/// frame.
+#[must_use]
+pub fn last_frame() -> Option<FrameTime> {
+    collector().last_frame()
 }
 
 /// Hands this thread's recorded zones to the collector. Worker threads call
@@ -199,6 +250,14 @@ pub struct FrameStats {
     pub p99_ms: f32,
     /// Slowest frame in the last 512.
     pub worst_ms: f32,
+    /// The same frames' CPU time: each frame without its waits
+    /// ([`add_wait`]).
+    pub cpu: Spread,
+    /// GPU time over the last 512 frames reported with [`add_gpu_frame`];
+    /// all zero if none were.
+    pub gpu: Spread,
+    /// How many GPU times [`gpu`](FrameStats::gpu) covers.
+    pub gpu_frames: u32,
     /// Zones lost because a thread recorded more than its buffer holds
     /// between flushes. Should always be 0.
     pub dropped_zones: u64,
@@ -208,6 +267,17 @@ pub struct FrameStats {
 #[must_use]
 pub fn frame_stats() -> FrameStats {
     collector().frame_stats()
+}
+
+/// Median, 99th percentile and worst of a set of times, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spread {
+    /// The median.
+    pub p50_ms: f32,
+    /// 99% are at most this.
+    pub p99_ms: f32,
+    /// The largest.
+    pub worst_ms: f32,
 }
 
 /// A recorded zone, as returned by [`last_frame_zones`].
@@ -225,9 +295,13 @@ pub struct ZoneView {
     pub dur_ns: u64,
 }
 
-/// Fills `out` with the zones of the last completed frame, ordered by thread
-/// and start time: everything a flame chart needs. Reuses `out`'s memory, so
-/// it doesn't allocate once `out` has grown to fit.
+/// Fills `out` with the zones that started in the last completed frame:
+/// everything a flame chart needs. They come grouped by thread and, within
+/// a thread, in the order they ended (an inner zone before its outer one).
+/// Not sorted by start time: sorting was 90% of the call's cost (D52), and
+/// a flame chart doesn't need it; sort `out` yourself to print a list.
+/// Reuses `out`'s memory, so it doesn't allocate once `out` has grown to
+/// fit.
 pub fn last_frame_zones(out: &mut Vec<ZoneView>) {
     collector().last_frame_zones(out);
 }
@@ -266,7 +340,19 @@ pub fn export_perfetto(path: impl AsRef<Path>) -> io::Result<()> {
 /// # Errors
 /// Any error from `w`.
 pub fn write_perfetto(w: &mut impl Write) -> io::Result<()> {
-    flush_thread();
-    let bytes = perfetto::encode(&mut collector());
+    let mut snapshot = TraceSnapshot::new();
+    snapshot_into(&mut snapshot);
+    let mut bytes = Vec::new();
+    snapshot.encode_perfetto(&mut bytes);
     w.write_all(&bytes)
+}
+
+/// Copies everything recorded into `snapshot`, reusing its memory, so it
+/// can be encoded later on another thread without holding up the
+/// recording threads (D54). Holds the collector's lock only for the copy:
+/// about 0.1–0.3 ms with full history in reused memory, a few ms the first
+/// time. Flushes the calling thread first.
+pub fn snapshot_into(snapshot: &mut TraceSnapshot) {
+    flush_thread();
+    collector().snapshot_into(snapshot);
 }

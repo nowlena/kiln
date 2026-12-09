@@ -43,12 +43,6 @@ unsafe_code = "deny"
 # Every public item gets a doc comment, so `cargo doc` is a complete manual.
 missing_docs = "warn"
 
-[workspace.lints.cargo]
-# The crate stubs declare their dependencies before any code uses them, which
-# makes Cargo warn "unused dependency". Delete this line once Phase 7 is done,
-# so the warning catches dependencies you really no longer need.
-unused_dependencies = "allow"
-
 [workspace.lints.clippy]
 # Clippy's "perf" group flags code that is needlessly slow.
 perf = { level = "warn", priority = -1 }

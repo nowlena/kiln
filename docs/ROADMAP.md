@@ -12,11 +12,37 @@ library over Vulkan, DirectX 12 and Metal. Phases 1–3 built the foundations
 (maths, profiling, allocation counting), Phase 4 opened a window and drove
 the GPU, Phase 5 added 2D drawing, text, 3D lines and live shader
 reloading, and Phase 6 the game loop: fixed ticks, keyboard and mouse,
-and recovery from a lost GPU. The phases after it build the renderer and
-the tools on top.
+and recovery from a lost GPU; Phase 7 the in-game overlay and debug
+drawing. The phases after it build the renderer and the tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
+
+**The game it is heading for** (the user's direction, 2026-12-08; nothing
+is fixed yet): a **3D action RPG** seen from above. Fights against crowds
+of monsters, levelling up, and **effects that decay, slow and drain**
+(poison that eats away at a monster's health and its look, slows that
+visibly drag it down, life drained across to the player), growing bigger
+and showier as the character levels. Each phase's research checks it
+keeps this possible. What it means for the engine:
+
+- **Crowds:** hundreds of monsters on screen, each with several effects
+  ticking at once, inside the frame budget (Phases 9, 10, 12).
+- **Effects as data, ticked at a fixed rate:** "5 poison a second for 4 s,
+  stacking" is the fixed tick's natural job (D45), and replays (Phase 8)
+  make balance bugs reproducible.
+- **Looks that change with the effect:** per-instance values a shader
+  reads (how far a monster has decayed, a green tint, a dissolve), not a
+  new material per state (Phases 10, 16).
+- **Visual effects:** GPU particles, ground decals (pools of poison),
+  glow and bloom, beams for drains (Phase 16).
+- **Slowed means slowed everywhere:** movement and animation playback
+  speed scale per monster (Phases 13b, 17).
+- **Monsters that find you:** pathfinding around walls (Phase 13b).
+- **Feedback on screen:** floating numbers, health bars over monsters, a
+  skill tree (Phase 18).
+- **Co-op, maybe:** not decided. Phase 8 records whether its determinism
+  would also serve lockstep networking.
 
 **How it's built (since Phase 1):** Claude writes the code and you direct:
 you decide what to build, try what each phase produces, and steer. **Every
@@ -46,16 +72,17 @@ edit-to-run time checked against its budget (D28).
 | 4 | `kiln-platform` + `kiln-render` start | A window, the GPU, a paced frame loop, Windows builds. **Done** |
 | 5 | `kiln-render` 2D | Batched quads, lines, text; shaders that hot-reload; a wireframe cube. **Done** |
 | 6 | `kiln-input` + `kiln-runtime` | The game loop, keyboard and mouse, a fly-through camera. **Done** |
-| 7 | `kiln-debug` | The in-game overlay |
+| 7 | `kiln-debug` | The in-game overlay, debug drawing, F12 trace export. **Done** |
 | 8 | Determinism | Record, replay, single-step, identical on every OS |
 | 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing |
 | 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances |
 | 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded |
 | 12 | `kiln-world` | Entities, scenes, save and load |
 | 13 | `kiln-physics` | Collision, ray casts, a character controller |
+| 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move |
 | 14 | `kiln-audio` | Mixed, positional sound |
 | 15 | First game | A small complete game |
-| 16 | Lighting and materials | PBR, shadows, post-processing |
+| 16 | Lighting, materials, effects | PBR, shadows, post-processing, particles, decals |
 | 17 | `kiln-anim` | Skeletal animation |
 | 18 | UI and fonts | Menus, HUDs, sharp text |
 
@@ -396,10 +423,11 @@ D49–D50 (the build and its measurements).
 
 ---
 
-## Phase 7: `kiln-debug`: the overlay
+## Phase 7: `kiln-debug`: the overlay (done)
 
 See where the time goes while the game runs, and draw what the code is
-thinking. Research and evidence: `docs/DECISIONS.md`, D51–D54.
+thinking. Research and evidence: `docs/DECISIONS.md`, D51–D54 (research)
+and D55–D56 (the build and its measurements).
 
 **Engine ideas:**
 - **Percentiles, not averages.** One 40 ms frame in a hundred is a
@@ -408,44 +436,48 @@ thinking. Research and evidence: `docs/DECISIONS.md`, D51–D54.
   whenever it likes; the engine collects the requests and draws them
   later. Like `console.log`, but in the 3D world.
 
-**Research decided (D51–D54):**
-- **One frame encoder a frame, made by the runtime** (D51). The game
-  draws into the encoder it is lent; the overlay adds its pass after it;
-  the runtime submits once. A second submit measured +11 µs (Vulkan),
-  +18 µs (DX12), +50 wgpu allocations. The runtime owns the `GpuTimer`.
-- **The overlay** (D52): a 240-frame graph (bars of frame time coloured
-  against the display's refresh, lines for CPU and GPU time), p50 / p99 /
-  worst rebuilt 4 times a second, a flame chart of the slowest frame of
-  each second, counters. A realistic overlay builds in ~11 µs. Floats are
-  formatted by hand (5× faster than `write!`). `last_frame_zones` stops
-  sorting (90% of its cost).
-- **Debug draw** (D53): free functions on per-thread queues (as cheap as
-  a `&mut Vec`; a shared lock is 3× slower, 15–35× under contention).
-  Shapes from a tick last until the next tick (Bevy's rule, no flicker at
-  144 Hz). Compiled out with a feature.
-- **F12** (D54): copy the trace under its lock, encode and write it on a
-  background thread. Encoding took up to 110 ms and the write up to
-  320 ms on Windows: too long for the frame's thread.
+**Built:**
+- **One frame encoder a frame, made by the runtime** (D51, D55). The game
+  opens passes with `ctx.pass(clear, name)`; the overlay adds its pass;
+  one submit. The runtime owns the `GpuTimer`; GPU times land on the
+  frame they measured. Each `Pass` counts its draw calls and instances.
+- **The overlay** (`kiln_debug::Overlay`, D52): a 240-frame graph (bars
+  coloured against the display's refresh, CPU and GPU lines), p50 / p99 /
+  worst for frame, CPU (without waits) and GPU time, rebuilt 4 times a
+  second; a flame chart of each second's slowest frame (F2 freezes it);
+  allocations by scope, draws, instances, ticks, debug-draw counts, and
+  the game's `counter!`s; an axis gizmo. Numbers by a hand-written
+  writer, exact and 5× faster than `write!`.
+- **Debug draw** (D53, D55): `kiln::debug::line`, `arrow`, `aabb`, `obb`,
+  `sphere`, `cross`, `axes`, `text` at a world point, and 2D
+  `screen_line` / `screen_rect` / `screen_text`, from any thread. Shapes
+  queued in a tick last until the next tick, in `render` for one frame.
+  Per-thread queues with fixed room, reserved at startup; overflow is
+  dropped and counted. The `debug-draw` feature (on by default) compiles
+  them in.
+- **F1 / F2 / F12** (`DebugKeys`, changeable): toggle the overlay, freeze
+  the flame chart, export the trace. The runtime takes the keys before
+  the game sees them. F12 copies the trace and a background thread
+  encodes and writes `kiln-YYYYMMDD-HHMMSS.pftrace` (D54).
+- **`kiln-trace`:** each frame's waits recorded (CPU time = frame minus
+  waits), GPU times, `last_frame_zones` without its sort, snapshots that
+  encode on another thread.
+- **The `unused_dependencies` lint** is back on.
+- **Sandbox:** the overlay on at start (`KILN_OVERLAY=0` hides it); boxes,
+  distance labels and an arrow over the nearest cube as you fly past; axes
+  at the origin; the worker thread draws its own marker.
 
-**Steps:**
-1. The runtime makes the frame's `FrameEncoder` and owns the `GpuTimer`;
-   `RenderCtx` lends the encoder; the sandbox draws through it. `Pass`
-   counts draw calls and instances.
-2. `kiln-trace`: `last_frame_zones` without the sort; the platform
-   reports each frame's CPU time without its waits; the history copy for
-   background export.
-3. `kiln-debug`'s overlay: frame graph, numbers, flame chart (F2
-   freezes), counters, a fixed-point number writer.
-4. `DebugDraw`: 2D and 3D shapes, text at a world point, the axis gizmo;
-   per-thread queues; tick and frame lifetimes; the `kiln-debug` feature.
-5. F1 toggles the overlay, F12 exports; the runtime takes these keys
-   from the game's input.
-6. Turn the `unused_dependencies` lint back on (root `Cargo.toml`).
-
-**Measure it:** the overlay's own zone: well under 0.2 ms CPU.
-
-**Done when:** the overlay shows 0 kiln allocations per frame, and it has
-been used to find one real slowdown.
+**Measured (D56):**
+- The overlay's own cost in the window: 1.4 µs to record, 8 µs to draw
+  (worst 16 and 32 µs); its GPU pass 7 µs at 1080p. Budget 0.2 ms.
+- kiln 0 allocations per frame, F12 export included (Scope::Dev).
+- Debug draw: 1.4 ns a line, 1.8 ns a label.
+- `last_frame_zones` for a nested frame: 24.4 → 4.95 µs.
+- Edit-to-run 0.39–0.60 s (budgets 2 s and 5 s).
+- **The slowdown it found:** `render::submit` (~120 µs for ~7 draws) runs
+  1.8× slower at vsync than uncapped, and so does all code, a plain sort
+  included. The CPU core slows down while it waits for vsync. This closes
+  D43's question. Compare CPU costs in uncapped runs.
 
 ---
 
@@ -461,7 +493,9 @@ recorded on Windows must pass on Linux.
 
 **Research first:** the replay file format and its versioning; which state
 hash (speed against collision odds); what to do about game code that reads
-the wall clock or iterates in an unstable order.
+the wall clock or iterates in an unstable order. Note, for later, what
+co-op networking would need on top (lockstep or rollback against
+client-server; see the target game above). No networking is built here.
 
 **Steps:**
 1. F5 records `InputState` per tick into a preallocated buffer, saved with
@@ -550,6 +584,9 @@ cores with 0 heap allocations per frame, and the trace shows why.
 - Anti-aliasing to start with (MSAA 4× is the simple baseline).
 - **Benchmark with `x86-64-v3` as well as `native`** from here on: that is
   the CPU a player has (D2).
+- **Per-instance shader values** (a tint, a 0–1 "decay" amount and the
+  like) carried in the instance data, so one material shows a monster at
+  every stage of an effect (the target game's poison and decay looks).
 
 **Steps:**
 1. Depth buffer (`Depth32Float`, reversed, D5), an HDR colour target, and a
@@ -640,8 +677,13 @@ it is decided once, by measurement, before the first game.
 3. Scene loading from baked files; spawn and despawn at runtime.
 4. Save and load of world state; replays extended to start from a save.
 
+- **Timed effects** (damage over time, slows, drains) as data on
+  entities: many effects on many entities, added, stacked, ticked and
+  expired with no allocation. The target game's core loop.
+
 **Measure it:** update and extract time at 10,000 and 100,000 entities;
-spawn/despawn churn with 0 allocations in steady state.
+spawn/despawn churn with 0 allocations in steady state; 1,000 monsters
+with 10 effects each, ticked per tick.
 
 **Done when:** a scene file loads into entities you can move, save and
 reload, and replays still match.
@@ -666,6 +708,28 @@ through walls, identically in a replay on both operating systems.
 
 ---
 
+## Phase 13b: `kiln-nav`: pathfinding
+
+Added for the target game (2026-12-08); numbered 13b so the phase numbers
+DECISIONS cites stay valid.
+
+**Engine ideas:** monsters walk around walls to reach the player, and a
+click on the ground moves the player there. A navigation grid or navmesh
+is baked from the level; A* finds a path on it; crowds steer so they
+don't pile into one spot.
+
+**Research first:** grid against navmesh (bake time, memory, path
+quality); A* with precomputed data and no per-query allocation; crowd
+avoidance and flow fields for hundreds of monsters chasing one target;
+per-agent speed so slows affect movement; deterministic results (Phase
+8); queries on the job system. Compare against `recast`-style navmeshes
+as the baseline.
+
+**Done when:** 500 monsters path to the player around walls in a baked
+level, inside the frame budget, identically in a replay.
+
+---
+
 ## Phase 14: `kiln-audio`
 
 **Research first:** the device crate (`cpal` is the standard); a lock-free
@@ -685,7 +749,10 @@ while the frame rate swings, and the callback allocates nothing.
 ## Phase 15: the first real game
 
 `games/<name>`, depending only on `kiln`. Small but complete: a menu, a
-level, win and lose, sound, a gamepad. What it is, is your call.
+level, win and lose, sound, a gamepad. What it is, is your call. One
+option: a small slice of the target action RPG (one dungeon floor, a few
+monster types, a poison skill, loot), which would exercise nearly every
+system.
 
 **Budgets to hold:**
 - 0 kiln allocations per frame after loading
@@ -698,7 +765,7 @@ belongs in the engine. Move it down a layer when it has been needed twice.
 
 ---
 
-## Phase 16: lighting, materials and shadows
+## Phase 16: lighting, materials, shadows and effects
 
 **Research first:** physically based materials (the glTF
 metallic-roughness model); many lights (clustered forward shading against
@@ -706,16 +773,24 @@ deferred); shadow maps (cascades for the sun, an atlas for local lights);
 image-based ambient light; anti-aliasing beyond MSAA; a render graph (the
 frame described as passes and the textures they share) once there are
 enough passes to need one; bloom and the rest of post-processing.
+**Effects** (moved here from "Beyond" for the target game): GPU-simulated
+particles at 100,000+; decals projected onto the ground; dissolve and
+decay shaders driven by Phase 10's per-instance values; emissive glow;
+beams and trails (drains).
 
 **Done when:** a baked glTF scene looks like it does in a reference
-viewer, with shadows, at 60 fps.
+viewer, with shadows, at 60 fps; and a crowd of monsters can be poisoned,
+visibly decaying with particles and a pool on the ground, inside the
+frame budget.
 
 ---
 
 ## Phase 17: `kiln-anim`: skeletal animation
 
 **Research first:** skinning on the GPU; animation sampling and blending
-on the job system; compression at bake time; deterministic `slerp`.
+on the job system; compression at bake time; deterministic `slerp`;
+hundreds of skinned monsters at once; per-instance playback speed (a
+slowed monster animates slower) and hit reactions.
 
 **Done when:** an animated glTF character walks, blends between clips and
 is driven by the character controller.
@@ -727,7 +802,9 @@ is driven by the character controller.
 **Research first:** immediate-mode against retained UI; layout; font
 rasterization at bake time into a signed-distance-field atlas (sharp at
 any size) against rasterizing at runtime; text shaping and non-Latin
-scripts; gamepad and keyboard navigation.
+scripts; gamepad and keyboard navigation; text and bars anchored to world
+points (floating damage numbers, health bars over monsters, as Phase 7's
+debug labels do).
 
 **Done when:** the first game's menus and HUD are built on it.
 
@@ -741,7 +818,7 @@ scripts; gamepad and keyboard navigation.
 | Hot-reload game code | `kiln-runtime` | The game as a dynamic library, swapped while running. The `dyn Game` boundary (Phase 6) is what makes it possible |
 | Networking | `kiln-net` | Deterministic lockstep or rollback rides on Phase 8; client-server replication is a separate design |
 | Render thread | `kiln-render` | Uses the Phase 12 hand-off to render while the next tick simulates |
-| Particles and effects | `kiln-render` | GPU-simulated |
+| Particles and effects | `kiln-render` | Moved into Phase 16 for the target game |
 | Level streaming | `kiln-assets`, `kiln-world` | Load and unload chunks of a large world in the background |
 | Editor | `tools/` | Built on the engine and the UI |
 | Shader Model 6 features | `kiln-render` | Needs the MSVC target and Microsoft's licence (D23): ask first |
