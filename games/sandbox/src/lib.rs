@@ -15,6 +15,12 @@
 //! - F5 saves a replay of everything since the start, F6 plays it back
 //!   (and checks every tick), F9 pauses, F10 steps one tick (Phase 8).
 //!
+//! With `KILN_ASSETS=<baked folder>` (bake `games/sandbox/assets/` with
+//! `kiln-bake`), textured crates and potted plants stand where
+//! `data/showcase.txt` says (Phase 11); with `kiln-bake --watch`
+//! running, saving any of those files changes them in the running game,
+//! and a broken one shows in red at the bottom left.
+//!
 //! Each tick (60 a second, whatever the frame rate) moves the camera and,
 //! on every core through the job pool (Phase 9, D66–D71):
 //! - ticks a **crowd of 100,000 monsters** with the target game's effects
@@ -41,14 +47,16 @@
 //! frame makes **zero** heap allocations of kiln's own. wgpu's and winit's
 //! are counted apart (D22).
 
+use kiln::Name;
 use kiln::alloc::{Scope, ScopedStats};
+use kiln::assets::{Assets, DataHandle, ModelHandle};
 use kiln::debug;
 use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
 use kiln::jobs::JobName;
 use kiln::math::{Color, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3, Vec4, hash64, sin_cos};
 use kiln::render::{
-    Camera, Canvas, CanvasRenderer, Effects, Gpu, Instance, InstanceRun, Instances, LineRenderer,
-    Lines3d, MeshData, MeshRenderer, Meshes, Triangle, TriangleRenderer,
+    Camera, Canvas, CanvasRenderer, Effects, Gpu, Instance, InstanceHandle, InstanceRun, Instances,
+    LineRenderer, Lines3d, MeshData, MeshRenderer, Meshes, Triangle, TriangleRenderer,
 };
 use kiln::trace::{counter, zone};
 use kiln::{Config, Formats, Game, Jobs, RenderCtx, StateHasher, UpdateCtx};
@@ -100,10 +108,10 @@ const TICK: f32 = 1.0 / 60.0;
 
 /// What the mesh renderer draws: plain memory, so it outlives a lost GPU
 /// (D83, D90). Made at the first frame's GPU setup, once the field's size
-/// is settled.
+/// is settled. Its meshes (cube, ball, plane) are in the asset store's
+/// `Meshes`, beside any loaded ones, with the default material: each
+/// instance's tint is its colour.
 struct Scene {
-    /// Cube, ball, plane.
-    meshes: Meshes,
     instances: Instances,
     /// The crowd's instances: one run, rewritten whole (D84).
     crowd: InstanceRun,
@@ -114,8 +122,7 @@ struct Scene {
 impl Scene {
     /// The ground, `field` cubes scattered round the clearing, and room
     /// for the crowd.
-    fn new(field: usize) -> Scene {
-        let mut meshes = Meshes::new();
+    fn new(field: usize, meshes: &mut Meshes) -> Scene {
         let cube = meshes.add(MeshData::cube());
         let ball = meshes.add(MeshData::sphere(10, 6));
         let plane = meshes.add(MeshData::plane(1));
@@ -161,7 +168,6 @@ impl Scene {
         // Hidden until C is pressed.
         let crowd = instances.add_run(ball, MONSTERS);
         Scene {
-            meshes,
             instances,
             crowd,
             crowd_hidden: true,
@@ -376,6 +382,75 @@ impl Monster {
     }
 }
 
+/// The demo models (Phase 11): `data/showcase.txt` says which and where,
+/// one per line, `model x y z yaw-degrees scale`. Drawn only: nothing in
+/// the simulation reads it, so it needn't be loaded before a tick (D106).
+/// Editing the file (or a model, or a texture) while `kiln-bake --watch`
+/// runs moves or changes them in the running sandbox (D105).
+struct Showcase {
+    file: DataHandle,
+    /// The file's version when last read.
+    read: u64,
+    /// Model, position, yaw (radians), scale.
+    places: Vec<(ModelHandle, Vec3, f32, f32)>,
+    /// Each place's model version when its instances were added.
+    placed: Vec<u64>,
+    instances: Vec<InstanceHandle>,
+}
+
+impl Showcase {
+    /// Re-reads the file and re-places the models when either changed.
+    /// Allocates only then.
+    fn update(&mut self, assets: &mut Assets, instances: &mut Instances) {
+        let version = assets.data_version(self.file);
+        if version != self.read {
+            self.read = version;
+            let _scope = kiln::alloc::enter(Scope::Assets);
+            let text = assets
+                .data(self.file)
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            self.places.clear();
+            for line in text.iter().flat_map(|t| t.lines()) {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let mut words = line.split_whitespace();
+                let Some(model) = words.next() else { continue };
+                let n: Vec<f32> = words.filter_map(|w| w.parse().ok()).collect();
+                if let [x, y, z, yaw, scale] = n[..] {
+                    let model = assets.load_model(Name::new(model));
+                    let yaw = yaw * std::f32::consts::PI / 180.0;
+                    self.places.push((model, Vec3::new(x, y, z), yaw, scale));
+                }
+            }
+            self.placed.clear();
+        }
+        let same = self.placed.len() == self.places.len()
+            && self
+                .places
+                .iter()
+                .zip(&self.placed)
+                .all(|(p, &v)| assets.model_version(p.0) == v);
+        if same {
+            return;
+        }
+        let _scope = kiln::alloc::enter(Scope::Assets);
+        for h in self.instances.drain(..) {
+            instances.remove(h);
+        }
+        self.placed.clear();
+        for &(model, at, yaw, scale) in &self.places {
+            self.placed.push(assets.model_version(model));
+            let turn = Quat::from_rotation_y(yaw);
+            for part in assets.parts(model) {
+                let i = part.place(at, turn, Vec3::splat(scale));
+                self.instances.push(instances.add(part.mesh, i));
+            }
+        }
+    }
+}
+
 /// The fake game: its data, the crowd, and what it draws.
 pub struct Sandbox {
     /// The camera after the latest tick, and after the one before (D45).
@@ -416,6 +491,11 @@ pub struct Sandbox {
     /// Ticks per second over the last whole second, and its counting.
     tick_rate: (f32, f32, u64),
     renderers: Option<Renderers>,
+    /// Meshes, materials and textures: the sandbox's own shapes, and the
+    /// demo models from `KILN_ASSETS` (none without it).
+    assets: Assets,
+    /// The demo models, if there is an asset folder.
+    showcase: Option<Showcase>,
     /// The meshes' instances; `None` until the first GPU setup.
     scene: Option<Scene>,
     /// Cubes in the field ([`FIELD`], or fewer for a quick test).
@@ -482,6 +562,8 @@ impl Sandbox {
             label: String::with_capacity(64),
             tick_rate: (0.0, 0.0, 0),
             renderers: None,
+            assets: Assets::new(),
+            showcase: None,
             scene: None,
             field: FIELD,
             show_crowd: false,
@@ -540,6 +622,37 @@ impl Sandbox {
     pub fn set_field(&mut self, cubes: usize) {
         assert!(self.scene.is_none(), "the field is already built");
         self.field = cubes;
+    }
+
+    /// Loads the demo models from a baked folder or pack (`KILN_ASSETS`,
+    /// D105): `data/showcase.txt` places `models/crate.gltf` and
+    /// `models/plant.gltf` (sources in `games/sandbox/assets/`). Call it
+    /// before the first frame.
+    ///
+    /// # Errors
+    /// The path can't be opened as baked assets.
+    ///
+    /// # Panics
+    /// If the scene is already built.
+    pub fn open_assets(&mut self, path: &std::path::Path) -> Result<(), String> {
+        assert!(self.scene.is_none(), "the scene is already built");
+        let mut assets = Assets::open(path)?;
+        let file = assets.load_data(kiln::name!("data/showcase.txt"));
+        self.assets = assets;
+        self.showcase = Some(Showcase {
+            file,
+            read: 0,
+            places: Vec::new(),
+            placed: Vec::new(),
+            instances: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// The asset store: loaded models and the sandbox's own meshes.
+    #[must_use]
+    pub fn assets(&self) -> &Assets {
+        &self.assets
     }
 
     /// What the mesh renderer last reported drawing.
@@ -764,7 +877,7 @@ impl Sandbox {
         let stats = self.mesh_stats();
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 10: meshes)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 11: assets)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -880,11 +993,27 @@ impl Sandbox {
             scene.instances.run_mut(scene.crowd).fill(hidden);
             scene.crowd_hidden = true;
         }
+        // Loaded assets arrive at a frame boundary, within the upload
+        // budget (D102); the demo models follow their file.
+        self.assets.update(ctx.encoder());
+        if let Some(show) = &mut self.showcase {
+            show.update(&mut self.assets, &mut scene.instances);
+        }
+        ctx.set_problems(self.assets.problems());
+        let st = self.assets.stats();
+        counter!("assets loading", st.loading);
+        counter!("assets failed", st.failed);
+        #[allow(clippy::cast_precision_loss, reason = "megabytes, roughly")]
+        let mb = st.gpu_bytes as f64 / 1e6;
+        counter!("texture MB", mb);
+        let stores = self.assets.stores().expect("setup_gpu wasn't called");
         // Before the pass opens: what changed is sent, and the GPU culls
         // (D81).
         meshes.prepare(
             ctx.encoder(),
-            &scene.meshes,
+            stores.meshes,
+            stores.materials,
+            stores.textures,
             &mut scene.instances,
             view_proj,
         );
@@ -911,8 +1040,9 @@ impl Game for Sandbox {
         self.gpu_setups += 1;
         // The meshes and instances are plain memory: after a lost GPU the
         // new renderer sends them whole, every handle unchanged (D83, D90).
+        self.assets.setup_gpu(gpu);
         if self.scene.is_none() {
-            self.scene = Some(Scene::new(self.field));
+            self.scene = Some(Scene::new(self.field, self.assets.meshes_mut()));
         }
         self.renderers = Some(Renderers {
             meshes: MeshRenderer::new(gpu, formats.scene),

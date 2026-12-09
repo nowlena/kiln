@@ -1,0 +1,45 @@
+[package]
+name = "kiln-bake"
+description = "The offline asset baker: glTF, PNG and JPEG sources into kiln's baked format (D32, D104)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# The baker is a Linux program, run in WSL during development (D104):
+# `ctt`'s prebuilt texture compressors don't exist for kiln's Windows
+# target. On other systems it builds as a stub that says so. Its
+# libraries never reach a game (D32): no game depends on this crate.
+[target.'cfg(unix)'.dependencies]
+kiln-core.workspace = true
+kiln-math.workspace = true
+kiln-format.workspace = true
+# glTF 2.0 and .glb (D104). No `import` feature: it pulls in the `image`
+# crate; the baker reads buffers and images itself.
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+# JPEG (222 MP/s) and PNG (141 MP/s) decoders, the fastest measured (D104).
+zune-jpeg = "0.5.15"
+zune-core = "0.5.4"
+png = "0.18.1"
+# Block compression: bc7e for BC7, Intel's ISPC encoders for BC5/BC4 (D104).
+ctt = "0.6.1"
+# meshoptimizer: vertex cache and vertex fetch order (D76, D104).
+meshopt = "0.7.0"
+# Source folder watching for `--watch` (inotify inside WSL, D105).
+notify = { version = "8.2.0", default-features = false }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+bytemuck = "1.25"
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# Decodes BC blocks in the tests, to measure the encoders' quality.
+bcdec_rs = "0.2"
+# The end-to-end test: sources baked, then loaded as a game would.
+kiln-assets.workspace = true
+kiln-render.workspace = true
+
+# `cargo bench -p kiln-bake`: encode speed per texture kind, whole bakes.
+[[bench]]
+name = "bake"
+harness = false

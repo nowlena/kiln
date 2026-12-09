@@ -50,6 +50,12 @@
 //! that are the same on any number of threads; `ctx.arena` is scratch
 //! memory for the frame, freed all at once.
 //!
+//! Models, textures and data files come from [`assets::Assets`]: baked
+//! offline by `kiln-bake`, loaded on a background thread, asked for by
+//! path (`assets.load_model(kiln::name!("models/ship.gltf"))`), drawn as
+//! a placeholder until they arrive, and swapped in while the game runs
+//! when their source file is saved.
+//!
 //! ## Features
 //! - `trace` (on): profiling zones and counters, and the job workers' rows.
 //! - `debug-draw` (on): the `kiln::debug` drawing calls.
@@ -59,6 +65,7 @@
 //! See `docs/ARCHITECTURE.md` for the crate map.
 
 pub use kiln_alloc as alloc;
+pub use kiln_assets as assets;
 pub use kiln_debug as debug;
 pub use kiln_input as input;
 pub use kiln_jobs as jobs;
@@ -71,7 +78,7 @@ pub use kiln_trace as trace;
 
 /// Generational handles and the pool behind them (`kiln-core`, D79), for a
 /// game's own stores.
-pub use kiln_core::{Handle, Pool};
+pub use kiln_core::{Handle, Name, Pool, name};
 pub use kiln_platform::PlatformError;
 pub use kiln_runtime::{
     Arena, Config, DebugKeys, Formats, Game, Jobs, RenderCtx, RunInfo, ScenePass, StateHasher,

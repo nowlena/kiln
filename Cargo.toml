@@ -15,7 +15,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "games/*"]
+members = ["crates/*", "games/*", "tools/*"]
 
 # Shared by every crate: they write `version.workspace = true` etc.
 [workspace.package]
@@ -26,6 +26,8 @@ publish = false
 # Internal crates. A member depends on one with `kiln-math.workspace = true`.
 [workspace.dependencies]
 kiln-core = { path = "crates/core" }
+kiln-format = { path = "crates/format" }
+kiln-assets = { path = "crates/assets" }
 kiln-math = { path = "crates/math" }
 kiln-trace = { path = "crates/trace", default-features = false }
 kiln-alloc = { path = "crates/alloc", default-features = false }

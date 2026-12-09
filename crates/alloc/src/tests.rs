@@ -244,7 +244,7 @@ fn scoped() -> [AllocStats; Scope::COUNT] {
     Scope::ALL.map(thread_scope_stats)
 }
 
-fn scoped_since(before: [AllocStats; Scope::COUNT]) -> [AllocStats; Scope::COUNT] {
+fn scoped_since(before: &[AllocStats; Scope::COUNT]) -> [AllocStats; Scope::COUNT] {
     let now = scoped();
     std::array::from_fn(|i| now[i].since(before[i]))
 }
@@ -259,7 +259,7 @@ fn a_scope_counts_apart_from_kiln() {
         black_box(Box::new([0u8; 48]));
     }
     assert_eq!(current_scope(), Scope::Kiln);
-    let d = scoped_since(before);
+    let d = scoped_since(&before);
     assert_eq!((d[0].allocs, d[0].frees), (0, 0), "kiln");
     assert_eq!((d[1].allocs, d[1].frees), (1, 1), "renderer");
     assert_eq!((d[1].bytes_allocated, d[1].bytes_freed), (48, 48));
@@ -304,8 +304,8 @@ fn scopes_nest_and_restore() {
         black_box(Box::new(4u64));
     }
     assert_eq!(current_scope(), Scope::Kiln);
-    let d = scoped_since(before);
-    assert_eq!(d.map(|s| s.allocs), [1, 1, 2, 1]);
+    let d = scoped_since(&before);
+    assert_eq!(d.map(|s| s.allocs), [1, 1, 2, 1, 0]);
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn a_free_counts_in_the_scope_it_happens_in() {
         let _s = enter(Scope::Renderer);
         drop(b);
     }
-    let d = scoped_since(before);
+    let d = scoped_since(&before);
     assert_eq!((d[0].frees, d[1].frees), (0, 1));
 }
 
@@ -327,7 +327,7 @@ fn a_scope_belongs_to_its_thread() {
         let scope = current_scope();
         let before = scoped();
         black_box(Box::new(5u32));
-        (scope, scoped_since(before)[0].allocs)
+        (scope, scoped_since(&before)[0].allocs)
     })
     .join()
     .unwrap();
@@ -406,7 +406,7 @@ fn random_scoped_operations_match_the_model() {
         // Drop the guards innermost first, as scopes are meant to be used.
         while guards.pop().is_some() {}
         assert_eq!(current_scope(), Scope::Kiln);
-        let d = scoped_since(before);
+        let d = scoped_since(&before);
         for scope in Scope::ALL {
             let (got, want) = (d[scope as usize], model[scope as usize]);
             assert_eq!(

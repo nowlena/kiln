@@ -5747,3 +5747,214 @@ Bitsquid "Read my lips" (D100); Fyrox book, "Resources" and "Hot
 reloading" (<https://fyrox-book.github.io/resources/resources.html>);
 Stingray compiled resource names
 (<https://help.autodesk.com/cloudhelp/ENU/Stingray-Help/stingray_help/managing_content/compiled_resource_names.html>).
+
+---
+
+## D107. Phase 11 as built: the store, materials, the loader's back-pressure, and where the build left the research
+
+*2026-12-09, Phase 11 build.* What was built (ROADMAP's Phase 11), and
+each place the build departed from D99–D106, with the reason.
+
+**How a game uses it:**
+
+```rust
+// Once (Game::new or before kiln::run):
+let mut assets = Assets::open(path)?;            // or Assets::from_env(..)
+let ship = assets.load_model(name!("models/ship.gltf"));
+let level = assets.load_data(name!("levels/1.txt"));
+assets.wait();                                   // simulation data: whole before tick 0
+// setup_gpu (again after a lost GPU):
+assets.setup_gpu(gpu);
+// render, each frame:
+assets.update(ctx.encoder());                    // install arrivals (≤ 8 MB of textures)
+ctx.set_problems(assets.problems());             // the overlay's red list
+let s = assets.stores().unwrap();
+renderer.prepare(ctx.encoder(), s.meshes, s.materials, s.textures, &mut instances, &vp);
+// place instances from assets.parts(ship) when assets.model_version(ship) moves
+```
+
+**Built** (crate docs give the details):
+- `kiln-core::Name` + `name!` (D101): the hash runs over 64-byte
+  lower-cased chunks, so `Name::new` never allocates; golden-tested.
+- `kiln-format` (D100), a crate of its own so the baker and the game
+  share one definition: header, section table, checksum, `BakedFile`
+  (every offset checked; `records::<T>` via `bytemuck::try_cast_slice`),
+  `Writer`, `AlignedBytes` (16-byte-aligned reusable buffer), textures,
+  meshes (the `Vertex` moved here from `kiln-render`), materials,
+  models (parts: mesh, material, TRS), data, packs, the journal.
+  Golden file, every damage class, and 5,000 random damages tested.
+- `tools/kiln-bake` (D104, D105): as researched, plus `names.txt`
+  (name → source path, for messages) and `errors.txt` (sources it
+  couldn't bake), atomic writes, pruning of stale files only after an
+  error-free bake, and a journal with an end-of-bake marker.
+- `kiln-render`: `Material`/`Materials`, `Textures` (bindless, D103),
+  `TextureLoader` + `PendingTexture` (the loader thread's half, D102),
+  four mesh pipelines (opaque / alpha-tested × one / two-sided),
+  `Meshes::{add_with_material, set_material, material}`.
+- `kiln-assets`: `Assets` (see the crate docs), the loader thread
+  (`Scope::Assets`, new in `kiln-alloc`), groups, `wait`, `poll` (for
+  programs with no GPU), `problems`, `stats`.
+- `kiln-debug`: `Overlay::set_problems`; `RenderCtx::set_problems`.
+
+**Where the build departed from the research:**
+
+1. **Materials belong to meshes, not instances** (D103 left "how the
+   material index rides with instances" to the build). glTF gives each
+   primitive one material, and the baker makes a mesh per primitive, so
+   the mesh's slot carries it: `BatchRaw`'s spare word holds the
+   material index, and the vertex shader reads it through the instance's
+   mesh. Instances stay 48 bytes (D75); a game wanting one mesh in two
+   materials adds the mesh twice (they share nothing on the GPU but the
+   cost is a copy of the geometry). Batches are ordered by pipeline
+   class, then index width: still one multi-draw per class and width.
+2. **OpenGL draws material colours only** (`mesh_flat.wgsl`), instead
+   of D103's bind group per material on the batch-by-batch path. GL is
+   the last-resort backend (no Windows or Linux machine this engine
+   targets lacks Vulkan or DX12); a second texture path would double the
+   draw code for it. Alpha masks from the base colour and two-sided
+   materials still work there; the tests check both paths.
+3. **The journal is polled by the loader thread**, not D40's
+   shader-watch thread (D105 named that): the loader is the one that
+   acts on it, and it already wakes every 250 ms. One `metadata` call
+   when nothing changed.
+4. **Texture sizes are resampled up to a multiple of 4**, not padded
+   (D103/D104 said "padded"): padding would shift the image inside its
+   UV range, so a 10 × 6 logo would no longer fill 0–1. Bilinear
+   resampling in linear light; only images whose sides aren't multiples
+   of 4 are touched (Sponza has none).
+5. **The staging buffer is `MAP_WRITE | COPY_SRC`.** D102's test buffer
+   was `COPY_SRC` only; wgpu then maps a hidden staging buffer and, at
+   unmap, queues a second copy under the queue's lock that runs in the
+   main thread's next submit. Measured: 0.7–1.8 ms submits on frames that
+   installed nothing; with `MAP_WRITE`, ~60–70 µs per MB of copy against
+   70–100.
+6. **The loader waits for the frames (back-pressure)**, and **the
+   budget is 8 MB, not 32.** The first build let the loader prepare
+   every texture of a set as fast as it could read (~5 GB/s), creating
+   ~100 textures and staging buffers within 25 ms: frames at 144 Hz
+   took **19–33 ms** while it did (the device calls contend with the
+   main thread's submit and poll), and the whole set's staging memory
+   existed at once. Now the loader prepares textures only while less
+   than twice the budget is waiting to be installed; textures held back
+   wait in a queue, so meshes, materials and data behind them still
+   load (and `wait` can't deadlock). With 32 MB a frame, one 32 MB frame
+   still took 1–29 ms; with 8 MB the worst frame of a whole load is
+   0.5–0.7 ms (D108). At 144 Hz, 8 MB a frame is still 1.1 GB/s:
+   Sponza is on screen in 100 ms.
+7. **Data files hot reload too** (D106 said simulation data may not
+   reload while ticks run). The store can't know what the simulation
+   reads, so it swaps every data file behind its handle and counts
+   `data_version`; a game whose ticks read a file applies a new version
+   only at a reset. The sandbox's `showcase.txt` is drawing-only.
+8. **The fragment shader samples a texture only if the material has
+   one** (`textureSampleGrad` with derivatives taken first, which may sit
+   in a branch). Measured the same as sampling all five white built-ins
+   (Vulkan 579 against 570 µs, DX12 564 against 562 for 100,000 cubes:
+   noise); kept because it does less work on GPUs short of bandwidth.
+
+**Errors on screen (D106):** `Assets::problems()` is the baker's
+`errors.txt` (as `bake: <source>: <why>`) and every asset that failed
+(`<source path>: <why>`, the path from `names.txt`); the overlay draws
+it bottom left in red, even with the panels hidden, the first 12 lines
+and a count of the rest. A reload that fails keeps the version already
+drawing and lists the error; fixing the file clears it.
+
+**Rejected:** a ring of persistent staging buffers (wgpu can't keep a
+buffer mapped while the GPU reads it; remapping needs `map_async` and a
+device poll from the main thread); making textures on the main thread
+(D102's 0.16–0.2 ms per MB).
+
+---
+
+## D108. Phase 11 measurements
+
+*2026-12-09, Phase 11 build.* RTX 5070 Ti, Windows 11, Vulkan unless
+said; the machine idle (30 s over 92% in `/proc/stat` first).
+
+**Baking** (`cargo bench -p kiln-bake`, in WSL, 8 cores):
+
+| | Time |
+|---|---|
+| 1024² colour (BC7 perceptual), mips, one thread | 91 ms (15.4 MP/s) |
+| 1024² alpha-tested colour (coverage kept) | 109 ms |
+| 1024² data (BC7) | 159 ms |
+| 1024² normal map (BC5) | 21 ms |
+| 1024² one channel (BC4) | 19 ms |
+| Sponza, 198 assets, 103 MB, 8 threads | **1.25 s** |
+| Sponza, one thread | 5.92 s |
+| Sponza again, nothing changed | 4.5 ms |
+| The sandbox's demo (12 assets) | 43 ms; 0.5 ms cached |
+
+**Loading** (`cargo bench -p kiln-assets` on Windows, files on `C:`).
+"Frame" includes the GPU finishing it (`wait_idle`); "144 Hz" starts a
+frame every 6.94 ms as a game would.
+
+| Set, budget | Load | Worst frame | Frame p99 | `update` p50 / worst |
+|---|---|---|---|---|
+| Sponza (95 MB textures), 144 Hz, 8 MB | **100 ms** | **0.51 ms** | 0.48 ms | 26 / 133 µs |
+| Sponza, 144 Hz, 4 MB | 240 ms | 0.48 ms | 0.43 ms | 12 / 251 µs |
+| Sponza, 144 Hz, 32 MB | 29 ms | 1.39 ms | 0.98 ms | 124 / 325 µs |
+| Synthetic (140 MB), 144 Hz, 8 MB | 143 ms | 0.71 ms | 0.57 ms | 15 / 236 µs |
+| Synthetic, 144 Hz, 32 MB | 61 ms | **30.5 ms** | 7.6 ms | 81 / 654 µs |
+| Sponza, frames back to back, 8 MB | 21–26 ms | 0.25–2.1 ms | 0.19–0.21 ms | 0.1 / 16–39 µs |
+| Synthetic, back to back, 8 MB | 33–37 ms | 2.6–3.4 ms | 0.27–0.38 ms | 0.1 / 90–117 µs |
+
+- **GPU copy: 60–80 µs per MB** (12–16 GB/s). The loader reads and
+  checks at 4–6 GB/s from the OS's cache; a cold first read of Sponza
+  ran at 135 MB/s (763 ms).
+- An idle frame's `update`: under 0.1 µs, **0 allocations** in every
+  scope (tested).
+- Back to back (frames every ~50 µs, not a real game) a frame still
+  meets the loader's device calls now and then (2–3 ms, the GPU wait or
+  the submit); at 144 Hz they didn't show. The first frame of a fresh
+  GPU takes 13–21 ms (driver start-up), loading or not.
+- Before D107's fixes (no back-pressure, 32 MB, `COPY_SRC` staging):
+  144 Hz frames of 19–33 ms while loading.
+
+**Hot reload** (the end-to-end test, in WSL, files local): saving a
+source → the store has the new version: **250–350 ms** (the baker's
+150 ms settle, the bake, up to 250 ms until the loader's journal poll).
+
+**Memory:** Sponza's 103 MB of baked files hold 95 MB of textures on the
+GPU (the BC data copied as is) and its meshes in the game's memory
+(plus a GPU copy per renderer); no CPU copy of a texture is kept.
+
+**Materials' cost** (`cargo bench -p kiln-render --bench meshes`,
+against D88; the cubes untextured, the default material):
+
+| | D88 Vulkan | Now | D88 DX12 | Now |
+|---|---|---|---|---|
+| forward (23,000 in view) | 209 µs | 214–222 µs | 190 µs | 201–204 µs |
+| overview (100,000) | 544 µs | 570–579 µs | 528 µs | 562–564 µs |
+| sky (757) | 104 µs | 106–108 µs | 90 µs | 98–100 µs |
+| forward, no MSAA | 147 µs | 150–157 µs | 143 µs | 148–149 µs |
+| CPU, overview | 52 µs | 46–48 µs | 79 µs | 85–96 µs |
+
+GPU +2–6% (DX12's sky +10%): the vertex shader's material lookup and
+three more outputs (uv, world position, material) for every mesh,
+textured or not. Accepted; skipping textures for untextured materials
+didn't change it (D107, point 8).
+
+**Checks:** `cargo test --workspace --all-features` on Linux and `cargo
+wtest --workspace --all-features` on Windows pass (the GPU tests on
+llvmpipe and the RTX; the texture tests also on DX12 and, colours only,
+on GL); `zero_alloc` (kiln 0, wgpu 175–185); `flight.replay` still
+matches (the sandbox's simulation is untouched).
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.40 s | 0.41 s | 0.42 s | 0.43 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.46 s | 0.48 s | 0.48 s | 0.49 s | 5 s |
+| Engine (`crates/render/src/meshes.rs`) | 0.65 s | 0.65 s | 0.65 s | 0.65 s | 5 s |
+| Engine (`crates/core/src/pool.rs`) | 0.72 s | 0.71 s | 0.74 s | 0.73 s | 5 s |
+| Engine (`crates/assets/src/lib.rs`) | 0.47 s | 0.45 s | 0.49 s | 0.49 s | 5 s |
+| Engine (`crates/format/src/file.rs`) | 0.71 s | 0.69 s | 0.71 s | 0.67 s | 5 s |
+
+**Not yet checked by hand at the machine:** the sandbox in its window
+with `KILN_ASSETS` and `kiln-bake --watch` (saving a texture, the
+showcase file); the problems list's look at window sizes other than
+1280 × 720. A headless render of the sandbox with the demo models (and
+with a texture deleted: magenta checker, the problems list) looked
+right.

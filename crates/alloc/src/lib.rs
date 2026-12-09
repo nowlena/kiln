@@ -244,14 +244,24 @@ pub enum Scope {
     /// Development tools that a shipped game doesn't run, such as the
     /// thread that watches shader files for hot reload (D40).
     Dev = 3,
+    /// The asset loader (D102): its thread's reads, parses and staging
+    /// buffers, and the main thread's handing over of what arrived.
+    /// Loading is expected to allocate; a frame with nothing arriving
+    /// allocates nothing in any scope.
+    Assets = 4,
 }
 
 impl Scope {
     /// How many scopes there are.
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
     /// Every scope, in order.
-    pub const ALL: [Scope; Scope::COUNT] =
-        [Scope::Kiln, Scope::Renderer, Scope::Platform, Scope::Dev];
+    pub const ALL: [Scope; Scope::COUNT] = [
+        Scope::Kiln,
+        Scope::Renderer,
+        Scope::Platform,
+        Scope::Dev,
+        Scope::Assets,
+    ];
 
     /// A short lower-case name, for reports and trace counters.
     #[must_use]
@@ -261,6 +271,7 @@ impl Scope {
             Scope::Renderer => "renderer",
             Scope::Platform => "platform",
             Scope::Dev => "dev",
+            Scope::Assets => "assets",
         }
     }
 
@@ -269,6 +280,7 @@ impl Scope {
             1 => Scope::Renderer,
             2 => Scope::Platform,
             3 => Scope::Dev,
+            4 => Scope::Assets,
             _ => Scope::Kiln,
         }
     }

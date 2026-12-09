@@ -33,6 +33,10 @@
 //! - `KILN_NO_FIRST_INSTANCE=1`: draw meshes batch by batch, as a GPU
 //!   without `INDIRECT_FIRST_INSTANCE` must (D85);
 //! - `KILN_SHADER_RELOAD=0`: don't watch the shader files;
+//! - `KILN_ASSETS=<folder or pack>`: show the demo models baked from
+//!   `games/sandbox/assets/` (`kiln-bake games/sandbox/assets <folder>`;
+//!   on Windows give a Windows path). With `kiln-bake --watch`, saving a
+//!   source file changes the running sandbox (D105);
 //! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!
 //! With `--features backtraces`, it also prints which call stacks allocated
@@ -54,6 +58,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     habits();
 
     let mut game = Sandbox::new();
+    // The demo models (Phase 11), from a baked folder or pack.
+    if let Some(path) = std::env::var_os("KILN_ASSETS")
+        && let Err(e) = game.open_assets(std::path::Path::new(&path))
+    {
+        eprintln!("kiln: no demo models: {e}");
+    }
     game.lose_gpu_at = std::env::var("KILN_LOSE_GPU_AT")
         .ok()
         .and_then(|s| s.parse().ok());

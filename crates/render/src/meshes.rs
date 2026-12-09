@@ -3,9 +3,11 @@
 
 use crate::frame::{FrameEncoder, Pass};
 use crate::instances::{Instance, Instances};
+use crate::material::{AlphaMode, Material, Materials};
 use crate::mesh::{MeshData, Meshes, Vertex};
 use crate::ranges::Ranges;
 use crate::shader::{self, ShaderFile, shader_file};
+use crate::textures::{SLOT_LOADING, Textures, sampler_slot};
 use crate::{DepthUse, Gpu, TargetFormat};
 use kiln_alloc::Scope;
 use kiln_math::{Frustum, LinearRgba, Mat4, Vec3};
@@ -42,7 +44,8 @@ struct BatchRaw {
     /// The live mesh's: an instance added with an older handle to this
     /// slot isn't drawn (D79).
     generation: u32,
-    pad: u32,
+    /// Its material's index in the materials buffer (0: the default).
+    material: u32,
 }
 
 /// A mesh slot nothing is drawn for (no generation is 0).
@@ -52,8 +55,72 @@ const NO_BATCH: BatchRaw = BatchRaw {
     first: 0,
     args: 0,
     generation: 0,
-    pad: 0,
+    material: 0,
 };
+
+/// `Material` in mesh.wgsl: 80 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MaterialRaw {
+    base_color: [f32; 4],
+    emissive: [f32; 3],
+    alpha_cutoff: f32,
+    normal_scale: f32,
+    occlusion_strength: f32,
+    sampler_index: u32,
+    flags: u32,
+    /// Bindless array indices: base colour, metallic-roughness, normal,
+    /// occlusion.
+    textures: [u32; 4],
+    emissive_texture: u32,
+    metallic: f32,
+    roughness: f32,
+    pad: u32,
+}
+
+const _: () = assert!(size_of::<MaterialRaw>() == 80);
+
+impl MaterialRaw {
+    fn new(m: &Material, t: &Textures) -> MaterialRaw {
+        let c = |c: kiln_math::LinearRgba| [c.r, c.g, c.b, c.a];
+        let e = m.emissive;
+        MaterialRaw {
+            base_color: c(m.base_color),
+            emissive: [e.r, e.g, e.b],
+            alpha_cutoff: if m.alpha == AlphaMode::Opaque {
+                0.0
+            } else {
+                m.alpha_cutoff
+            },
+            // The flat placeholder is 128/255, a hair off 0.5: with no
+            // normal map, no tilt at all.
+            normal_scale: if m.normal_texture.is_some() {
+                m.normal_scale
+            } else {
+                0.0
+            },
+            occlusion_strength: m.occlusion_strength,
+            sampler_index: sampler_slot(m.sampler),
+            flags: u32::from(m.double_sided),
+            textures: [
+                t.resolve(m.base_color_texture),
+                t.resolve(m.metallic_roughness_texture),
+                // No normal map: the grey placeholder is a flat one.
+                m.normal_texture
+                    .map_or(SLOT_LOADING, |h| t.resolve(Some(h))),
+                t.resolve(m.occlusion_texture),
+            ],
+            emissive_texture: t.resolve(m.emissive_texture),
+            metallic: m.metallic,
+            roughness: m.roughness,
+            pad: 0,
+        }
+    }
+}
+
+/// The four draw pipelines, by `Material::class`: opaque, alpha-tested,
+/// and each two-sided.
+const CLASSES: usize = 4;
 
 /// `wgpu::util::DrawIndexedIndirectArgs`, as plain data.
 #[repr(C)]
@@ -236,6 +303,7 @@ enum ReadState {
 /// # use kiln_math::*;
 /// # fn f(gpu: &Gpu, scene: &SceneTargets, frame: &mut FrameEncoder<'_>, view_proj: &Mat4) {
 /// // The game's, made once, no GPU needed:
+/// let materials = Materials::new();
 /// let mut meshes = Meshes::new();
 /// let cube = meshes.add(MeshData::cube());
 /// let mut instances = Instances::with_capacity(1000);
@@ -243,9 +311,10 @@ enum ReadState {
 ///
 /// // Once, and again after a lost GPU:
 /// let mut renderer = MeshRenderer::new(gpu, scene.format());
+/// let mut textures = Textures::new(gpu);
 ///
 /// // Each frame:
-/// renderer.prepare(frame, &meshes, &mut instances, view_proj);
+/// renderer.prepare(frame, &meshes, &materials, &mut textures, &mut instances, view_proj);
 /// let mut pass = frame.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
 /// renderer.draw(&mut pass);
 /// # }
@@ -292,7 +361,19 @@ pub struct MeshRenderer {
     batches_cpu: Vec<BatchRaw>,
     args_cpu: Vec<DrawArgs>,
     regions_cpu: Vec<u8>,
-    draws16: u32,
+    /// Each multi-draw's first argument and count, by class × index
+    /// width (`u16` then `u32`): batches are ordered that way.
+    draw_ranges: [(u32, u32); CLASSES * 2],
+
+    // Materials: a GPU copy of a `Materials` store, its textures resolved
+    // to bindless array indices (D103).
+    materials_buf: Buf,
+    materials_cpu: Vec<MaterialRaw>,
+    /// (store id, its changes, textures id, their changes) last sent.
+    materials_seen: Option<(u64, u64, u64, u64)>,
+    /// The GPU samples textures through a bindless array; without one
+    /// (OpenGL) `mesh_flat.wgsl` draws colours only.
+    bindless: bool,
 
     cull_uniform: wgpu::Buffer,
     view_uniform: wgpu::Buffer,
@@ -303,11 +384,18 @@ pub struct MeshRenderer {
     cull_layout: wgpu::BindGroupLayout,
     cull_pipeline_layout: wgpu::PipelineLayout,
     draw_shader: ShaderFile,
-    draw_pipeline: wgpu::RenderPipeline,
+    /// The module the draw pipelines were last built from (to rebuild
+    /// them when the texture array's layout changes).
+    draw_module: wgpu::ShaderModule,
     draw_layout: wgpu::BindGroupLayout,
-    draw_pipeline_layout: wgpu::PipelineLayout,
+    /// Built at the first `prepare`, and again when the texture array
+    /// grows (its layout is part of theirs): the textures' layout version
+    /// they were made for, the layout, and one pipeline per class.
+    draw: Option<(u64, wgpu::PipelineLayout, [wgpu::RenderPipeline; CLASSES])>,
     /// Rebuilt when a buffer they name is replaced.
     groups: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
+    /// The texture array's bind group this frame.
+    texture_group: Option<wgpu::BindGroup>,
 
     /// The frame `prepare` last ran for, and whether it left anything to
     /// draw.
@@ -340,7 +428,11 @@ impl MeshRenderer {
     #[must_use]
     pub fn new(gpu: &Gpu, format: TargetFormat) -> MeshRenderer {
         let cull_shader = shader_file!("cull.wgsl");
-        let draw_shader = shader_file!("mesh.wgsl");
+        let draw_shader = if gpu.bindless {
+            shader_file!("mesh.wgsl")
+        } else {
+            shader_file!("mesh_flat.wgsl")
+        };
         let _scope = kiln_alloc::enter(Scope::Renderer);
         let device = &gpu.device;
         let buffer_entry =
@@ -359,6 +451,7 @@ impl MeshRenderer {
         let write = wgpu::BufferBindingType::Storage { read_only: false };
         let compute = wgpu::ShaderStages::COMPUTE;
         let vertex = wgpu::ShaderStages::VERTEX;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
         let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh cull"),
             entries: &[
@@ -383,6 +476,9 @@ impl MeshRenderer {
                 buffer_entry(1, vertex, read, false, 0),
                 buffer_entry(2, vertex, read, false, 0),
                 buffer_entry(3, vertex, uniform, true, 4),
+                buffer_entry(4, vertex | fragment, read, false, 0),
+                buffer_entry(5, vertex, read, false, 0),
+                buffer_entry(6, vertex, read, false, 0),
             ],
         });
         let layout = |label, group| {
@@ -393,13 +489,12 @@ impl MeshRenderer {
             })
         };
         let cull_pipeline_layout = layout("mesh cull", &cull_layout);
-        let draw_pipeline_layout = layout("mesh draw", &draw_layout);
         let cull_pipeline = shader::initial(gpu, &cull_shader, |m| {
             cull_pipeline(gpu, &cull_pipeline_layout, m)
         });
-        let draw_pipeline = shader::initial(gpu, &draw_shader, |m| {
-            draw_pipeline(gpu, &draw_pipeline_layout, m, format)
-        });
+        // The draw pipelines wait for the first `prepare`: their layout
+        // includes the texture array's.
+        let draw_module = shader::initial(gpu, &draw_shader, Clone::clone);
         let small = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -444,7 +539,11 @@ impl MeshRenderer {
             batches_cpu: Vec::new(),
             args_cpu: Vec::new(),
             regions_cpu: Vec::new(),
-            draws16: 0,
+            draw_ranges: [(0, 0); CLASSES * 2],
+            materials_buf: Buf::new(gpu, "mesh materials", STORAGE, 64 * 80),
+            materials_cpu: Vec::new(),
+            materials_seen: None,
+            bindless: gpu.bindless,
             cull_uniform: small("mesh cull uniform", size_of::<CullRaw>() as u64),
             view_uniform: small("mesh view uniform", size_of::<ViewRaw>() as u64),
             light: Light::default(),
@@ -453,10 +552,11 @@ impl MeshRenderer {
             cull_layout,
             cull_pipeline_layout,
             draw_shader,
-            draw_pipeline,
+            draw_module,
             draw_layout,
-            draw_pipeline_layout,
+            draw: None,
             groups: None,
+            texture_group: None,
             prepared: None,
             drawable: false,
             readback: Readback {
@@ -613,63 +713,164 @@ impl MeshRenderer {
     }
 
     /// One batch per mesh that has instances: where its region of the
-    /// visible list starts, and its indirect draw arguments. `u16` meshes
-    /// first, then `u32` ones, so each kind is one multi-draw (D76, D77).
-    fn rebuild_batches(&mut self, instances: &Instances) {
+    /// visible list starts, its material, and its indirect draw
+    /// arguments. Ordered by pipeline class (opaque, alpha-tested, each
+    /// two-sided), then `u16` meshes before `u32` ones, so each class and
+    /// index width is one multi-draw (D76, D77, D103).
+    fn rebuild_batches(&mut self, instances: &Instances, meshes: &Meshes, materials: &Materials) {
         let per_mesh = instances.per_mesh();
         self.batches_cpu.clear();
         self.batches_cpu.resize(self.entries.len(), NO_BATCH);
         self.args_cpu.clear();
         self.regions_cpu.clear();
+        // Each slot's material index (0: the default) and class.
+        let material_of = |slot: usize| -> (u32, usize) {
+            meshes
+                .material_at(slot)
+                .and_then(|h| materials.get(h).map(|m| (h.index() + 1, m.class())))
+                .unwrap_or((0, 0))
+        };
         let mut first = 0u32;
-        for wide in [false, true] {
-            for (slot, e) in self.entries.iter().enumerate() {
-                if e.generation == 0 {
-                    continue;
-                }
-                // Counts every instance naming the slot, including any
-                // added for an earlier mesh there: the region may be a
-                // little big, never too small. The cull skips those by
-                // generation (D79).
-                let count = per_mesh.get(slot).copied().unwrap_or(0);
-                if e.wide != wide || count == 0 || e.index_count == 0 {
-                    continue;
+        for class in 0..CLASSES {
+            for wide in [false, true] {
+                #[allow(clippy::cast_possible_truncation, reason = "fewer batches than meshes")]
+                let start = self.args_cpu.len() as u32;
+                for (slot, e) in self.entries.iter().enumerate() {
+                    if e.generation == 0 || e.wide != wide {
+                        continue;
+                    }
+                    // Counts every instance naming the slot, including any
+                    // added for an earlier mesh there: the region may be a
+                    // little big, never too small. The cull skips those by
+                    // generation (D79).
+                    let count = per_mesh.get(slot).copied().unwrap_or(0);
+                    if count == 0 || e.index_count == 0 {
+                        continue;
+                    }
+                    let (material, c) = material_of(slot);
+                    if c != class {
+                        continue;
+                    }
+                    #[allow(clippy::cast_possible_truncation, reason = "fewer batches than meshes")]
+                    let args = self.args_cpu.len() as u32;
+                    self.batches_cpu[slot] = BatchRaw {
+                        center: [e.center.x, e.center.y, e.center.z],
+                        radius: e.radius,
+                        first,
+                        args,
+                        generation: e.generation,
+                        material,
+                    };
+                    self.args_cpu.push(DrawArgs {
+                        index_count: e.index_count,
+                        instance_count: 0,
+                        first_index: e.index_start,
+                        #[allow(
+                            clippy::cast_possible_wrap,
+                            reason = "mesh buffers stay under 2^31 vertices"
+                        )]
+                        base_vertex: e.vertex_start as i32,
+                        first_instance: if self.first_instance { first } else { 0 },
+                    });
+                    if !self.first_instance {
+                        let at = self.regions_cpu.len();
+                        #[allow(clippy::cast_possible_truncation, reason = "256 or so")]
+                        self.regions_cpu.resize(at + self.region_align as usize, 0);
+                        self.regions_cpu[at..at + 4].copy_from_slice(&first.to_le_bytes());
+                    }
+                    first += count;
                 }
                 #[allow(clippy::cast_possible_truncation, reason = "fewer batches than meshes")]
-                let args = self.args_cpu.len() as u32;
-                self.batches_cpu[slot] = BatchRaw {
-                    center: [e.center.x, e.center.y, e.center.z],
-                    radius: e.radius,
-                    first,
-                    args,
-                    generation: e.generation,
-                    pad: 0,
-                };
-                self.args_cpu.push(DrawArgs {
-                    index_count: e.index_count,
-                    instance_count: 0,
-                    first_index: e.index_start,
-                    #[allow(
-                        clippy::cast_possible_wrap,
-                        reason = "mesh buffers stay under 2^31 vertices"
-                    )]
-                    base_vertex: e.vertex_start as i32,
-                    first_instance: if self.first_instance { first } else { 0 },
-                });
-                if !self.first_instance {
-                    let at = self.regions_cpu.len();
-                    #[allow(clippy::cast_possible_truncation, reason = "256 or so")]
-                    self.regions_cpu.resize(at + self.region_align as usize, 0);
-                    self.regions_cpu[at..at + 4].copy_from_slice(&first.to_le_bytes());
-                }
-                first += count;
-            }
-            if !wide {
-                #[allow(clippy::cast_possible_truncation, reason = "fewer batches than meshes")]
-                let n = self.args_cpu.len() as u32;
-                self.draws16 = n;
+                let end = self.args_cpu.len() as u32;
+                self.draw_ranges[class * 2 + usize::from(wide)] = (start, end - start);
             }
         }
+    }
+
+    /// Sends the materials when they, or the state of any texture, changed
+    /// since the last frame: every slot, the default first (a few dozen
+    /// bytes each; materials change at load time, not per frame).
+    fn sync_materials(
+        &mut self,
+        gpu: &Gpu,
+        frame_upload: (&mut wgpu::CommandEncoder, &mut wgpu::util::StagingBelt),
+        materials: &Materials,
+        textures: &Textures,
+    ) -> bool {
+        let now = (
+            materials.id(),
+            materials.changes(),
+            textures.id(),
+            textures.changes(),
+        );
+        if self.materials_seen == Some(now) {
+            return false;
+        }
+        zone!("render::meshes::materials");
+        self.materials_seen = Some(now);
+        self.materials_cpu.clear();
+        self.materials_cpu
+            .push(MaterialRaw::new(&Material::default(), textures));
+        for slot in 0..materials.slots() {
+            let m = materials.at(slot).copied().unwrap_or_default();
+            self.materials_cpu.push(MaterialRaw::new(&m, textures));
+        }
+        let bytes = self.materials_cpu.len() as u64 * size_of::<MaterialRaw>() as u64;
+        if self.materials_buf.ensure(gpu, bytes, 0) {
+            self.groups = None;
+        }
+        let (upload, belt) = frame_upload;
+        write(
+            upload,
+            belt,
+            &self.materials_buf.buffer,
+            0,
+            bytemuck::cast_slice(&self.materials_cpu),
+        );
+        true
+    }
+
+    /// (Re)builds the draw pipelines for the texture array's current
+    /// layout: at the first `prepare`, and when the array grows.
+    fn build_draw(&mut self, gpu: &Gpu, textures: &Textures) {
+        let version = textures.layout_version();
+        if !self.bindless {
+            if self.draw.is_some() {
+                return;
+            }
+        } else if self.draw.as_ref().is_some_and(|d| d.0 == version) {
+            return;
+        }
+        zone!("render::meshes::pipelines");
+        let _scope = kiln_alloc::enter(Scope::Renderer);
+        let texture_layout = textures.binding().map(|b| b.0);
+        let layouts: &[Option<&wgpu::BindGroupLayout>] = match texture_layout {
+            Some(t) if self.bindless => &[Some(&self.draw_layout), Some(t)],
+            _ => &[Some(&self.draw_layout)],
+        };
+        let layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh draw"),
+                bind_group_layouts: layouts,
+                immediate_size: 0,
+            });
+        let built = shader::checked(gpu, || {
+            draw_pipelines(gpu, &layout, &self.draw_module, self.format)
+        });
+        let pipelines = match built {
+            Ok(p) => p,
+            Err(e) => {
+                // A reloaded module that doesn't fit: back to the built-in.
+                eprintln!(
+                    "kiln: {}: {e}; using the built-in shader",
+                    self.draw_shader.name
+                );
+                self.draw_module = shader::initial(gpu, &self.draw_shader, Clone::clone);
+                draw_pipelines(gpu, &layout, &self.draw_module, self.format)
+            }
+        };
+        self.draw = Some((version, layout, pipelines));
     }
 
     /// The frame's work before the scene pass (D81): sends the instances
@@ -682,7 +883,11 @@ impl MeshRenderer {
     /// `Mat4::perspective_infinite_reverse_rh` and a view matrix.
     ///
     /// Meshes added, replaced or removed in `meshes` since the last frame
-    /// are copied to the GPU first (D90).
+    /// are copied to the GPU first (D90). Each mesh is drawn with its
+    /// material from `materials` ([`Meshes::set_material`]), sampling
+    /// `textures` (D103); materials are sent again whenever they or a
+    /// texture's state changed. `textures` gets its bind group rebuilt
+    /// here if a texture arrived ([`Textures::update`]).
     ///
     /// Several renderers may draw the same stores (shadow views, split
     /// screen): each sends what changed since its own last `prepare`
@@ -700,6 +905,8 @@ impl MeshRenderer {
         &mut self,
         frame: &mut FrameEncoder<'_>,
         meshes: &Meshes,
+        materials: &Materials,
+        textures: &mut Textures,
         instances: &mut Instances,
         view_proj: &Mat4,
     ) {
@@ -709,12 +916,26 @@ impl MeshRenderer {
         shader::reload(gpu, &mut self.cull_shader, &mut self.cull_pipeline, |m| {
             cull_pipeline(gpu, &self.cull_pipeline_layout, m)
         });
-        shader::reload(gpu, &mut self.draw_shader, &mut self.draw_pipeline, |m| {
-            draw_pipeline(gpu, &self.draw_pipeline_layout, m, self.format)
-        });
+        // A changed draw shader: its pipelines are rebuilt just below.
+        let mut module = self.draw_module.clone();
+        shader::reload(gpu, &mut self.draw_shader, &mut module, Clone::clone);
+        if module != self.draw_module {
+            self.draw_module = module;
+            self.draw = None;
+        }
+        textures.update(gpu);
+        self.build_draw(gpu, textures);
+        self.texture_group = textures.binding().and_then(|b| b.1.cloned());
         let _scope = kiln_alloc::enter(Scope::Renderer);
         self.poll_readback();
         self.sync_meshes(gpu, meshes);
+        {
+            let (_, upload, belt) = frame.uploads();
+            if self.sync_materials(gpu, (upload, belt), materials, textures) {
+                // Batches carry material indices and are ordered by class.
+                self.meshes_changed = true;
+            }
+        }
 
         // 1. The instance buffers: big enough, then whatever changed.
         let slots = instances.slots();
@@ -753,7 +974,7 @@ impl MeshRenderer {
         let counts_changed = instances.counts_changed_since(seen);
         if resync || counts_changed || self.meshes_changed {
             self.meshes_changed = false;
-            self.rebuild_batches(instances);
+            self.rebuild_batches(instances, meshes, materials);
             let mut replaced = self
                 .batches
                 .ensure(gpu, self.batches_cpu.len() as u64 * 32, 0);
@@ -1017,6 +1238,9 @@ impl MeshRenderer {
                         size: wgpu::BufferSize::new(16),
                     }),
                 },
+                entry(4, &self.materials_buf.buffer),
+                entry(5, &self.mesh_of.buffer),
+                entry(6, &self.batches.buffer),
             ],
         });
         (cull, draw)
@@ -1041,54 +1265,60 @@ impl MeshRenderer {
             return;
         }
         let _scope = kiln_alloc::enter(Scope::Renderer);
-        let Some((_, group)) = self.groups.as_ref() else {
+        let (Some((_, group)), Some((_, _, pipelines))) =
+            (self.groups.as_ref(), self.draw.as_ref())
+        else {
             return;
         };
-        #[allow(clippy::cast_possible_truncation, reason = "fewer batches than meshes")]
-        let draws = self.args_cpu.len() as u32;
-        let draws16 = self.draws16;
+        if self.bindless && self.texture_group.is_none() {
+            return;
+        }
         let u16s = wgpu::IndexFormat::Uint16;
         let u32s = wgpu::IndexFormat::Uint32;
-        if self.first_instance {
-            pass.count_draw(0);
-            if draws16 > 0 && draws > draws16 {
-                pass.count_draw(0);
-            }
-        } else {
-            for _ in 0..draws {
-                pass.count_draw(0);
+        for &(_, count) in &self.draw_ranges {
+            if self.first_instance {
+                if count > 0 {
+                    pass.count_draw(0);
+                }
+            } else {
+                for _ in 0..count {
+                    pass.count_draw(0);
+                }
             }
         }
         let rp = pass.rp();
-        rp.set_pipeline(&self.draw_pipeline);
         rp.set_vertex_buffer(0, self.vertices.buffer.slice(..));
+        if let Some(t) = &self.texture_group {
+            rp.set_bind_group(1, t, &[]);
+        }
         if self.first_instance {
             rp.set_bind_group(0, group, &[0]);
-            if draws16 > 0 {
-                rp.set_index_buffer(self.indices16.buffer.slice(..), u16s);
-                rp.multi_draw_indexed_indirect(&self.args.buffer, 0, draws16);
+        }
+        for (i, &(start, count)) in self.draw_ranges.iter().enumerate() {
+            if count == 0 {
+                continue;
             }
-            if draws > draws16 {
+            let wide = i % 2 == 1;
+            rp.set_pipeline(&pipelines[i / 2]);
+            if wide {
                 rp.set_index_buffer(self.indices32.buffer.slice(..), u32s);
+            } else {
+                rp.set_index_buffer(self.indices16.buffer.slice(..), u16s);
+            }
+            if self.first_instance {
                 rp.multi_draw_indexed_indirect(
                     &self.args.buffer,
-                    u64::from(draws16) * ARGS_SIZE,
-                    draws - draws16,
+                    u64::from(start) * ARGS_SIZE,
+                    count,
                 );
-            }
-        } else {
-            // D85: each batch's region start comes from a uniform.
-            for i in 0..draws {
-                if i == 0 && draws16 > 0 {
-                    rp.set_index_buffer(self.indices16.buffer.slice(..), u16s);
+            } else {
+                // D85: each batch's region start comes from a uniform.
+                for b in start..start + count {
+                    #[allow(clippy::cast_possible_truncation, reason = "a few hundred batches")]
+                    let offset = (u64::from(b) * self.region_align) as u32;
+                    rp.set_bind_group(0, group, &[offset]);
+                    rp.draw_indexed_indirect(&self.args.buffer, u64::from(b) * ARGS_SIZE);
                 }
-                if i == draws16 {
-                    rp.set_index_buffer(self.indices32.buffer.slice(..), u32s);
-                }
-                #[allow(clippy::cast_possible_truncation, reason = "a few hundred batches")]
-                let offset = (u64::from(i) * self.region_align) as u32;
-                rp.set_bind_group(0, group, &[offset]);
-                rp.draw_indexed_indirect(&self.args.buffer, u64::from(i) * ARGS_SIZE);
             }
         }
     }
@@ -1147,48 +1377,59 @@ fn cull_pipeline(
         })
 }
 
-fn draw_pipeline(
+/// One draw pipeline per material class (`Material::class`): opaque or
+/// alpha-tested (`fs_mask`), backs culled or drawn.
+fn draw_pipelines(
     gpu: &Gpu,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     format: TargetFormat,
-) -> wgpu::RenderPipeline {
-    gpu.device
-        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mesh"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, // position
-                        1 => Snorm16x2, // octahedral normal
-                        2 => Float32x2, // uv
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: format.color,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                // Counter-clockwise is the front; backs aren't drawn.
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: format.depth_state(DepthUse::TestAndWrite),
-            multisample: format.multisample(),
-            multiview_mask: None,
-            cache: None,
-        })
+) -> [wgpu::RenderPipeline; CLASSES] {
+    std::array::from_fn(|class| {
+        let mask = class & 1 != 0;
+        let double_sided = class & 2 != 0;
+        gpu.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mesh"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3, // position
+                            1 => Snorm16x2, // octahedral normal
+                            2 => Float32x2, // uv
+                        ],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(if mask { "fs_mask" } else { "fs_main" }),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: format.color,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    // Counter-clockwise is the front; backs aren't drawn
+                    // unless the material is two-sided.
+                    cull_mode: if double_sided {
+                        None
+                    } else {
+                        Some(wgpu::Face::Back)
+                    },
+                    ..Default::default()
+                },
+                depth_stencil: format.depth_state(DepthUse::TestAndWrite),
+                multisample: format.multisample(),
+                multiview_mask: None,
+                cache: None,
+            })
+    })
 }

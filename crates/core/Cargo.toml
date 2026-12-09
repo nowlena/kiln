@@ -1,6 +1,6 @@
 [package]
 name = "kiln-core"
-description = "Handles (an index plus a generation) and the slot pool behind them: how kiln refers to meshes, instances and, later, assets and entities."
+description = "Handles (an index plus a generation) and the slot pool behind them, and asset names: how kiln refers to meshes, instances, assets and, later, entities."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -9,6 +9,9 @@ publish.workspace = true
 bench = false
 
 [dependencies]
+# XXH3-64 for asset names (D101); `const_xxh3` hashes `name!` literals
+# while compiling. The same crate kiln-replay uses (D59).
+xxhash-rust = { version = "0.8.21", features = ["xxh3", "const_xxh3"] }
 
 [dev-dependencies]
 # The property tests and the benchmark draw random operations from kiln's Rng.

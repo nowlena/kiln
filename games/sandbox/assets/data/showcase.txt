@@ -1,0 +1,7 @@
+# Where the sandbox puts the demo models: model x y z yaw-degrees scale.
+# Save this file while the sandbox runs (with kiln-bake --watch) to move them.
+models/crate.gltf  -3.0 0.0 20.0  20 1.0
+models/crate.gltf  -4.2 0.0 21.2 -10 1.2
+models/crate.gltf  -3.6 1.0 20.6  35 0.8
+models/plant.gltf   3.0 0.0 20.0   0 1.0
+models/plant.gltf   4.2 0.0 21.0  60 1.3

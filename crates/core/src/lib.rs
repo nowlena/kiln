@@ -1,7 +1,7 @@
-//! # kiln-core (Phase 10: handles and pools)
+//! # kiln-core (Phase 10: handles and pools; Phase 11: names)
 //!
-//! How kiln refers to things that come and go: meshes, instances, and
-//! later assets and entities (D79).
+//! How kiln refers to things that come and go: meshes, instances,
+//! assets, and later entities (D79, D101).
 //!
 //! ## What is here
 //! - [`Handle<T>`]: an index plus a *generation*, 8 bytes. Like a database
@@ -26,9 +26,9 @@
 //! assert_eq!(names.get(b), Some(&"bee"));
 //! ```
 //!
-//! ## Still to come
-//! - `Name`: a 64-bit hash of a string made at compile time, for asset
-//!   names (Phase 11, D79).
+//! - [`Name`]: an asset's path hashed to 64 bits, at compile time with
+//!   [`name!`] (D101). Looked up once, when an asset is asked for; from
+//!   then on the game holds a handle.
 //!
 //! ## Performance rules for this crate
 //! - A lookup is one bounds check and two compares, under a nanosecond
@@ -41,7 +41,10 @@
 //!   count, so simulation code may rely on it (D69).
 
 mod handle;
+#[doc(hidden)]
+pub mod name;
 mod pool;
 
 pub use handle::Handle;
+pub use name::Name;
 pub use pool::Pool;

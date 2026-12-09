@@ -18,11 +18,15 @@
 //! `cargo test -p kiln-render --test gpu -- text` runs the tests whose
 //! names contain "text".
 
+use kiln_core::Name;
+use kiln_format::texture::TexelFormat;
+use kiln_format::{AlignedBytes, BakedFile};
 use kiln_math::{Color, Frustum, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3};
 use kiln_render::{
-    Canvas, CanvasRenderer, Effects, FrameEncoder, Gpu, GpuTimer, Instance, Instances, Light,
-    LineRenderer, Lines3d, MeshData, MeshRenderer, MeshStats, Meshes, Offscreen, Pass,
-    SceneTargets, Tonemap, Triangle, TriangleRenderer,
+    AlphaMode, Canvas, CanvasRenderer, Effects, FrameEncoder, Gpu, GpuTimer, Instance, Instances,
+    Light, LineRenderer, Lines3d, Material, Materials, MeshData, MeshRenderer, MeshStats, Meshes,
+    Offscreen, Pass, RenderError, SceneTargets, TextureHandle, Textures, Tonemap, Triangle,
+    TriangleRenderer,
 };
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -118,6 +122,22 @@ const TESTS: &[(&str, GpuTest)] = &[
     (
         "two_renderers_share_one_store",
         two_renderers_share_one_store,
+    ),
+    (
+        "materials_colour_and_texture_meshes",
+        materials_colour_and_texture_meshes,
+    ),
+    (
+        "alpha_tested_and_two_sided_materials",
+        alpha_tested_and_two_sided_materials,
+    ),
+    (
+        "the_texture_array_grows_past_its_start",
+        the_texture_array_grows_past_its_start,
+    ),
+    (
+        "block_compressed_textures_upload_every_level",
+        block_compressed_textures_upload_every_level,
     ),
     (
         "the_gpu_timer_reports_frame_times",
@@ -835,14 +855,40 @@ fn head_on() -> Light {
     }
 }
 
+/// A mesh renderer with the stores it draws materials from: no
+/// materials and no textures unless a test adds some.
+struct Rig {
+    renderer: MeshRenderer,
+    materials: Materials,
+    textures: Textures,
+}
+
+impl std::ops::Deref for Rig {
+    type Target = MeshRenderer;
+    fn deref(&self) -> &MeshRenderer {
+        &self.renderer
+    }
+}
+
+impl std::ops::DerefMut for Rig {
+    fn deref_mut(&mut self) -> &mut MeshRenderer {
+        &mut self.renderer
+    }
+}
+
 /// A scene and a mesh renderer for a 64 x 64 target, with the clamp
 /// tonemap so colours come out as drawn.
-fn mesh_setup(gpu: &Gpu, target: &Offscreen, msaa: bool) -> (SceneTargets, MeshRenderer) {
+fn mesh_setup(gpu: &Gpu, target: &Offscreen, msaa: bool) -> (SceneTargets, Rig) {
     let mut scene = SceneTargets::new(gpu, target.format(), msaa);
     scene.set_tonemapping(gpu, Tonemap::Clamp, 1.0);
-    let mut meshes = MeshRenderer::new(gpu, scene.format());
-    meshes.set_light(head_on());
-    (scene, meshes)
+    let mut renderer = MeshRenderer::new(gpu, scene.format());
+    renderer.set_light(head_on());
+    let rig = Rig {
+        renderer,
+        materials: Materials::new(),
+        textures: Textures::new(gpu),
+    };
+    (scene, rig)
 }
 
 /// One frame of meshes, as a game draws it (D81): prepare, the scene
@@ -851,7 +897,7 @@ fn mesh_frame(
     gpu: &Gpu,
     target: &Offscreen,
     scene: &mut SceneTargets,
-    meshes: &mut MeshRenderer,
+    meshes: &mut Rig,
     store: &Meshes,
     instances: &mut Instances,
     view_proj: &Mat4,
@@ -859,7 +905,12 @@ fn mesh_frame(
     let (w, h) = target.size();
     scene.resize(gpu, w, h);
     let mut f = FrameEncoder::new(gpu, None);
-    meshes.prepare(&mut f, store, instances, view_proj);
+    let Rig {
+        renderer,
+        materials,
+        textures,
+    } = meshes;
+    renderer.prepare(&mut f, store, materials, textures, instances, view_proj);
     {
         let mut pass = f.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
         meshes.draw(&mut pass);
@@ -977,7 +1028,7 @@ fn instances_follow_their_store(gpu: &Gpu) {
     assert_eq!(stats, MeshStats::default());
 
     let a = instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
-    let mut frame = |meshes: &mut MeshRenderer, instances: &mut Instances| {
+    let mut frame = |meshes: &mut Rig, instances: &mut Instances| {
         let (p, stats) = mesh_frame(gpu, &target, &mut scene, meshes, &store, instances, &vp);
         (px(&p, 64, 32, 32), px(&p, 64, 52, 32), stats.visible)
     };
@@ -1410,7 +1461,7 @@ fn effect_values_change_the_look(gpu: &Gpu) {
         .with_scale(Vec3::splat(2.0))
         .with_tint(Color::rgb(0, 255, 0));
     let h = instances.add(cube, base);
-    let mut look = |meshes: &mut MeshRenderer, instances: &mut Instances| {
+    let mut look = |meshes: &mut Rig, instances: &mut Instances| {
         let (p, _) = mesh_frame(gpu, &target, &mut scene, meshes, &store, instances, &vp);
         px(&p, 64, 32, 32)
     };
@@ -1535,7 +1586,7 @@ fn two_renderers_share_one_store(gpu: &Gpu) {
     instances.add(n, Instance::new(Vec3::ZERO));
     let (mut scene, mut a) = mesh_setup(gpu, &target, false);
     let (_, mut b) = mesh_setup(gpu, &target, false);
-    let mut frame = |r: &mut MeshRenderer, instances: &mut Instances| {
+    let mut frame = |r: &mut Rig, instances: &mut Instances| {
         let (_, stats) = mesh_frame(gpu, &target, &mut scene, r, &store, instances, &vp);
         (stats.visible, stats.triangles)
     };
@@ -1608,4 +1659,293 @@ fn a_lost_gpu_is_rebuilt_and_draws_again(_shared: &Gpu) {
     let target = Offscreen::new(&new, 16, 16);
     let mut renderer = CanvasRenderer::new(&new, target.format(), 16);
     assert_eq!(draw(&new, &mut renderer, &target), (WHITE_PX, BLACK_PX));
+}
+
+/// A baked texture's file, in memory aligned as the loader's is.
+fn baked_texture(format: TexelFormat, w: u32, h: u32, levels: &[&[u8]]) -> AlignedBytes {
+    let bytes = kiln_format::texture::write(Name::new("test"), 1, 0, format, w, h, levels);
+    let mut a = AlignedBytes::new();
+    a.resize(bytes.len()).copy_from_slice(&bytes);
+    a
+}
+
+/// A 4 x 4 texture of one colour (sRGB bytes).
+fn solid_texture(rgba: [u8; 4]) -> AlignedBytes {
+    baked_texture(TexelFormat::Rgba8Srgb, 4, 4, &[&rgba.repeat(16)])
+}
+
+/// What the asset loader does with a texture (D102): prepare on its own
+/// thread, then the copies recorded into a frame.
+fn upload_texture(
+    gpu: &Gpu,
+    rig: &mut Rig,
+    handle: TextureHandle,
+    file: &AlignedBytes,
+) -> Result<u64, RenderError> {
+    let file = BakedFile::parse(file.as_bytes()).unwrap();
+    let texture = kiln_format::texture::Texture::read(&file).unwrap();
+    let loader = gpu.texture_loader();
+    let pending =
+        std::thread::scope(|s| s.spawn(|| loader.prepare("test", &texture)).join()).unwrap()?;
+    let mut f = FrameEncoder::new(gpu, None);
+    let bytes = rig.textures.upload(&mut f, handle, pending);
+    f.submit();
+    Ok(bytes.expect("made for this GPU"))
+}
+
+/// Texture handles, as the asset store hands them out.
+fn texture_handles(n: usize) -> Vec<TextureHandle> {
+    let mut pool = kiln_core::Pool::<()>::new();
+    (0..n).map(|_| pool.insert(()).cast()).collect()
+}
+
+/// D103: a mesh draws with its material's colour and textures; a
+/// texture still loading is grey, a failed one the magenta checker
+/// (D106), a removed one grey again.
+fn materials_colour_and_texture_meshes(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut rig) = mesh_setup(gpu, &target, false);
+    let red = rig
+        .materials
+        .add(Material::color(LinearRgba::rgb(1.0, 0.0, 0.0)));
+    let mut store = Meshes::new();
+    let cube = store.add_with_material(MeshData::cube(), Some(red));
+    assert_eq!(store.material(cube), Some(red));
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+    instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
+    let mut frame = |rig: &mut Rig, store: &Meshes, instances: &mut Instances| {
+        let (p, _) = mesh_frame(gpu, &target, &mut scene, rig, store, instances, &vp);
+        p
+    };
+    let p = frame(&mut rig, &store, &mut instances);
+    assert_eq!(px(&p, 64, 32, 32), [255, 0, 0, 255]);
+
+    // Textured with a texture the store hasn't heard of: loading.
+    let [tex] = texture_handles(1).try_into().unwrap();
+    let textured = Material {
+        base_color_texture: Some(tex),
+        ..Material::default()
+    };
+    assert!(rig.materials.set(red, textured));
+    if !rig.textures.is_bindless() {
+        // OpenGL: colours only (D103's fallback).
+        let p = frame(&mut rig, &store, &mut instances);
+        assert_eq!(px(&p, 64, 32, 32), WHITE_PX);
+        println!("(colours only: no bindless textures) ");
+        return;
+    }
+    let grey = |c: [u8; 4]| c[0] == c[1] && c[1] == c[2] && (185..=190).contains(&c[0]);
+    let p = frame(&mut rig, &store, &mut instances);
+    assert!(grey(px(&p, 64, 32, 32)), "{:?}", px(&p, 64, 32, 32));
+    rig.textures.set_loading(tex);
+    let p = frame(&mut rig, &store, &mut instances);
+    assert!(grey(px(&p, 64, 32, 32)));
+
+    rig.textures.set_failed(tex);
+    let p = frame(&mut rig, &store, &mut instances);
+    let face: Vec<[u8; 4]> = (20..44)
+        .flat_map(|y| (20..44).map(move |x| (x, y)))
+        .map(|(x, y)| px(&p, 64, x, y))
+        .collect();
+    assert!(face.contains(&[255, 0, 255, 255]), "no magenta");
+    assert!(face.contains(&BLACK_PX), "no black");
+    assert!(
+        face.iter()
+            .all(|&c| c == [255, 0, 255, 255] || c == BLACK_PX || c[1] == 0)
+    );
+
+    let bytes = upload_texture(gpu, &mut rig, tex, &solid_texture([0, 255, 0, 255])).unwrap();
+    assert_eq!(bytes, 4 * 256, "4 rows, each padded to 256 bytes");
+    assert!(rig.textures.is_ready(tex));
+    assert_eq!((rig.textures.ready(), rig.textures.gpu_bytes()), (1, bytes));
+    let p = frame(&mut rig, &store, &mut instances);
+    assert_eq!(px(&p, 64, 32, 32), [0, 255, 0, 255]);
+
+    // A tint multiplies the texture; the default material is white.
+    assert!(store.set_material(cube, None));
+    let p = frame(&mut rig, &store, &mut instances);
+    assert_eq!(px(&p, 64, 32, 32), WHITE_PX);
+    assert!(store.set_material(cube, Some(red)));
+
+    rig.textures.remove(tex);
+    assert_eq!((rig.textures.ready(), rig.textures.gpu_bytes()), (0, 0));
+    let p = frame(&mut rig, &store, &mut instances);
+    assert!(grey(px(&p, 64, 32, 32)));
+
+    // A removed material: the default.
+    rig.materials.remove(red);
+    let p = frame(&mut rig, &store, &mut instances);
+    assert_eq!(px(&p, 64, 32, 32), WHITE_PX);
+}
+
+/// D103: an alpha-tested material drops what is below its cutoff; an
+/// opaque one ignores alpha; a two-sided one shows its back, lit as if
+/// it faced the viewer.
+fn alpha_tested_and_two_sided_materials(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut rig) = mesh_setup(gpu, &target, false);
+    let bindless = rig.textures.is_bindless();
+    let [clear, solid] = texture_handles(2).try_into().unwrap();
+    // Without bindless textures (OpenGL) the base colour's alpha alone.
+    let m = if bindless {
+        upload_texture(gpu, &mut rig, clear, &solid_texture([255, 255, 255, 0])).unwrap();
+        upload_texture(gpu, &mut rig, solid, &solid_texture([255, 255, 255, 255])).unwrap();
+        rig.materials.add(Material {
+            base_color_texture: Some(clear),
+            ..Material::default()
+        })
+    } else {
+        rig.materials
+            .add(Material::color(LinearRgba::new(1.0, 1.0, 1.0, 0.0)))
+    };
+    let mut store = Meshes::new();
+    let plane = store.add_with_material(MeshData::plane(1), Some(m));
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+    let quarter = std::f32::consts::FRAC_PI_2;
+    // Turned from facing up to facing the camera.
+    let toward = Quat::from_rotation_x(quarter);
+    let h = instances.add(
+        plane,
+        Instance::new(Vec3::ZERO)
+            .with_rotation(toward)
+            .with_scale(Vec3::splat(4.0)),
+    );
+    let mut centre = |rig: &mut Rig, instances: &mut Instances| {
+        let (p, _) = mesh_frame(gpu, &target, &mut scene, rig, &store, instances, &vp);
+        px(&p, 64, 32, 32)
+    };
+    // Opaque: alpha 0 is still drawn.
+    assert_eq!(centre(&mut rig, &mut instances), WHITE_PX);
+    let set = |rig: &mut Rig, f: &dyn Fn(&mut Material)| {
+        let mut x = *rig.materials.get(m).unwrap();
+        f(&mut x);
+        rig.materials.set(m, x);
+    };
+    set(&mut rig, &|x| x.alpha = AlphaMode::Mask);
+    assert_eq!(centre(&mut rig, &mut instances), BLACK_PX);
+    if bindless {
+        set(&mut rig, &|x| x.base_color_texture = Some(solid));
+    } else {
+        set(&mut rig, &|x| x.base_color = LinearRgba::WHITE);
+    }
+    assert_eq!(centre(&mut rig, &mut instances), WHITE_PX);
+    // The base colour's alpha counts too.
+    set(&mut rig, &|x| {
+        x.base_color = LinearRgba::new(1.0, 1.0, 1.0, 0.25)
+    });
+    assert_eq!(centre(&mut rig, &mut instances), BLACK_PX);
+    set(&mut rig, &|x| x.alpha_cutoff = 0.2);
+    assert_eq!(centre(&mut rig, &mut instances), WHITE_PX);
+
+    // Its back to the camera: culled, unless two-sided.
+    let away = Quat::from_rotation_x(-quarter);
+    let v = instances.get(h).unwrap().with_rotation(away);
+    instances.set(h, v);
+    assert_eq!(centre(&mut rig, &mut instances), BLACK_PX);
+    set(&mut rig, &|x| x.double_sided = true);
+    assert_eq!(centre(&mut rig, &mut instances), WHITE_PX);
+    set(&mut rig, &|x| x.alpha = AlphaMode::Opaque);
+    assert_eq!(centre(&mut rig, &mut instances), WHITE_PX);
+}
+
+/// The bindless array starts with room for 256 and grows (D103): a
+/// texture past that still draws, after the pipelines are rebuilt for
+/// the new layout.
+fn the_texture_array_grows_past_its_start(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut rig) = mesh_setup(gpu, &target, false);
+    if !rig.textures.is_bindless() {
+        println!("(skipped: no bindless textures) ");
+        return;
+    }
+    let far = texture_handles(300)[299];
+    let m = rig.materials.add(Material {
+        base_color_texture: Some(far),
+        ..Material::default()
+    });
+    let mut store = Meshes::new();
+    let cube = store.add_with_material(MeshData::cube(), Some(m));
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+    instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
+    let (p, _) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut rig,
+        &store,
+        &mut instances,
+        &vp,
+    );
+    assert_ne!(px(&p, 64, 32, 32), [0, 0, 255, 255]);
+    upload_texture(gpu, &mut rig, far, &solid_texture([0, 0, 255, 255])).unwrap();
+    let (p, _) = mesh_frame(
+        gpu,
+        &target,
+        &mut scene,
+        &mut rig,
+        &store,
+        &mut instances,
+        &vp,
+    );
+    assert_eq!(px(&p, 64, 32, 32), [0, 0, 255, 255]);
+}
+
+/// BC textures (D103) copy in whole 4 x 4 blocks, even for the 2 x 2 and
+/// 1 x 1 levels; every level arrives.
+fn block_compressed_textures_upload_every_level(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut rig) = mesh_setup(gpu, &target, false);
+    if !rig.textures.is_bindless() {
+        println!("(skipped: no bindless textures) ");
+        return;
+    }
+    // A BC4 block whose first endpoint is 255 and every index 0: all 1.0.
+    let block = [255u8, 0, 0, 0, 0, 0, 0, 0];
+    let level0 = block.repeat(4);
+    let file = baked_texture(TexelFormat::Bc4, 8, 8, &[&level0, &block, &block, &block]);
+    let [tex] = texture_handles(1).try_into().unwrap();
+    match upload_texture(gpu, &mut rig, tex, &file) {
+        Ok(_) => {}
+        Err(e) => {
+            println!("(skipped: {e}) ");
+            return;
+        }
+    }
+    let m = rig.materials.add(Material {
+        base_color_texture: Some(tex),
+        ..Material::default()
+    });
+    let mut store = Meshes::new();
+    let cube = store.add_with_material(MeshData::cube(), Some(m));
+    let vp = mesh_camera();
+    // Far away and small, so the smallest levels are sampled too.
+    // (0.25 is about 1.6 pixels across: 8 texels to 1.6 pixels samples
+    // level 2 or 3.)
+    for s in [2.0f32, 0.25] {
+        let mut instances = Instances::new();
+        instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(s)));
+        let (p, _) = mesh_frame(
+            gpu,
+            &target,
+            &mut scene,
+            &mut rig,
+            &store,
+            &mut instances,
+            &vp,
+        );
+        let around: Vec<[u8; 4]> = (28..36)
+            .flat_map(|y| (28..36).map(move |x| (x, y)))
+            .map(|(x, y)| px(&p, 64, x, y))
+            .collect();
+        assert!(around.contains(&[255, 0, 0, 255]), "scale {s}: {around:?}");
+        assert!(
+            around
+                .iter()
+                .all(|&c| c == [255, 0, 0, 255] || c == BLACK_PX),
+            "scale {s}: {around:?}"
+        );
+    }
 }

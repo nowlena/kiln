@@ -1,7 +1,9 @@
 //! Mesh data on the CPU: [`Vertex`], [`MeshData`], the built-in shapes,
 //! and the [`Meshes`] store the game keeps.
 
+use crate::material::MaterialHandle;
 use kiln_core::Pool;
+pub use kiln_format::Vertex;
 use kiln_math::{Vec2, Vec3, sin_cos};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -14,81 +16,6 @@ pub struct Mesh {
 
 /// Refers to a mesh in a [`Meshes`] store (D79, D90).
 pub type MeshHandle = kiln_core::Handle<Mesh>;
-
-/// One corner of a mesh, as the GPU reads it: 24 bytes (D76).
-///
-/// The normal (which way the surface faces, for lighting) is squeezed
-/// from three floats into two 16-bit numbers with an *octahedral* mapping:
-/// accurate to a few thousandths of a degree, a third of the size.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Vertex {
-    position: [f32; 3],
-    normal: [i16; 2],
-    uv: [f32; 2],
-}
-
-const _: () = assert!(size_of::<Vertex>() == 24);
-
-impl Vertex {
-    /// A vertex at `position` (in the mesh's own space) facing `normal`
-    /// (any length but zero), with texture coordinate `uv`.
-    #[must_use]
-    pub fn new(position: Vec3, normal: Vec3, uv: Vec2) -> Vertex {
-        Vertex {
-            position: [position.x, position.y, position.z],
-            normal: encode_normal(normal),
-            uv: [uv.x, uv.y],
-        }
-    }
-
-    /// Where it is.
-    #[must_use]
-    pub fn position(&self) -> Vec3 {
-        Vec3::new(self.position[0], self.position[1], self.position[2])
-    }
-
-    /// Which way it faces: unit length, as the shader will decode it.
-    #[must_use]
-    pub fn normal(&self) -> Vec3 {
-        let e = Vec2::new(
-            f32::from(self.normal[0]) / 32767.0,
-            f32::from(self.normal[1]) / 32767.0,
-        );
-        let z = 1.0 - e.x.abs() - e.y.abs();
-        let t = (-z).max(0.0);
-        Vec3::new(
-            e.x + if e.x >= 0.0 { -t } else { t },
-            e.y + if e.y >= 0.0 { -t } else { t },
-            z,
-        )
-        .normalize()
-    }
-
-    /// Its texture coordinate.
-    #[must_use]
-    pub fn uv(&self) -> Vec2 {
-        Vec2::new(self.uv[0], self.uv[1])
-    }
-}
-
-/// Octahedral encoding (Cigolle et al. 2014, D76): project the unit vector
-/// onto the octahedron |x| + |y| + |z| = 1, then unfold the lower half
-/// over the square.
-fn encode_normal(n: Vec3) -> [i16; 2] {
-    let sum = n.x.abs() + n.y.abs() + n.z.abs();
-    debug_assert!(sum > 0.0, "a normal can't be zero");
-    let n = n * (1.0 / sum);
-    let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
-    let (x, y) = if n.z >= 0.0 {
-        (n.x, n.y)
-    } else {
-        ((1.0 - n.y.abs()) * sign(n.x), (1.0 - n.x.abs()) * sign(n.y))
-    };
-    #[allow(clippy::cast_possible_truncation, reason = "clamped to ±32767")]
-    let snorm = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    [snorm(x), snorm(y)]
-}
 
 /// A mesh being put together on the CPU: corners and the triangles
 /// between them. Hand it to a [`Meshes`] store, which keeps it and gives
@@ -153,20 +80,7 @@ impl MeshData {
     /// centre and radius. The renderer culls instances by it (D74).
     #[must_use]
     pub fn bounding_sphere(&self) -> (Vec3, f32) {
-        let Some(first) = self.vertices.first() else {
-            return (Vec3::ZERO, 0.0);
-        };
-        let (mut min, mut max) = (first.position(), first.position());
-        for v in &self.vertices {
-            min = min.min(v.position());
-            max = max.max(v.position());
-        }
-        let center = (min + max) * 0.5;
-        let mut r2 = 0.0f32;
-        for v in &self.vertices {
-            r2 = r2.max((v.position() - center).length_squared());
-        }
-        (center, r2.sqrt())
+        kiln_format::mesh::bounding_sphere(&self.vertices)
     }
 
     /// A cube 1 unit on a side, centred on the origin: 24 vertices (each
@@ -325,6 +239,8 @@ pub struct Meshes {
     pool: Pool<MeshData>,
     /// By slot: the change count when the slot last changed.
     changed: Vec<u64>,
+    /// By slot: the mesh's material (`None`: the default material).
+    materials: Vec<Option<MaterialHandle>>,
     /// Counts every add, replace and remove.
     changes: u64,
 }
@@ -343,6 +259,7 @@ impl Clone for Meshes {
             id: Meshes::next_id(),
             pool: self.pool.clone(),
             changed: self.changed.clone(),
+            materials: self.materials.clone(),
             changes: self.changes,
         }
     }
@@ -356,6 +273,7 @@ impl Meshes {
             id: Meshes::next_id(),
             pool: Pool::new(),
             changed: Vec::new(),
+            materials: Vec::new(),
             changes: 0,
         }
     }
@@ -369,6 +287,7 @@ impl Meshes {
         let slot = slot as usize;
         if slot >= self.changed.len() {
             self.changed.resize(slot + 1, 0);
+            self.materials.resize(slot + 1, None);
         }
         self.changes += 1;
         self.changed[slot] = self.changes;
@@ -382,10 +301,46 @@ impl Meshes {
     /// If the indices aren't whole triangles, or name a vertex that
     /// doesn't exist.
     pub fn add(&mut self, mesh: MeshData) -> MeshHandle {
+        self.add_with_material(mesh, None)
+    }
+
+    /// Adds a mesh drawn with `material` (`None`: the default, white, so
+    /// each instance's tint is its colour).
+    ///
+    /// # Panics
+    /// As [`add`](Meshes::add).
+    pub fn add_with_material(
+        &mut self,
+        mesh: MeshData,
+        material: Option<MaterialHandle>,
+    ) -> MeshHandle {
         check(&mesh);
         let h = self.pool.insert(mesh);
         self.touch(h.index());
+        self.materials[h.index() as usize] = material;
         h.cast()
+    }
+
+    /// Changes the material a mesh is drawn with. `false` if the handle is
+    /// stale.
+    pub fn set_material(&mut self, handle: MeshHandle, material: Option<MaterialHandle>) -> bool {
+        if !self.pool.contains(handle.cast()) {
+            return false;
+        }
+        self.touch(handle.index());
+        self.materials[handle.index() as usize] = material;
+        true
+    }
+
+    /// The material a mesh is drawn with; `None` for the default, or a
+    /// stale handle.
+    #[must_use]
+    pub fn material(&self, handle: MeshHandle) -> Option<MaterialHandle> {
+        if self.pool.contains(handle.cast()) {
+            self.materials[handle.index() as usize]
+        } else {
+            None
+        }
     }
 
     /// Swaps a mesh's geometry for `mesh`, keeping its handle, so every
@@ -410,6 +365,7 @@ impl Meshes {
     pub fn remove(&mut self, handle: MeshHandle) -> Option<MeshData> {
         let data = self.pool.remove(handle.cast())?;
         self.touch(handle.index());
+        self.materials[handle.index() as usize] = None;
         Some(data)
     }
 
@@ -451,6 +407,11 @@ impl Meshes {
     /// How many slots exist, live or free.
     pub(crate) fn slots(&self) -> usize {
         self.changed.len()
+    }
+
+    /// Slot `slot`'s material.
+    pub(crate) fn material_at(&self, slot: usize) -> Option<MaterialHandle> {
+        self.materials.get(slot).copied().flatten()
     }
 
     /// Slot `slot`'s change count, its mesh and its handle (if live).

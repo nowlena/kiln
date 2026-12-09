@@ -1,0 +1,26 @@
+[package]
+name = "kiln-format"
+description = "The baked asset format: the bytes kiln-bake writes and the game reads in place (D100)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Asset names (D101).
+kiln-core.workspace = true
+# Vertex constructors take kiln-math's vectors.
+kiln-math.workspace = true
+# Reads the `#[repr(C)]` records in place, checked, no `unsafe` (D100).
+bytemuck = { version = "1.25", features = ["derive"] }
+# The checksum on every file (D100): XXH3-64, the same crate as kiln-core.
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[dev-dependencies]
+# Randomized corruption tests.
+kiln-math.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true

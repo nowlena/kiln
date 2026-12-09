@@ -66,12 +66,15 @@
 //! ```no_run
 //! use kiln_math::{Color, LinearRgba, Mat4, Vec3};
 //! use kiln_render::{
-//!     FrameEncoder, Gpu, Instance, Instances, MeshData, MeshRenderer, Meshes, Offscreen,
-//!     SceneTargets,
+//!     FrameEncoder, Gpu, Instance, Instances, Material, Materials, MeshData, MeshRenderer,
+//!     Meshes, Offscreen, SceneTargets, Textures,
 //! };
-//! // The game's meshes and instances: plain memory, no GPU (D83, D90).
+//! // The game's meshes, materials and instances: plain memory, no GPU
+//! // (D83, D90).
+//! let mut materials = Materials::new();
+//! let shiny = materials.add(Material::color(LinearRgba::WHITE));
 //! let mut meshes = Meshes::new();
-//! let cube = meshes.add(MeshData::cube());
+//! let cube = meshes.add_with_material(MeshData::cube(), Some(shiny));
 //! let mut instances = Instances::new();
 //! instances.add(cube, Instance::new(Vec3::ZERO).with_tint(Color::RED));
 //!
@@ -80,12 +83,14 @@
 //! let mut scene = SceneTargets::new(&gpu, target.format(), true);
 //! scene.resize(&gpu, 256, 256);
 //! let mut renderer = MeshRenderer::new(&gpu, scene.format());
+//! // The textures materials sample (the asset store fills it, D102).
+//! let mut textures = Textures::new(&gpu);
 //!
 //! let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1);
 //! let view_proj = proj * Mat4::look_at_rh(Vec3::new(0.0, 1.0, 4.0), Vec3::ZERO, Vec3::Y);
 //! let mut frame = FrameEncoder::new(&gpu, None);
 //! // Before the pass: send what changed, cull on the GPU (D81).
-//! renderer.prepare(&mut frame, &meshes, &mut instances, &view_proj);
+//! renderer.prepare(&mut frame, &meshes, &materials, &mut textures, &mut instances, &view_proj);
 //! {
 //!     let mut pass = frame.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
 //!     renderer.draw(&mut pass);
@@ -136,6 +141,7 @@ mod frame;
 mod gpu;
 mod instances;
 mod lines3d;
+mod material;
 mod mesh;
 mod meshes;
 mod offscreen;
@@ -144,6 +150,7 @@ mod scene;
 mod shader;
 mod spleen;
 mod surface;
+mod textures;
 mod timer;
 mod triangles;
 mod upload;
@@ -154,11 +161,13 @@ pub use frame::{DrawCounts, FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};
 pub use instances::{Effects, Instance, InstanceHandle, InstanceRun, Instances};
 pub use lines3d::{LineRenderer, Lines3d};
+pub use material::{AlphaMode, Material, MaterialHandle, MaterialTag, Materials, SamplerKey, Wrap};
 pub use mesh::{Mesh, MeshData, MeshHandle, Meshes, Vertex};
 pub use meshes::{Light, MeshRenderer, MeshStats};
 pub use offscreen::Offscreen;
 pub use scene::{SceneTargets, Tonemap};
 pub use surface::{Acquired, PresentMode, Surface, SurfaceSettings};
+pub use textures::{PendingTexture, Texture, TextureHandle, TextureLoader, Textures};
 pub use timer::{GpuFrameTime, GpuTimer, MAX_TIMED_PASSES};
 pub use triangles::{Triangle, TriangleRenderer};
 

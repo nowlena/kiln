@@ -58,6 +58,10 @@ const SLOW: Color = Color::rgb(230, 190, 60);
 const BAD: Color = Color::rgb(235, 70, 60);
 /// The status line ("PAUSED", "REPLAY ...").
 const STATUS: Color = Color::rgb(255, 210, 90);
+/// The problems list (assets that failed, D106).
+const PROBLEM: Color = Color::rgb(255, 110, 100);
+/// Problems lines drawn at most; the rest are counted.
+const MAX_PROBLEM_LINES: usize = 12;
 /// Flame-chart colours, picked by a hash of the zone's name.
 const PALETTE: [Color; 10] = [
     Color::rgb(78, 121, 167),
@@ -189,6 +193,10 @@ pub struct Overlay {
     message: String,
     message_age: f32,
     status: String,
+    /// Lines of problems, `\n`-separated (D106).
+    problems: String,
+    /// The problems list's heading, rewritten each frame.
+    problems_head: String,
 
     camera: Option<(Mat4, Mat4)>,
     live: Canvas,
@@ -251,6 +259,8 @@ impl Overlay {
             message: String::with_capacity(512),
             message_age: 0.0,
             status: String::with_capacity(128),
+            problems: String::new(),
+            problems_head: String::with_capacity(32),
             camera: None,
             live: Canvas::with_capacity(CANVAS_CAPACITY),
             panel: Canvas::with_capacity(4096),
@@ -381,6 +391,25 @@ impl Overlay {
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
+    }
+
+    /// Sets the problems list: lines (`\n` between them) drawn in red at
+    /// the bottom left, even when the panels are hidden, such as assets
+    /// that failed to load (D106). Empty: none. Copies only when it
+    /// changed (in `Scope::Dev`); the first 12 lines are drawn and the
+    /// rest counted.
+    pub fn set_problems(&mut self, text: &str) {
+        if self.problems != text {
+            let _dev = kiln_alloc::enter(Scope::Dev);
+            self.problems.clear();
+            self.problems.push_str(text);
+        }
+    }
+
+    /// The problems list.
+    #[must_use]
+    pub fn problems(&self) -> &str {
+        &self.problems
     }
 
     /// Whether an export is running.
@@ -580,6 +609,9 @@ impl Overlay {
             );
             self.live.text(at, s, STATUS, &self.status);
         }
+        if !self.problems.is_empty() {
+            self.layout_problems(size, sf, scale);
+        }
         if self.visible {
             let graph = self.build_graph(size, sf, scale);
             self.build_gizmo(
@@ -600,7 +632,7 @@ impl Overlay {
             }
         }
         if let Some(r) = self.renderers.as_mut()
-            && (self.visible || any_shapes || !self.status.is_empty())
+            && (self.visible || any_shapes || !self.status.is_empty() || !self.problems.is_empty())
         {
             let mut pass = encoder.pass(target, None, "debug overlay");
             draw::with_main(|tick, frame| {
@@ -619,6 +651,40 @@ impl Overlay {
             }
         }
         self.end_frame();
+    }
+
+    /// The problems list, bottom left.
+    fn layout_problems(&mut self, size: (u32, u32), sf: f32, scale: u32) {
+        let total = self.problems.lines().count();
+        let shown = total.min(MAX_PROBLEM_LINES);
+        let pad = 4.0 * sf;
+        #[allow(clippy::cast_precision_loss, reason = "a dozen lines; window sizes")]
+        let (lines, height) = (shown as f32 + 1.0, size.1 as f32);
+        let line = Canvas::text_size("X", scale).y + 2.0 * sf;
+        let mut at = Vec2::new(pad * 2.0, (height - pad * 2.0 - line * lines).round());
+        let mut width = Canvas::text_size("PROBLEMS", scale).x;
+        for l in self.problems.lines().take(shown) {
+            width = width.max(Canvas::text_size(l, scale).x);
+        }
+        self.live.rect(
+            at - Vec2::splat(pad),
+            Vec2::new(width, line * lines) + Vec2::splat(2.0 * pad),
+            PANEL_BG,
+        );
+        let head = &mut self.problems_head;
+        head.clear();
+        head.push_str("PROBLEMS");
+        if total > shown {
+            head.push_str(" (");
+            #[allow(clippy::cast_precision_loss, reason = "a count of lines")]
+            write_fixed(head, (total - shown) as f32, 0);
+            head.push_str(" more)");
+        }
+        self.live.text(at, scale, PROBLEM, &self.problems_head);
+        for l in self.problems.lines().take(shown) {
+            at.y += line;
+            self.live.text(at, scale, PROBLEM, l);
+        }
     }
 
     /// A frame with nothing to draw into (minimized): its debug shapes and

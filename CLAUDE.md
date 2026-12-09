@@ -69,6 +69,10 @@ cargo bench -p kiln-runtime                     # the loop's own cost per frame
 cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a GPU), number writer, debug draw
 cargo bench -p kiln-replay                      # recording a tick, reading back, StateHasher, replay files
 cargo bench -p kiln-jobs                        # per-job cost, scaling 1-8 threads, wakes, frame-like test
+cargo bench -p kiln-bake                        # encode per texture kind, whole bakes (KILN_BENCH_SOURCES=<dir> adds one)
+cargo bench --target x86_64-pc-windows-gnullvm -p kiln-assets   # loading under budgets, paced at 144 Hz
+                                                # (KILN_BENCH_ASSETS=<Windows path of a baked folder>)
+cargo run -p kiln-bake --release -- [--watch] <sources> <baked>   # bake (WSL only); --pack <baked> <file> to ship
 cargo +nightly miri test -p kiln-jobs --lib --test stress   # the pool's unsafe core under Miri
                                                 # (CI adds MIRIFLAGS=-Zmiri-many-seeds=0..8)
 cargo +nightly miri test -p kiln-alloc --no-default-features --lib arena
@@ -91,7 +95,9 @@ start), `KILN_SEED=n` (the seed `Game::reset` gets), `KILN_WORKERS=n`
 a Windows path: `$(wslpath -w file)`); the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
 the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
 watcher; `KILN_NO_FIRST_INSTANCE=1` makes `Gpu` skip
-`INDIRECT_FIRST_INSTANCE`, so meshes draw batch by batch (D85); wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
+`INDIRECT_FIRST_INSTANCE`, so meshes draw batch by batch (D85);
+`KILN_ASSETS=<baked folder>` (a Windows path for the `.exe`) shows the
+sandbox's demo models; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
 variable holding several `A=1 B=2` with `env ${=v}`, not `env $v`.
 **Running the sandbox opens a window on the user's desktop:** always set
 `KILN_FRAMES` when running it yourself, and don't run it repeatedly
@@ -126,7 +132,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D106)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D108)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -145,7 +151,9 @@ record, replay, pause, step** (research D57–D63, build D64–D65),
 **Phase 9 `kiln-jobs` and the frame arena** (research D66–D71, build
 D72–D73), **Phase 10 meshes: `kiln-core`, scene targets, GPU-driven
 instances** (research D74–D80, review D81–D85, build D86–D88, pre-commit
-review D89), **the 2026-12-09 review's fixes** (D90–D98).
+review D89), **the 2026-12-09 review's fixes** (D90–D98), **Phase 11
+assets: `kiln-format`, `kiln-bake`, `kiln-assets`, materials and
+bindless textures, hot reload** (research D99–D106, build D107–D108).
 ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
@@ -592,10 +600,47 @@ keeps the findings). Things to know from it:
 - The scratch programs (`io`, `bake`, `gpu`) were in the session
   scratchpad; their code is described in each decision.
 
-**Next: Phase 11 build** (ROADMAP's steps 1–6: `Name`, the format,
-`kiln-bake`, `kiln-assets`, textures in the renderer, watch + swap,
-errors). Not yet answered: the Phase 10 hand checks, and CI for the
-`zero_alloc` fix (ask the user).
+**Phase 11, as built** (D107–D108; details in DECISIONS):
+- **A game loads assets like this:** keep an `Assets` (`Assets::open`
+  / `from_env`) in the game; ask with `load_model(name!("models/x.gltf"))`
+  etc. (handles at once, placeholders until ready); `wait()` for data
+  the simulation reads, before tick 0; `assets.setup_gpu(gpu)` in
+  `setup_gpu`; each frame `assets.update(ctx.encoder())`,
+  `ctx.set_problems(assets.problems())`, then `renderer.prepare(ctx.
+  encoder(), s.meshes, s.materials, s.textures, ..)` with
+  `s = assets.stores()`. `Assets` owns the game's `Meshes` and
+  `Materials` (`meshes_mut()` for the game's own). The sandbox's
+  `Showcase` is the example.
+- **Materials ride with meshes** (one per mesh slot), not instances:
+  instances stay 48 bytes. Four pipelines (opaque/mask × one/two-sided).
+  GL (no bindless) draws material colours only (`mesh_flat.wgsl`).
+- Texture slots 0 white, 1 grey (loading; also a flat normal), 2
+  magenta checker (error); game textures from 3. **A wgpu staging
+  buffer for loader-thread uploads must be `MAP_WRITE | COPY_SRC`**, or
+  wgpu adds a hidden copy that lands in the main thread's submit.
+- **The loader has back-pressure** (at most 2× the 8 MB budget
+  prepared ahead; held textures queue so `wait` never deadlocks).
+  Without it, 144 Hz frames took 19–33 ms while loading.
+- The journal is polled by the loader thread (250 ms). Save → store
+  ~250 ms. Data files reload too: a game applies a new
+  `data_version` to simulation state only at a reset.
+- `kiln-bake` runs in WSL only (a stub on Windows). Its test
+  `end_to_end.rs` bakes the sandbox's assets and runs `watch` in a
+  thread. **Sponza is under Crytek's licence: never commit it**; bench
+  copies live in the scratchpad / Windows temp.
+- `games/sandbox/assets/` are self-made (crate, plant): a scratch
+  Python script wrote them; any small glTF works the same.
+- `Scope::COUNT` is 5 now (`Scope::Assets`, the loader thread).
+- Not yet checked by hand at the machine: the demo models in the
+  window with `kiln-bake --watch` running (save a texture or
+  `data/showcase.txt`; the change should appear in ~¼ s).
+
+CI passed for the `zero_alloc` fix and the Phase 11 research push
+(37d615d; confirmed 2026-12-09). Ask the user for the Phase 11 build
+push's result.
+
+**Next: Phase 12, `kiln-world`** (research first). Not yet answered:
+the Phase 10 and 11 hand checks (ask the user).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

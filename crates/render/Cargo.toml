@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 kiln-math.workspace = true
+# The baked format: `Vertex` is defined there, shared with kiln-bake (D100).
+kiln-format.workspace = true
 # Handles for meshes and instances (D79).
 kiln-core.workspace = true
 kiln-trace.workspace = true

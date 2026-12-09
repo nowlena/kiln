@@ -78,6 +78,15 @@ pub struct Gpu {
     pub(crate) timestamps: bool,
     /// The device has `INDIRECT_FIRST_INSTANCE` (D74, D85).
     pub(crate) first_instance: bool,
+    /// The device samples textures through bindless arrays (D103).
+    pub(crate) bindless: bool,
+    /// The device has `TEXTURE_COMPRESSION_BC` (D103).
+    pub(crate) bc: bool,
+    /// The most views the bindless array may hold.
+    pub(crate) max_textures: u32,
+    /// Tells this device from the one before a loss: textures made for
+    /// an old one are dropped (D102).
+    pub(crate) id: u64,
     /// Set by wgpu's device-lost callback, from whatever thread noticed.
     lost: Arc<AtomicBool>,
     info: GpuInfo,
@@ -168,7 +177,12 @@ impl Gpu {
         // GPU timing where the GPU supports it (D41), and indirect draws
         // that start at any instance (D74), unless a test asked to go
         // without (D85); everything else is core WebGPU.
-        let mut wanted = wgpu::Features::TIMESTAMP_QUERY;
+        // Textures (D103): block compression, and the bindless array
+        // indexed per material (non-uniformly).
+        let mut wanted = wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
         if std::env::var_os("KILN_NO_FIRST_INSTANCE").is_none_or(|v| v == "0") {
             wanted |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
         }
@@ -183,6 +197,13 @@ impl Gpu {
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
         let info = info_of(&adapter.get_info());
+        let limits = device.limits();
+        let bindless = features.contains(
+            wgpu::Features::TEXTURE_BINDING_ARRAY
+                | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+        ) && limits.max_binding_array_elements_per_shader_stage >= 4096
+            && limits.max_binding_array_sampler_elements_per_shader_stage
+                >= crate::textures::SAMPLER_COUNT;
         let belts = Mutex::new(Vec::with_capacity(4));
         // D46: a lost device only sets a flag; the frame loop checks it
         // before touching the GPU and rebuilds everything.
@@ -199,6 +220,13 @@ impl Gpu {
             frames: AtomicU64::new(0),
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             first_instance: features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
+            bindless,
+            bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            max_textures: limits.max_binding_array_elements_per_shader_stage,
+            id: {
+                static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+                NEXT_ID.fetch_add(1, Relaxed)
+            },
             lost,
             info,
         })

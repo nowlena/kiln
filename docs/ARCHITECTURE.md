@@ -11,13 +11,14 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
-| 0 | `kiln-core` | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes and instances (materials later); later compile-time hashed `Name`s (D79) | nothing | none (`xxhash-rust` once names arrive, D59) |
+| 0 | `kiln-core` | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes, materials and instances (D79); `Name`, an asset path hashed at compile time (D101) | nothing | `xxhash-rust` (D59) |
+| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data (D100) | core, math | `bytemuck`, `xxhash-rust` |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
-| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, the HDR scene targets and tonemap, meshes and GPU-resident instances culled by a compute pass (D74–D88), `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). | math, core, trace, alloc | `wgpu`, `bytemuck` |
+| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, the HDR scene targets and tonemap, meshes and GPU-resident instances culled by a compute pass (D74–D88), materials and the bindless texture array (D103, D107), `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). | math, core, format, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` | The job pool: worker threads (cores − 1) and the caller; ranges cut into chunks claimed with one atomic add, tree wake, results by chunk number, a scratch arena per thread; `unsafe` fenced in `pool.rs` (D66–D72) | trace, alloc, math | none |
-| 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
-| tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
+| 2 | `kiln-assets` | The asset store: one loader thread reading baked files (loose or packed), handles at once with placeholders, installs at frame boundaries within an upload budget, groups, hot reload from the baker's journal, the problems list (D99–D107) | core, math, format, render, trace, alloc | none |
+| tool | `tools/kiln-bake` | Offline, Linux (WSL): glTF scenes and images into the baked format, `--watch`, `--pack`. Never linked into a game (D32, D104) | core, math, format | `gltf`, `zune-jpeg`, `png`, `ctt` (bc7e, Intel's BC5/BC4), `meshopt`, `notify` |
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
 | 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
@@ -31,9 +32,11 @@ discipline:
 
 - `kiln-render` does not know winit exists. It owns all of wgpu and takes a
   window only as a raw window handle, so it also renders headless (D27).
-- `kiln-assets` does not know rendering exists, and never parses a source
-  format: the offline baker (`kiln-bake`) has already turned glTF, PNG and
-  the rest into flat arrays, so loading is reading bytes (D32).
+- `kiln-assets` never parses a source format: the offline baker
+  (`kiln-bake`) has already turned glTF, PNG and the rest into flat
+  arrays, so loading is reading bytes (D32). It sits above `kiln-render`
+  because its loader thread makes the GPU textures itself (D102); it
+  still touches no wgpu type.
 - `kiln-platform` does not know how to draw. It owns the window and the
   frame loop's order, and asks `kiln-render` to acquire and present.
 - `kiln-jobs` knows nothing above it: the runtime hands it two plain
@@ -77,9 +80,14 @@ runtime    game.render(&mut ctx), with alpha       zone "render" (skipped while 
 game           fill Canvas / Lines3d / triangles   (plain data)
 game           camera = previous.lerp(current, alpha)   (draw between ticks)
 game           change Instances (plain memory; whole runs from ctx.jobs)       (D84)
+game           assets.update(ctx.encoder())        zone "assets::update"          (D102, D107)
+                   install what the loader thread finished: texture copies (at most
+                   8 MB a frame), meshes, materials, models, data; reloads swap here
+game           ctx.set_problems(assets.problems())  (the overlay's red list, D106)
 game           meshes.prepare(ctx.encoder(), ..)   zone "render::meshes::prepare"  (D74, D81)
-                   upload the changed 256-slot blocks; compute pass "cull":
-                   the GPU tests every instance against the camera's 5 planes
+                   materials sent if changed; the texture array's bind group rebuilt
+                   if a texture arrived; upload the changed 256-slot blocks; compute
+                   pass "cull": the GPU tests every instance against the camera's 5 planes
 game           ctx.scene_pass("scene"): HDR + depth + MSAA 4x                  (D78, D82)
                    meshes.draw: one multi-draw-indirect  zone "render::meshes"
                    other renderers: "render::triangles", "render::lines3d", ...
@@ -114,7 +122,9 @@ engine design more than anything else, so it is decided up front:
 | Meshes | the game (a `Meshes` store: plain memory, so handles outlive the GPU; D90). Each `MeshRenderer` keeps the GPU copy (shared buffers), uploading what changed in `prepare` | `MeshHandle`: an index plus a generation, so a stale handle is detected (D79) |
 | Instances | the game (an `Instances`: plain memory, so it outlives the GPU; D83) | `InstanceHandle`s; `&mut` to `MeshRenderer::prepare`, which sends what changed |
 | Scene targets (HDR colour, depth) | `runtime` (D82) | `ctx.scene_pass(..)` during render |
-| Textures | an asset store (Phase 11) | handles |
+| Materials | the game's `Assets` store (a `Materials` store inside it, plain memory; D107). Each `MeshRenderer` keeps the GPU copy, sent again when a material or a texture's state changes | `MaterialHandle`; each mesh names its material |
+| Textures | the game's `Assets` store (`Textures`, the GPU's bindless array; made again in `setup_gpu` after a lost GPU, every texture re-read from disk, D106) | `TextureHandle`: a stale one draws as "loading" |
+| Loaded assets | `Assets`: meshes and materials join the game's stores; models (lists of parts) and data files are kept by handle (D106) | `ModelHandle`, `DataHandle`; by `Name` when asked for |
 | Camera | the game | `&` passed to the renderer each frame |
 | InputState | `platform` fills one per frame; `runtime` folds it into the ticks' | `&` during update (since the last tick) and render (since the last frame) |
 | Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread` (job workers when they go idle, D71); the overlay draws them |

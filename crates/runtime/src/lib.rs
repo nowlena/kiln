@@ -615,6 +615,14 @@ impl<'a> RenderCtx<'a> {
         self.camera = Some((*view, *proj));
     }
 
+    /// Sets the overlay's problems list: lines (`\n` between them) drawn
+    /// in red at the bottom left even when the overlay is hidden, such as
+    /// `Assets::problems` (D106). Empty for none. Copies only when the
+    /// text changed.
+    pub fn set_problems(&mut self, text: &str) {
+        self.overlay.set_problems(text);
+    }
+
     /// Closes the game after this frame.
     pub fn quit(&mut self) {
         self.requests.quit = true;
