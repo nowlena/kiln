@@ -126,7 +126,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D98)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D106)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -537,13 +537,71 @@ keeps the findings). Things to know from it:
   and `kiln-render` unit tests now install the counting allocator;
   before, `thread_stats()` there counted nothing).
 
-**Next: Phase 11 research** (assets: `kiln-bake`, the baked format,
-loading, hot reload; ROADMAP). Phase 10 left for it: `Name` (const
-XXH3-64, D79), meshoptimizer in the baker (D76), textures and materials.
+**Phase 11 research decided** (D99–D106; numbers in DECISIONS):
+- D99: one baked format per asset; **loose files in development, packs
+  to ship**. **One loader thread, plain blocking `std::fs` reads** into
+  reused buffers (9.3 GB/s on one thread from `C:\`; Windows opens cost
+  13 µs a file). Not on `kiln-jobs`. Reading WSL files from the `.exe`
+  is 40× slower (0.25 GB/s, 4.3 ms per open).
+- D100: little-endian `#[repr(C)]` sections read in place with
+  `bytemuck`, at 256-byte offsets, laid out as the GPU copy wants
+  (texture rows padded to 256 B). XXH3 checksum on every load (60–150
+  GB/s), offsets checked: bad files are errors, never crashes. Format +
+  baker version in the header; cache key = XXH3(source + settings +
+  baker + format version). **No compression** (textures shrink 1.2–1.5×;
+  pure-Rust zstd decodes at 0.4–0.85 GB/s).
+- D101: `Name(u64)` in `kiln-core` = const XXH3-64 of the
+  **lower-cased** `/` path; parts as `models/x.gltf#mesh/12`. The baker
+  refuses collisions. Name → handle by binary search at load time only.
+- D102: **the loader thread fills its own `mapped_at_creation` staging
+  buffer; the main thread records `copy_buffer_to_*` into the frame's
+  encoder, ≤32 MB a frame.** wgpu's `write_texture` holds the queue lock
+  `submit` needs during its memcpy; main-thread uploads cost 0.16–0.2 ms
+  per MB. Data swaps behind the handle at a frame boundary. New
+  `Scope::Assets` for the loader's allocations. Meshes go into the
+  game's `Meshes` store as `MeshData` (D90).
+- D103: BC7 sRGB (colour), BC7 (data), BC5 (normals), BC4 (single
+  channel); mips baked. **Bindless `binding_array`** (own bind group,
+  `enable wgpu_binding_array;`, request the binding-array limits;
+  Vulkan, DX12, Metal, lavapipe): 0.7–2.9% GPU over one texture; RGBA8
+  is up to 32% slower to sample than BC7. Unused slots hold the
+  placeholder (DX12 partial binding is slow); capacity 256, ×4 growth;
+  rebuild ≤1×/frame (60 ns a view). Materials in a storage buffer; how
+  the material index rides with instances is a build choice. GL: a bind
+  group per material on the D85 batch-by-batch path.
+- D104: **`tools/kiln-bake` is a Linux program run in WSL** (`ctt`'s
+  prebuilt ISPC libs don't exist for gnullvm). `gltf` 1.4.1,
+  `zune-jpeg` (222 MP/s), `png` (141 MP/s), `ctt` 0.6.1 (**bc7e fast**:
+  perceptual for colour, plain RGB for data; Intel BC5/BC4), `meshopt`
+  0.7 (cache + fetch; overdraw off). Kiln's own mips: 2×2 box in linear
+  light via D38's tables, alpha coverage, normals renormalized. Sponza's
+  textures: ~0.5 s on 8 threads. Sponza (Crytek licence) stays in the
+  scratchpad: get it from KhronosGroup/glTF-Sample-Assets
+  (`Models/Sponza`, sparse checkout).
+- D105: `kiln-bake --watch` (inotify in WSL), atomic writes (temp +
+  rename), then a **journal file** the game polls from the D40/D95
+  watcher thread. **Development's baked folder is on the Windows side**
+  (e.g. `%LOCALAPPDATA%\kiln\<game>\baked`): 100 MB loads in ~11 ms
+  there, ~0.5 s via `\\wsl.localhost`; WSL writes to `/mnt/c` at
+  0.14 GB/s (~10–17 ms per rebaked texture).
+- D106: handles `Copy`, no refcounts; explicit unload by handle or
+  group; grey placeholder while loading; magenta checker / magenta cube
+  + overlay error list for bad assets; after a lost GPU, textures are
+  re-read from disk. **Simulation data is fully loaded before the
+  first tick that reads it** (replays stay exact).
+- The scratch programs (`io`, `bake`, `gpu`) were in the session
+  scratchpad; their code is described in each decision.
+
+**Next: Phase 11 build** (ROADMAP's steps 1–6: `Name`, the format,
+`kiln-bake`, `kiln-assets`, textures in the renderer, watch + swap,
+errors). Not yet answered: the Phase 10 hand checks, and CI for the
+`zero_alloc` fix (ask the user).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept
   Microsoft's CRT/SDK licence) is only needed for wgpu's `static-dxc`
-  (Shader Model 6 on DX12). Ask when a feature needs it (D23).
+  (Shader Model 6 on DX12) and for a native Windows `kiln-bake` (D104:
+  `ctt` ships prebuilt texture-compressor libraries only for MSVC). Ask
+  when a feature needs it (D23).
 - A license, if kiln goes public. The Rust norm is MIT OR Apache-2.0. Ask
   the user; crates stay `publish = false` until then.

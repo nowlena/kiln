@@ -724,42 +724,82 @@ resize.
 ## Phase 11: assets: `kiln-bake`, the baked format, loading and hot reload
 
 Decided in D32: source files are converted offline into kiln's own binary
-format. The game only ever reads that.
+format. The game only ever reads that. **Research done (D99–D106); the
+build is next.**
 
 **Engine ideas:**
 - **Bake time, load time, frame time.** Anything that can be worked out
   once is done by the baker. Loading is reading bytes into place. Frames
   only use what is loaded.
-- **Assets load in the background** on the job system; a handle is valid
-  at once and shows a placeholder until its data arrives.
+- **Assets load in the background**; a handle is valid at once and shows
+  a placeholder until its data arrives.
 - **Hot reload.** The baker watches the source folder; the running game
   swaps the new data in behind the same handle.
 
-**Research first:**
-- The baked format: one file per asset or packs; versioning; whether it
-  can be used straight from the read buffer with no copying.
-- Baker libraries (each a measured choice, D32): glTF reading, PNG/JPEG
-  decoding, texture compression (BC7 on desktop), mesh optimization.
-- Asset ids: names interned at bake time to integers. The game never
-  hashes a string per frame (D1).
-- File reading: blocking reads on job threads against the OS's async APIs.
-- Memory budgets and unloading: what generational handles (Phase 10) make
-  safe.
+**What the research decided** (numbers in `docs/DECISIONS.md`):
+- **D99, files:** one baked format per asset. Development reads loose
+  files (one per asset); a shipped game reads packs (a sorted table of
+  contents, assets at 4 KiB). One loader thread with plain blocking
+  reads: one thread already reads 9.3 GB/s from this machine's disk.
+  Not on the job pool (a blocked chunk would hold up a frame).
+- **D100, format:** fixed little-endian `#[repr(C)]` sections read in
+  place with `bytemuck` (no `unsafe`), laid out exactly as the GPU copy
+  wants them (rows padded to 256 bytes). XXH3 checksum checked on every
+  load (60–150 GB/s, faster than the disk). Format and baker versions in
+  the header. **No compression:** textures shrink only 1.2–1.5×, and
+  pure-Rust decoders (0.4–0.85 GB/s) would make loading slower.
+- **D101, names:** `Name(u64)` in `kiln-core` = compile-time XXH3-64 of
+  the lower-cased path (`name!("textures/brick.png")`, parts as
+  `…gltf#mesh/12`). The baker refuses collisions.
+- **D102, uploads:** the loader thread reads, checks and fills its own
+  mapped staging buffer; the main thread records the GPU copies into the
+  frame's encoder, up to 32 MB a frame. Main-thread cost while loading:
+  ~0.05 ms a frame, against 0.16–0.2 ms per MB for uploading on the main
+  thread.
+- **D103, textures:** BC7 (colour, data), BC5 (normal maps), BC4 (single
+  channels); mips baked. One **bindless** texture array (0.7–2.9% GPU
+  cost against one shared texture; BC7 up to 32% faster to sample than
+  RGBA8), unused slots filled with the placeholder, rebuilt at most once
+  a frame. Materials in a storage buffer. GL falls back to a bind group
+  per material on the batch-by-batch path (D85).
+- **D104, the baker:** a Linux program (run in WSL: its texture
+  compressor `ctt` doesn't build for kiln's Windows target). `gltf`,
+  `zune-jpeg`, `png`, `ctt` (bc7e fast; Intel's BC5/BC4), `meshopt`
+  (vertex cache + fetch order). Mips by kiln's own code: 2×2 box in
+  linear light, alpha coverage kept, bit-identical everywhere. Sponza's
+  69 textures bake in ~0.5 s on 8 threads.
+- **D105, hot reload:** `kiln-bake --watch` rebakes what changed,
+  writes atomically, then rewrites a small journal; the game polls the
+  journal from its file-watch thread (one `metadata()` every 250 ms). In
+  development the baked folder is on the Windows side: a game start
+  reads ~100 MB in ~11 ms there, against ~0.5 s through
+  `\\wsl.localhost`.
+- **D106, lifetime:** handles are `Copy` with no reference count;
+  unloading is explicit, by handle or by group. Placeholders while
+  loading; an error placeholder (magenta checker, magenta cube) and the
+  overlay's error list for a bad asset; never a crash. After a lost GPU,
+  textures are read again from disk. **Data the simulation reads is
+  fully loaded before the first tick that uses it** (replays stay
+  exact).
 
-**Steps:**
-1. `tools/kiln-bake`: glTF meshes and materials, images to compressed,
-   mipmapped textures. Its dependencies never reach a game.
-2. `kiln-assets`: the runtime loader, the asset store, placeholders,
-   background loading, unloading.
-3. Textures in the renderer: sampling, mipmaps, a textured material.
-4. Watch mode in the baker and hot swap in the runtime, for meshes,
-   textures and shaders.
-5. Errors with the file and reason, shown in the overlay; a bad asset
-   never crashes the game.
+**Steps (the build):**
+1. `Name` + `name!` in `kiln-core`. The baked format (`kiln-assets`'s
+   reader and the baker's writer share one definition), with golden
+   tests and corrupt-file tests.
+2. `tools/kiln-bake`: glTF meshes and materials, images to BC7/BC5/BC4
+   with mips, loose files and packs, cache keys, collision checks. Its
+   dependencies never reach a game.
+3. `kiln-assets`: the loader thread, the asset store, placeholders,
+   groups, unloading, the per-frame upload budget, GPU byte counts.
+4. Textures in the renderer: the bindless group, samplers, materials,
+   the alpha-tested pipeline (Sponza's foliage), the GL fallback.
+5. `kiln-bake --watch`, the journal, and the swap behind the handle.
+6. Errors with the file and reason in the overlay; error placeholders.
 
-**Measure it:** bake time and load time for a large model (Sponza is the
-usual test scene); frame-time spikes while loading in the background;
-memory against source size.
+**Measure it:** bake time and load time for Sponza (the research
+measured its parts: ~0.5 s to bake its textures, 9 GB/s reads);
+frame-time spikes while loading in the background; memory against
+source size; save-to-screen time for a hot reload.
 
 **Done when:** a glTF scene bakes, loads without a hitch in frame time,
 and updates in the running game when its source file is saved.

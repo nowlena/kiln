@@ -5254,3 +5254,496 @@ Wayland's lost redraws (D49).
 
 On llvmpipe the rendering itself takes 53 ms a frame and hides most of
 it; frame times are unchanged on both.
+
+---
+
+## D99. Baked files: one format, loose files in development, packs to ship; one loader thread with plain blocking reads
+
+*2026-12-09, Phase 11 research.* Scratch program `io` (release,
+`target-cpu=native`): a 256 MiB file, 4,096 files of 16 KiB and 512
+files of 256 KiB. Run natively on Linux (WSL2's ext4), as a Windows
+`.exe` on `C:\` (Samsung 9100 PRO, PCIe 5 NVMe; NTFS; Defender's
+real-time scanning on), and as the Windows `.exe` reading the same WSL
+files through `\\wsl.localhost`. "Uncached" means
+`FILE_FLAG_NO_BUFFERING` (Windows) or `O_DIRECT` (Linux): the disk
+itself, as on a game's first start. Best of 3–5 runs on an idle machine.
+
+| Read | Windows `C:\` | Linux ext4 | Windows → `\\wsl.localhost` |
+|---|---|---|---|
+| 256 MiB file, uncached, 4 MiB requests, 1 thread | **9.3 GB/s** | 7.6 GB/s | 0.25 GB/s |
+| … 4 MiB requests, 4–8 threads | 9.8 GB/s | 14.4 GB/s | 0.24 GB/s |
+| … 256 KiB requests, 8 threads | 5.6 GB/s | 10.3 GB/s | 0.19 GB/s |
+| 256 MiB file from the OS cache, one `read_to_end` | 8.8 GB/s | 18.4 GB/s | 0.19 GB/s |
+| 16 KiB files, uncached, 1 thread, per file | 117 µs | 134 µs | **4,531 µs** |
+| … 8 threads, per file | 13 µs | 22 µs | 1,029 µs |
+| 16 KiB files from the OS cache, 1 thread, per file | 25 µs | 4.8 µs | — |
+| 256 KiB files, uncached, 1 / 8 threads | 1.7 / 9.6 GB/s | 1.3 / 8.2 GB/s | 0.04 / 0.14 GB/s |
+| `File::open` + close alone | 13 µs | 2.3 µs | **4,290 µs** |
+| `metadata()` | 13 µs | 1.3 µs | 712 µs |
+
+Writing from WSL into the Windows folder (`/mnt/c`, 9P): a 256 MB file
+in 1.76–1.91 s (0.14 GB/s; into ext4: 0.39 s), 512 files of 256 KiB in
+3.4 s (6.6 ms a file).
+
+- **One file read in big pieces reaches the disk's speed on one
+  thread** (9.3 GB/s). Many small files need many threads in flight to
+  approach it, and Windows adds 13 µs per open on top (Linux: 2.3 µs).
+- **Reading WSL's files from the Windows `.exe` is 40× slower** and
+  costs 4.3 ms per file opened. A development build must not load its
+  assets that way (D105).
+- What others do (the agent's survey, sources in D106): every shipping
+  engine reads packed archives (Bitsquid bundles, Unreal's IoStore
+  `.utoc`/`.ucas`, Godot's `.pck`, Unity's `.resS`); in their editors,
+  Godot and Bevy keep one imported file per asset.
+
+**Decision:**
+- **One baked format per asset** (D100). In development the baker
+  writes one file per asset (loose: a hot reload rewrites one small
+  file). To ship, the baker concatenates them into **packs** (a table
+  of contents sorted by `Name`, D101, then the assets at 4 KiB
+  alignment, ready for uncached reads). The loader reads both; the
+  bytes are the same.
+- **One loader thread with blocking `std::fs` reads** into buffers it
+  keeps and reuses. No OS async APIs (overlapped I/O, IoRing, io_uring,
+  DirectStorage): one thread already reaches the disk's speed on big
+  reads, and they would need `unsafe` or more crates. A second I/O
+  thread is easy to add if loose loading ever shows in a profile.
+- **Not on `kiln-jobs`:** the pool is fork-join for frame work (D66);
+  a chunk blocked on a disk read would hold up the frame that started
+  it.
+- **Reused buffers, not fresh ones:** on Windows a fresh 32 MB+
+  allocation copies at 9.7 GB/s against 54 GB/s into memory already
+  touched (first-touch page faults; scratch `io hash`).
+
+---
+
+## D100. The baked format: fixed little-endian layout used in place, checksummed, versioned, not compressed
+
+*2026-12-09, Phase 11 research.* Scratch programs `io` and `bake`.
+
+**Checking costs less than reading:**
+
+| 256 MiB in memory | Linux | Windows |
+|---|---|---|
+| XXH3-64 (`xxhash-rust`, AVX-512) | 60 GB/s (133–154 GB/s at ≤32 MiB) | 65 GB/s (150 GB/s at ≤32 MiB) |
+| `bytemuck::try_cast_slice` (alignment + length check) | 0.02 µs | 0.02 µs |
+| copying into a new `Vec` | 22 GB/s | 9.7 GB/s |
+
+**Compression doesn't pay** (Sponza baked by D104's settings; decode
+speed in GB/s of output, one thread):
+
+| Data | Size | lz4_flex | zstd 3 (C / pure-Rust `ruzstd`) | zstd 19 (C / `ruzstd`) |
+|---|---|---|---|---|
+| BC7 textures with mips | 61.5 MB | 1.22×, 8.5 GB/s | 1.39×, 1.9 / 0.41 GB/s | 1.49×, 1.6 / 0.36 GB/s |
+| BC5 normal maps | 33.6 MB | 1.19×, 16.2 GB/s | 1.54×, 4.1 / 0.85 GB/s | 1.58×, 2.2 / 0.47 GB/s |
+| vertices, 24 B (D76) | 4.6 MB | 1.42×, 5.7 GB/s | 3.04×, 1.6 / 0.45 GB/s | 3.63×, 1.4 / 0.43 GB/s |
+| indices, `u16` | 1.6 MB | 1.70×, 39 GB/s | 2.62×, 2.0 / 0.48 GB/s | 3.81×, 0.9 / 0.27 GB/s |
+| meshoptimizer codecs (vertices / indices) | 4.6 / 1.6 MB | 1.45× / 5.2×, decoded at 4.0 GB/s (C) | | |
+
+The disk delivers 9 GB/s (D99). Textures, 95% of the bytes, shrink by
+only 1.2–1.5×. The game may only use pure-Rust decoders (D32), and
+those decode at 0.4–0.85 GB/s: loading would get *slower*, not faster.
+lz4 matches the disk's speed but saves 18%. A shipped game's download
+is compressed by its installer or store anyway. Rate-distortion BC7
+(bc7enc_rdo, Oodle) would shrink textures 10–50% *after* a compressor,
+at a quality cost; it can come back with streaming (Phase "Beyond").
+
+**What others do:** Bitsquid and The Machinery load blobs that use
+offsets, never pointers ("memory images"); Unreal, Godot, Unity, Bevy
+and Fyrox deserialize. None of them use rkyv, FlatBuffers or Cap'n
+Proto for assets. rkyv 0.8's checked `access` is safe and fast, but it
+has no schema evolution, and bytemuck (already in kiln) covers flat
+`#[repr(C)]` data.
+
+**Decision:**
+- **A baked file is a header, a section table and sections**, all
+  little-endian `#[repr(C)]` structs read with `bytemuck`
+  (`try_cast_slice`, `pod_read_unaligned`): no `unsafe`, no parsing
+  step. Sections start at 256-byte offsets, the GPU's copy alignment.
+- **Sections are laid out exactly as the GPU copy wants them:** a
+  texture's mips one after another with rows padded to 256 bytes
+  (`copy_buffer_to_texture`'s rule), a mesh's vertices and indices as
+  `MeshRenderer` uploads them. Loading is: read, check, copy.
+- **Every load checks the payload's XXH3-64** (6–15% of the read time
+  at the disk's full speed) and every offset and length against the
+  file's size: a torn or corrupt file is an error with its name, never
+  a crash (Phase 11's rule).
+- **Versioned:** the header carries a magic number, the format version
+  and the baker's version. The loader refuses another format version
+  ("rebake"). The baker's cache key for each asset is XXH3 of the
+  source bytes + import settings + baker version + format version
+  (Godot's rule; Bevy's leaves out its own code version, so a baker
+  change doesn't rebake).
+- **No compression** in baked files or packs.
+
+**Sources:** Bitsquid, "Blob and I"
+(<https://bitsquid.blogspot.com/2010/02/blob-and-i.html>) and "Read my
+lips: no more loading screens"
+(<https://gamedeveloper.com/programming/in-depth-read-my-lips---no-more-loading-screens>);
+Unreal "Zen Loader"
+(<https://dev.epicgames.com/documentation/en-us/unreal-engine/zen-loader-in-unreal-engine>);
+Godot "Import process"
+(<https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/import_process.html>);
+Bevy `crates/bevy_asset/src/meta.rs` (main); `lz4_flex`, `ruzstd`
+READMEs; bc7enc_rdo (<https://github.com/richgel999/bc7enc_rdo>);
+Oodle Texture (<https://radgametools.com/oodletexture.htm>).
+
+---
+
+## D101. Asset names: a compile-time hash of the lower-cased path; the baker refuses collisions
+
+*2026-12-09, Phase 11 research.* Carries out D79's plan for `Name`.
+
+**What others do:** Stingray hashes names to 64-bit MurmurHash64 at
+compile time and names its compiled files by the hash; Bitsquid once
+searched for a seed with no 32-bit collisions; Unreal's `FPackageId`
+is 64 bits made from the name; The Machinery and Fyrox use GUIDs;
+Bevy and Godot use path strings at run time. With 64 bits, a 1% chance
+of *any* collision needs ~610 million names.
+
+**Decision:**
+- **`Name(u64)` in `kiln-core`** = XXH3-64 of the asset's path relative
+  to the assets folder, `/`-separated and **lower-cased** (Windows
+  folders ignore case, so `Brick.png` and `brick.png` must not become
+  two assets). `name!("textures/brick.png")` hashes at compile time
+  (`const_xxh3`); `Name::new(&str)` does the same at run time for
+  tools and tests. Parts of one source file get `#` names:
+  `models/sponza.gltf#mesh/12`, `…#material/Arch`.
+- **The baker sees every name and refuses to bake on a collision**,
+  naming both paths. The runtime keeps no strings (debug builds may
+  keep a sorted list for messages).
+- A `Name` is looked up once, at load time, by binary search in a
+  sorted `Vec` (a pack's table of contents, or the loaded list); from
+  then on the game holds a handle (D79). No hashing per frame (D1).
+
+---
+
+## D102. Uploads: the loader thread fills its own staging buffers; the main thread records the copies, under a per-frame budget
+
+*2026-12-09, Phase 11 research.* Scratch program `gpu upload`, Windows
+`.exe` on the RTX 5070 Ti. 64 baked textures (1024², BC7, 11 mips,
+1.40 MB each, rows padded as D100 says) are loaded 5 times over (450
+MB) from `C:\` while the main thread runs uncapped frames (a 1080p
+`Rgba16Float` clear, submit, wait for the GPU). Main-thread CPU per
+frame while loading, ms (Vulkan / DX12):
+
+| Strategy | Budget a frame | p50 | p99 | worst | 450 MB loaded in |
+|---|---|---|---|---|---|
+| nothing loading | — | 0.013 / 0.016 | 0.059 / 0.089 | 4.9 / 5.4 | — |
+| main thread reads + `write_texture` | 2 MB | 0.33 / 0.42 | 0.92 / 1.05 | 1.4 / 1.8 | 79 / 94 ms |
+| | 8 MB | 0.89 / 1.09 | 1.14 / 2.38 | 1.1 / 2.4 | 57 / 69 ms |
+| | 90 MB at once | **98 / 135** | | | one frame |
+| loader thread reads + `write_texture` | — | 0.022 / 0.069 | 0.15 / 0.18 | 1.8 / 0.23 | 78 / 75 ms |
+| **loader fills a mapped staging buffer; main records `copy_buffer_to_texture`** | 2 MB | 0.065 / 0.073 | 0.17 / 0.18 | 0.52 / 0.29 | 65 / 58 ms |
+| | 8 MB | 0.045 / 0.037 | 0.15 / 0.15 | 2.5 / 0.29 | 62 / 69 ms |
+| | **32 MB** | **0.049 / 0.047** | **0.17 / 0.17** | **0.25 / 0.22** | **53 / 62 ms** |
+| | no limit | 0.037 / 0.036 | 0.11 / 0.14 | 2.4 / 0.19 | 66 / 73 ms |
+
+(The idle machine's own worst frame is 5 ms: single 2 ms outliers
+above are noise. An earlier run paced at 144 Hz with `sleep` gave the
+same picture through Windows' sleep jitter.)
+
+- **Uploading on the main thread costs it ~0.16–0.2 ms per MB** (file
+  read + wgpu's copy into its staging memory).
+- **wgpu 31's `write_texture` holds the queue's `pending_writes` lock
+  for its whole memcpy** (`wgpu-core` `device/queue.rs`), the lock
+  `Queue::submit` also takes. The research agent's stress test (a
+  thread writing 22 MB textures nonstop) held the main thread's submit
+  up to 28–64 ms that way; filling a mapped buffer takes no wgpu lock.
+- **wgpu has one queue**: no separate copy queue (`request_device`
+  returns one; discussion gfx-rs/wgpu#5525).
+- `create_texture` costs 7–18 µs; a mapped buffer per load is fine at
+  these rates.
+- What others do: Unity's async upload spends 2 ms a frame from a 16 MB
+  ring by default; Bevy's per-frame byte cap is off by default.
+  DirectStorage advises reads of ≥32 KiB from a dedicated thread.
+
+**Decision:**
+- **The loader thread** reads a file, checks it (D100), creates the GPU
+  object, and copies the sections into a `mapped_at_creation` staging
+  buffer it made. Meshes become `MeshData` for the game's `Meshes`
+  store instead (they upload through `MeshRenderer`, D90).
+- **The main thread**, once a frame, takes what's ready and records
+  `copy_buffer_to_*` into the frame's encoder until a **byte budget
+  (32 MB a frame by default; a loading screen can lift it)**. The asset
+  becomes visible from that frame: data swaps behind its handle at a
+  frame boundary, never midway through one.
+- Staging buffers are dropped after the submit that used them. A ring
+  of reused staging memory is the next step if allocation ever shows
+  in a profile.
+- wgpu calls on the loader thread run in `kiln_alloc`'s renderer scope;
+  the loader's own allocations in a new `Scope::Assets` (D34's rule:
+  only `Scope::Kiln` must be 0 per frame).
+
+**Sources:** wgpu 31.0.1 sources (`wgpu-core/src/device/queue.rs`
+`write_texture`, `submit`; `present.rs`); Unity, "Understanding the
+async upload pipeline"
+(<https://unity.com/blog/engine-platform/understanding-the-async-upload-pipeline>);
+Bevy `bevy_render/src/render_asset.rs`; DirectStorage
+`Docs/DeveloperGuidance.md` (<https://github.com/microsoft/DirectStorage>).
+
+---
+
+## D103. Textures: BC7 / BC5 / BC4 with baked mips, reached through one bindless texture array
+
+*2026-12-09, Phase 11 research.* Scratch program `gpu bind`, RTX 5070
+Ti, 1080p `Rgba16Float`, 64 textures of 1024² with full mips,
+anisotropic ×16 trilinear sampler, each fragment sampling 4 of them
+(base colour, normal, data, emissive: a PBR material). Quads with a
+random material each, uv scales 0.5–8.5 (so every mip level is used).
+GPU µs, p50 of 200 frames (Vulkan / DX12):
+
+| How each instance reaches its textures | 600 big quads (18× overdraw) | 20,000 small quads |
+|---|---|---|
+| one texture for every quad, one draw (the floor) | 523 / 543 | 586 / 576 |
+| **bindless `binding_array`, random material per quad** | **529 / 547** | **600 / 593** |
+| bindless, every quad material 0 | 524 / 543 | 586 / 577 |
+| `texture_2d_array` (64 layers), random layer | 526 / 547 | 589 / 580 |
+| 64 draws sorted by material, a bind group each | 524 / 546 | 587 / 579 |
+| CPU to record + submit: bindless / array / 64 draws | 20 / 18 / 34 µs (Vulkan), 28 / 27 / 48 µs (DX12) | |
+| **The same bindless case with uncompressed `Rgba8UnormSrgb`** | 619 / 720 (+17% / +32%) | 609 / 614 |
+
+(Sampling only one texture a fragment, every case took 274–279 µs: the
+pass was bound by writing pixels, not by reading textures.)
+
+Bind group with N texture views (rebuilt when a texture arrives),
+µs: 64 → 3.5 / 6.2, 256 → 13.4 / 16.2, 1,024 → 60 / 64.
+
+- **Bindless costs 0.7–2.9% GPU time** over a single shared texture,
+  where neighbouring instances use different materials. A texture array
+  is about as fast but forces every texture to one size and format.
+  Draws split by material cost the same GPU time and +14–20 µs CPU for
+  64 materials, growing with the material count, and would break D74's
+  one multi-draw per pipeline.
+- **BC7 is faster to sample than RGBA8** (up to +32% for RGBA8 on
+  DX12) and a quarter of the memory.
+- wgpu 31 facts (from its sources; the agent's probe ran them on this
+  machine): `TEXTURE_BINDING_ARRAY` +
+  `SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING` on
+  Vulkan, DX12, Metal and **lavapipe** (CI); not GL. The limits
+  `max_binding_array_elements_per_shader_stage` default to 0 and must
+  be requested. WGSL needs `enable wgpu_binding_array;`. A group with
+  a binding array can't hold uniform or dynamic-offset buffers. DX12
+  fills unbound slots with null descriptors slowly (598 µs for 64 of
+  1,024, against 24 µs on Vulkan). BC formats need
+  `TEXTURE_COMPRESSION_BC` (every adapter here has it, llvmpipe and
+  WARP included), base sizes that are multiples of 4, and mips under 4
+  texels written at their 4×4 block size. Anisotropy needs all three
+  filters linear; wgpu clamps it to 16.
+- What others do: Bevy 0.16+ packs bindless materials into slabs of up
+  to 2,048 resources, fills empty slots with fallback images, rebuilds
+  a slab's bind group when it changes, and falls back to a bind group
+  per material without the feature.
+
+**Decision:**
+- **Formats:** colour → `Bc7RgbaUnormSrgb`; data (metallic-roughness,
+  masks) → `Bc7RgbaUnorm`; normal maps → `Bc5RgUnorm` (X and Y; the
+  shader rebuilds Z); single channels → `Bc4RUnorm`. Mips are baked
+  (D104), never made at run time. Sizes not a multiple of 4 are padded
+  by the baker.
+- **One bindless group** (its own bind group: a `binding_array` of
+  views and a small array of samplers built from glTF's wrap and filter
+  modes, anisotropy 16). Its capacity starts at 256 views and grows by
+  4×; **unused slots hold the placeholder texture** (not partial
+  binding: DX12 is slow at that). It is rebuilt **at most once a
+  frame**, when a texture arrived, changed or left (60 ns a view).
+- **Materials live in a storage buffer** (base colour factor, texture
+  slots, alpha cutoff, …): an instance reaches its material through its
+  batch. How the material index rides along (in the mesh record next to
+  the mesh slot, D89, or per instance) is the build's choice.
+- **Without binding arrays (GL)**, each material gets its own bind
+  group and draws go batch by batch: the D85 fallback path already does
+  one draw per batch.
+- The naga test that validates every `.wgsl` turns on the binding-array
+  capabilities.
+
+**Sources:** wgpu 31.0.1 `wgpu-types/src/features.rs`, `limits.rs`,
+`wgpu-hal/src/{vulkan,dx12}/adapter.rs`, `dx12/device.rs`,
+`wgpu-core/src/binding_model.rs`, `device/resource.rs`,
+`command/transfer.rs`, `naga/src/front/wgsl/parse/conv.rs`; Bevy
+`bevy_render/src/render_resource/bindless.rs`, `bevy_pbr`
+`material_bind_groups.rs` (0.18).
+
+---
+
+## D104. The baker: a Linux tool (run in WSL) using gltf, zune-jpeg, png, ctt (bc7e) and meshoptimizer; linear-light box mips
+
+*2026-12-09, Phase 11 research.* Scratch program `bake`, Linux,
+Khronos's Sponza (glTF-Sample-Assets; Crytek's licence: used only in
+the scratchpad, never committed). 103 primitives, 192,496 vertices,
+786,801 indices; 69 images (65 JPEG, 4 PNG, 43 MB; all 1024² but one).
+
+| Step | Library | Result |
+|---|---|---|
+| glTF JSON (167 KB) parse + validate | `gltf` 1.4.1 | 0.2 ms |
+| read every primitive into 24-byte vertices | `gltf` | 2.4 ms |
+| JPEG decode | **`zune-jpeg` 0.5** / `jpeg-decoder` 0.3 | **222** / 151 MP/s |
+| PNG decode | **`png` 0.18** / `zune-png` 0.5 | **141** / 107 MP/s |
+| mips, 2×2 box in linear light (scratch, one thread) | own code | 5.3 ms per 1024² texture |
+| meshoptimizer vertex cache + overdraw + fetch | `meshopt` 0.7 (meshoptimizer 1.3) | 24–26 ms |
+| **whole Sponza texture set with mips, 8 threads** | `ctt` 0.6.1 | **486 ms** (bc7e fast), 683 ms (basic); 95.1 MB |
+
+BC7 encoders, 6 colour maps (6.3 MP), one thread; PSNR of RGB against
+the source (bc7e's perceptual mode weights its error to the eye's
+sensitivity, so plain PSNR understates it):
+
+| Encoder (`ctt` 0.6.1) | MP/s | PSNR dB |
+|---|---|---|
+| bc7e ultra-fast / fast / basic / slow, perceptual | 43.7 / 19.0 / 12.3 / 7.8 | 33.92 / 34.35 / 34.42 / 34.43 |
+| bc7e fast / basic, plain RGB error | 9.6 / 3.9 | 35.17 / 35.23 |
+| bc7f fast / basic / slow | 39.3 / 40.1 / 28.2 | 34.11 / 34.41 / 34.48 |
+| Intel ISPC fast / basic / slow | 3.5 / 1.7 / 0.47 | 35.05 / 35.14 / 35.19 |
+| AMD Compressonator basic | 0.11 | 35.27 |
+
+BC5 (4 normal maps): Intel 241 MP/s at 47.8 dB, etcpak 250 MP/s at
+44.7 dB, AMD 93 MP/s at 47.8 dB.
+
+- **bc7e fast** in plain-RGB mode beats Intel's basic setting at 5.6×
+  the speed; in perceptual mode it is within 0.07 dB of its slow
+  setting at 2.4× the speed.
+- **meshoptimizer on Sponza:** vertex-cache miss ratio 0.815 (the floor
+  is 0.734, its vertices per triangle: the file comes pre-optimized),
+  0.811 after cache optimization, 0.831 after the overdraw pass too
+  (that pass trades cache hits for less overdraw, by design, within
+  its 1.05 threshold). D76 measured +53–77% GPU time for badly ordered
+  triangles, so the cache pass guards meshes that aren't.
+- **`ctt` doesn't build for `x86_64-pc-windows-gnullvm`**: its
+  prebuilt ISPC libraries exist only for MSVC on Windows (the build
+  script panics: `bins/windows-x86_64/libbc7e.a` not found). It builds
+  on Linux. `ctt` has no alpha-coverage mip option (checked in its
+  source; the research agent thought it had).
+- Mip practice (Castaño, NVIDIA Texture Tools, Unity, Filament):
+  filter in linear light; keep the share of alpha-tested texels that
+  pass the cutoff the same at every level; renormalize normal maps.
+
+**Decision:**
+- **`tools/kiln-bake` is a Linux program**, run in WSL during
+  development (it writes the Windows game's files, D105). A native
+  Windows baker waits for the MSVC target (D23's pending question) or
+  ISPC built from source. Its libraries never reach a game (D32).
+- **Libraries:** `gltf` (glTF 2.0 and `.glb`), `zune-jpeg`, `png`,
+  `ctt` for block compression (**bc7e fast**: perceptual for colour,
+  plain RGB for data maps; Intel's BC5 and BC4), `meshopt` (vertex
+  cache + vertex fetch order; the overdraw pass stays off until a GPU
+  measurement says otherwise).
+- **Mips are made by kiln's own code:** a 2×2 box in linear light, sRGB
+  through `kiln-math`'s exact tables (D38; `powf` is banned, D30, and
+  this keeps bakes bit-identical on every machine), alpha coverage
+  kept for alpha-tested materials, normals renormalized. Then each
+  level is encoded. A wider filter (Kaiser) is a later quality option
+  that doesn't change the format.
+- One quality setting for development and shipping, so a baked file
+  is reused, never re-baked for release.
+- Textures bake in parallel (one per thread); Sponza's whole set takes
+  ~0.5 s on 8 threads, one texture ~0.1 s.
+
+**Sources:** the research agent's crate survey (crates.io, 2026-12-09);
+Aras Pranckevičius, "Texture Compression in 2020"
+(<https://aras-p.info/blog/2020/12/08/Texture-Compression-in-2020/>);
+bc7e (<https://github.com/BinomialLLC/bc7e>), bc7f
+(<https://richg42.blogspot.com/2026/01/bc7f-new-real-time-analytical-bc7.html>);
+`ctt` (<https://github.com/cwfitzgerald/ctt>; Bevy main's compressed
+image saver uses it); meshoptimizer README
+(<https://github.com/zeux/meshoptimizer>); Ignacio Castaño, "Computing
+Alpha Mipmaps"
+(<https://www.ludicon.com/castano/blog/articles/computing-alpha-mipmaps/>);
+NVIDIA, "Mipmapping Normal Maps" (2006).
+
+---
+
+## D105. Hot reload: the baker watches and rebakes; the game polls one journal file; in development the baked files live on the Windows side
+
+*2026-12-09, Phase 11 research.* Numbers from D99 and D40.
+
+**Where development's baked files go** (the game runs as a Windows
+`.exe`, the sources and baker live in WSL):
+
+| | Baked files in WSL, game reads `\\wsl.localhost` | Baked files on `C:\`, baker writes through `/mnt/c` |
+|---|---|---|
+| Every game start, ~100 MB (Sponza) | ~0.5 s (0.2 GB/s, 4.3 ms per file opened) | ~11 ms (8.8 GB/s) |
+| Every rebake of one texture (1.4 MB) | fast | ~10–17 ms (0.14 GB/s + 6.6 ms a file) |
+| Polling one file for changes | 0.7–1.1 ms | 13–16 µs |
+
+The game starts on every edit-and-run (D28's 2 s budget); a rebake
+writes only the assets that changed.
+
+**What others do:** Godot's editor reimports and tells the running
+game over its debugger connection; Unreal's Zen server streams cooked
+data over the network; Bevy's game process watches its sources and
+reprocesses them itself. The common rule: the tool rebakes, then tells
+the game, which swaps the data behind the same handle; layout changes
+need a restart.
+
+**Decision:**
+- **`kiln-bake --watch`** watches the source folder (inotify through
+  `notify` works inside WSL, D40), rebakes only assets whose cache key
+  (D100) changed, and writes each file **atomically** (a temporary
+  file, then rename). Then it rewrites a small **journal** file: a
+  counter and the `Name`s just written.
+- **The game polls the journal** from the existing file-watch thread
+  (D40, D95: `Scope::Dev`, every 250 ms), one `metadata()` call. On a
+  change it queues the named assets for reloading; each new version
+  swaps in behind its handle at a frame boundary (D102). Shaders keep
+  D40's path.
+- **In development the baked folder is on the Windows side** when the
+  game runs on Windows (e.g. `%LOCALAPPDATA%\kiln\<game>\baked`; the
+  baker's output path and the game's `Config` point there). A shipped
+  game reads packs next to its `.exe` (D99).
+- A bad rebake (a broken source file) keeps the old version loaded and
+  shows the error (D106).
+- What can't reload: a change of baked format version (restart), or of
+  data the simulation reads after its first tick (D106).
+
+---
+
+## D106. Asset lifetime: handles without reference counts, explicit unloading, placeholders, errors on screen
+
+*2026-12-09, Phase 11 research.* Design, from the research agent's
+survey of Bevy, Godot, Unity, Unreal, Bitsquid/Stingray, The Machinery
+and Fyrox.
+
+- Bevy frees an asset when its last strong handle (an `Arc`) drops;
+  Unity's Addressables count references but can only free a whole
+  bundle, and "churn" when released and reloaded; Bitsquid loads and
+  unloads explicit packages per level or area. Streaming worlds use
+  explicit groups (packages, bundles, zones).
+- Bevy marks an asset loaded only when its dependencies are; Fyrox has
+  Pending / Ok / LoadError; Bevy and Godot report a failed load as an
+  event or a state; Unity and Unreal draw an obviously wrong material.
+
+**Decision:**
+- **Asking for an asset returns its handle at once** (`Copy`, D79; no
+  reference count: kiln handles are plain numbers). Until the data
+  arrives, the renderer draws a **placeholder**: a neutral grey texture;
+  a mesh that isn't there yet isn't drawn.
+- **Unloading is explicit**: by handle, or by **group** (a level's
+  assets; a pack when shipped). A stale handle never reaches another
+  asset's data (generations, D79); it draws as the placeholder.
+- **A model's dependencies** (its textures, materials) are requested
+  with it; "loaded" for a group means everything in it has arrived.
+- **A bad asset never crashes the game**: a failed load draws as the
+  **error placeholder** (a magenta/black checker texture; a magenta
+  cube for a mesh) and the overlay lists the asset, its file and the
+  reason. Errors are also returned to the game for its own handling.
+- **Memory:** the asset store counts GPU bytes per kind; the overlay
+  shows them. Budgets and automatic eviction wait for streaming (the
+  action RPG).
+- **After a lost GPU** (D46), textures are read again from disk (fast,
+  D99: no CPU copy is kept); baked meshes stay in the game's `Meshes`
+  store (D90) and go up again with it.
+- **Determinism (D57–D65):** textures and meshes may arrive on any
+  frame: only drawing sees them. **Data the simulation reads (levels,
+  tuning tables, maps) is loaded completely before the first tick that
+  uses it** (a blocking `wait` on a loading screen), so a replay runs
+  the same ticks whatever the disk's speed. Such data may not hot
+  reload while ticks run.
+
+**Sources:** Bevy `bevy_asset` (0.20.1, `server/mod.rs`,
+`processor/mod.rs`); Godot `ResourceLoader`
+(<https://docs.godotengine.org/en/stable/classes/class_resourceloader.html>);
+Unity Addressables "Memory management"
+(<https://docs.unity3d.com/Packages/com.unity.addressables@2.3/manual/MemoryManagement.html>);
+Bitsquid "Read my lips" (D100); Fyrox book, "Resources" and "Hot
+reloading" (<https://fyrox-book.github.io/resources/resources.html>);
+Stingray compiled resource names
+(<https://help.autodesk.com/cloudhelp/ENU/Stingray-Help/stingray_help/managing_content/compiled_resource_names.html>).
