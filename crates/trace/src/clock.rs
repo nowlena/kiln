@@ -52,6 +52,10 @@ const MIN_SPAN_NS: u128 = 1_000_000;
 
 impl Calibration {
     /// Starts measuring now.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the profiler's clock, not the simulation"
+    )]
     pub(crate) fn start() -> Calibration {
         Calibration {
             base_instant: Instant::now(),
@@ -65,6 +69,10 @@ impl Calibration {
     /// (only possible right at startup), waits until it isn't.
     pub(crate) fn update(&mut self) {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the profiler's clock, not the simulation"
+            )]
             let (now, t) = (Instant::now(), ticks());
             let span_ns = now.duration_since(self.base_instant).as_nanos();
             let span_ticks = t.wrapping_sub(self.base_ticks);
@@ -114,6 +122,10 @@ mod tests {
     fn calibration_matches_os_clock() {
         let mut c = Calibration::start();
         let t0 = ticks();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the profiler's clock, not the simulation"
+        )]
         let i0 = Instant::now();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let elapsed_os = i0.elapsed().as_nanos() as f64;

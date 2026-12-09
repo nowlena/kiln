@@ -32,6 +32,7 @@ kiln-input = { path = "crates/input" }
 kiln-render = { path = "crates/render" }
 kiln-platform = { path = "crates/platform" }
 kiln-debug = { path = "crates/debug" }
+kiln-replay = { path = "crates/replay" }
 kiln-runtime = { path = "crates/runtime" }
 kiln = { path = "crates/kiln" }
 

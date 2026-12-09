@@ -1,4 +1,4 @@
-//! # kiln-input (Phase 6: keyboard, mouse, actions; Phase 8: recording)
+//! # kiln-input (Phase 6: keyboard, mouse, actions)
 //!
 //! Pure data. This crate does not know winit exists: `kiln-platform`
 //! translates OS events into the types here. That split lets input be
@@ -12,12 +12,15 @@
 //!   tick, the cursor, mouse motion and the wheel.
 //! - Actions ([`Action`], [`Axis`], [`ActionMap`], [`ActionState`]): game
 //!   code asks "is `JUMP` down?" and a table of bindings says which keys and
-//!   buttons mean `JUMP`. Evaluated once per tick into bits.
+//!   buttons mean `JUMP`. Evaluated once per tick into bits. An
+//!   `ActionMap` saves to bytes and reads back, for replays (Phase 8).
+//!
+//! Recording input is `kiln-replay`'s job (Phase 8): `KeySet` and
+//! `ButtonSet` give their raw bits for it, and key numbers never change.
 //!
 //! ## Still to come
 //! - Gamepads (D48: a later phase). `InputState` must leave room for their
 //!   buttons and sticks.
-//! - Phase 8: `InputRecording`, one `InputState` per tick, replayable.
 //!
 //! ## Performance rules for this crate
 //! - Everything per tick is `Copy` and small: `InputState` is 80 bytes,

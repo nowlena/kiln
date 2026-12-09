@@ -63,6 +63,7 @@ cargo bench -p kiln-render                      # draws + Phase 5 loads (CPU, GP
 cargo bench -p kiln-input                       # action bindings, input state
 cargo bench -p kiln-runtime                     # the loop's own cost per frame
 cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a GPU), number writer, debug draw
+cargo bench -p kiln-replay                      # recording a tick, reading back, StateHasher, replay files
 KILN_WINDOW_TEST=1 cargo wtest -p kiln-platform --test window   # D46's cases in a real window (opens one)
 cargo win -p sandbox --profile fast             # everyday run: the window on Windows, on the RTX
 cargo win -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
@@ -74,8 +75,10 @@ cargo run -p sandbox --profile fast             # in WSL2 (WSLg, Vulkan on llvmp
 
 Every game (`Config::with_env`) reads `KILN_FRAMES=n` (close after n
 frames; at 144 Hz, 900 frames is only 6 s), `KILN_UNCAPPED=1` (no vsync)
-`KILN_MAX_FPS=n` and `KILN_OVERLAY=0|1` (overlay hidden or shown at
-start); the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
+`KILN_MAX_FPS=n`, `KILN_OVERLAY=0|1` (overlay hidden or shown at
+start), `KILN_SEED=n` (the seed `Game::reset` gets) and
+`KILN_REPLAY=path` (play a `.replay` file from the start; on Windows give
+a Windows path: `$(wslpath -w file)`); the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
 the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
 watcher; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
 variable holding several `A=1 B=2` with `env ${=v}`, not `env $v`.
@@ -109,7 +112,7 @@ only while the user is at the machine.
 - `docs/ROADMAP.md`: the phases, which are done, and **the game kiln is
   heading for** (a 3D action RPG with decay, slow and drain effects;
   each phase's research checks it stays possible)
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D63)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D65)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -122,8 +125,9 @@ build D33–D36), Phase 5 2D, text, 3D lines, shader reload, GPU timing
 (research D37–D41, build D42–D43), **Phase 6 the game loop: `Game`,
 fixed ticks, input and actions, `Camera`, the failure policy** (research
 D44–D48, build D49–D50), **Phase 7 `kiln-debug`: the overlay, debug draw,
-F12 export** (research D51–D54, build D55–D56). ROADMAP.md is the source
-of truth.
+F12 export** (research D51–D54, build D55–D56), **Phase 8 determinism:
+record, replay, pause, step** (research D57–D63, build D64–D65).
+ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -303,42 +307,42 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   `read_pixels` → PNG (Read shows it). Not kept in the repo.
 - Not yet checked by hand at the machine: F1/F2/F12 in the window.
 
-**Phase 8 research decided** (D57–D63; numbers in DECISIONS):
-- D57: the runtime **records every tick from tick 0** (input + state
-  hash; ~5 MB an hour, <0.01 µs a tick), buffer in `Scope::Dev`. New
-  required **`Game::reset(&mut self, seed)`**: back to the first-tick
-  state; called before tick 0 and before each replay. Seed from
-  `Config::seed` / `KILN_SEED` (else the clock). F5 saves
-  `kiln-*.replay` on the export thread; F6 replays in session;
-  `KILN_REPLAY=path` plays a file at startup; at the end the player takes
-  over. Capture/quit requests are ignored while replaying.
-- D58: a tick record = its `InputState` + `WindowState` as a mask byte
-  plus the fields that changed / are non-zero (3–11 ns, 1–13 B a tick).
-  Actions are recomputed from the action map saved in the file.
-- D59: **`StateHasher`**: 512-byte block buffer → **XXH3-64**
-  (`xxhash-rust`, BSL-1.0, no deps), golden-tested; `-0.0`→`+0.0` and one
-  NaN (`x + 0.0`, branch-free). Provided `Game::hash_state(&self, h)`
-  (empty by default: replay warns). Every tick, 64-bit. 64 KB as slices
-  1.7 µs; field by field ~0.5 ns a field.
-- D60: file = `KILNRPLY`, layout version (refuse unknown), header length,
-  header (game, build id, kiln version, tick rate, seed, ticks, action
-  map), inputs, u64 hashes, XXH3 checksum. A build-id mismatch only warns.
-- D61: the crowd sim hashed identically on Linux/Windows, SSE2/AVX2/
-  AVX-512, debug/release; with std trig they differ from tick 1.
-  **`f32::min/max` of ±0 differ between debug and release** (the hasher
-  ignores the sign of zero). No driver sets FTZ/DAZ; check once a frame
-  (2.4 ns). Ban `Instant::now`/`SystemTime::now` in clippy (engine timing
-  sites allow per item). `render` must not change simulation state.
-- D62: F9 pause (render goes on, alpha frozen, presses dropped while
-  paused), F10 one tick; F5/F6/F9/F10 join `DebugKeys`.
-- D63: co-op note: lockstep (PoE offers it) fits crowds and needs exactly
-  this phase; rollback is too costly for crowds; client-server is the
-  usual ARPG choice. Nothing ruled out.
+**Phase 8, as decided and built** (D57–D65; details in DECISIONS):
+- New crate **`kiln-replay`**: `StateHasher` (512-byte buffer → XXH3-64
+  via `xxhash-rust`; `-0.0`→`+0.0`, one NaN; golden-tested), `TickInput`
+  (`InputState` + `TickWindow`) encoded as a mask byte + changed fields,
+  `Recording` (+ `ReplayCursor`), the `.replay` file (magic, layout
+  version, header, inputs, hashes, checksum).
+- **`Game::reset(&mut self, seed)` is required**: back to the state before
+  tick 0. `Game::hash_state(&self, &mut StateHasher)` is provided (hashes
+  nothing: replays then say "not checked"). `Runner::new` calls `reset`.
+- The runtime **records every tick from tick 0** (4–8 ns, 1–14 B a tick;
+  buffers grow in `Scope::Dev`). F5 saves (export thread,
+  `Overlay::write_file`), F6 replays in session / stops, F9 pauses (alpha
+  frozen, presses dropped), F10 steps. `Runner::play`, `last_replay`
+  (`ReplayReport`). Replays ignore the game's quit/capture requests, use
+  the recording's action map (kept afterwards), refuse another tick rate,
+  warn on another `Config::build_id`.
+- `UpdateCtx::tick` counts from the last reset; `UpdateCtx::replaying`.
+- **Clippy bans `Instant::now` / `SystemTime::now`**: engine timing,
+  benchmarks and tests mark each site with `#[allow(..., reason)]`.
+- `kiln_math::denormals_work()`, checked once a frame (D61).
+- **`f32::min/max` of ±0 differ between debug and release** (D61): the
+  hasher ignores the sign of zero.
+- **The cross-OS test** `games/sandbox/tests/replay.rs` replays
+  `tests/data/flight.replay` (recorded on Windows) and re-records the
+  script. **Any change to the sandbox's simulation breaks it: re-record
+  on Windows** (the file's docs give the commands; the ignored test
+  `record_the_flight` writes it to the Windows temp folder).
+- Benchmarks that `black_box` every value keep a hasher in memory and
+  read 2–3× slow; `black_box` the input once.
+- Not yet checked by hand at the machine: F5/F6/F9/F10 in the window and
+  the status line's look (unit tests drive them through the real
+  `Runner`; `KILN_REPLAY` was run in the window: every tick matched).
+- D63 (co-op): lockstep fits crowds and needs exactly this phase.
 
-**Next session: Phase 8 build** from D57–D63, then D64+ for as-built and
-measurements. The cross-OS replay test needs a recording in the repo
-(make it on Windows with scripted input or by hand) and CI checks it on
-both OSes.
+**Next session: Phase 9 research** (ROADMAP Phase 9: `kiln-jobs` and the
+frame arena). Research and benchmark first, record D66+, then build.
 
 **Small known issue:** `cargo doc` without `--all-features` fails with
 `-D warnings` on an intra-doc link to `backtraces` in

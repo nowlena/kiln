@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 fn bench(name: &str, ops: usize, mut f: impl FnMut()) {
     let mut best = f64::MAX;
     for _ in 0..25 {
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         f();
         best = best.min(t.elapsed().as_secs_f64());
@@ -30,6 +31,9 @@ struct Idle(u64);
 
 impl Game for Idle {
     fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+    fn reset(&mut self, _seed: u64) {
+        self.0 = 0;
+    }
     fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
         self.0 += u64::from(ctx.actions.is_down(Action(0)));
         self.0 += u64::from(ctx.input.is_down(Key::W));

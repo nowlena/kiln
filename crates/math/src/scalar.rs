@@ -89,6 +89,25 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// Whether this thread's floats handle denormals (numbers smaller than
+/// `f32::MIN_POSITIVE`) the IEEE 754 way.
+///
+/// Some libraries (audio plugins, DLLs injected by overlays) switch on the
+/// CPU's flush-to-zero or denormals-are-zero modes for speed. Those change
+/// float results, so a replay would play out differently (D61). The
+/// runtime calls this once a frame (2.4 ns) and says so if it ever turns
+/// false. kiln never switches those modes on.
+#[inline(never)]
+#[must_use]
+pub fn denormals_work() -> bool {
+    use core::hint::black_box;
+    // A result too small to be normal (flush-to-zero makes it 0) and a
+    // denormal input (denormals-are-zero reads it as 0).
+    let half = black_box(f32::MIN_POSITIVE) * black_box(0.5);
+    let tiny = black_box(f32::from_bits(1)) + black_box(0.0);
+    half != 0.0 && tiny != 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +143,11 @@ mod tests {
             x += 0.003_1;
         }
         assert!(worst <= 2.0, "worst error {worst} ulp");
+    }
+
+    #[test]
+    fn denormals_work_here() {
+        assert!(denormals_work());
     }
 
     #[test]

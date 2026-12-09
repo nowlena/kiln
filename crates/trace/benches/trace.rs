@@ -8,6 +8,7 @@ use std::time::Instant;
 fn bench(name: &str, ops: usize, mut f: impl FnMut()) {
     let mut best = f64::MAX;
     for _ in 0..15 {
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         f();
         best = best.min(t.elapsed().as_secs_f64());
@@ -55,6 +56,7 @@ fn main() {
             zone!("work");
             black_box(i);
         }
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         kiln_trace::end_frame();
         best = best.min(t.elapsed().as_secs_f64());
@@ -102,6 +104,7 @@ fn main() {
     let mut best = f64::MAX;
     for _ in 0..5 {
         out.clear();
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         kiln_trace::write_perfetto(&mut out).unwrap();
         best = best.min(t.elapsed().as_secs_f64());

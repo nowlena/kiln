@@ -1,0 +1,25 @@
+[package]
+name = "kiln-replay"
+description = "Deterministic replays: per-tick input records, the state hash, the replay file."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiln-math.workspace = true
+kiln-input.workspace = true
+kiln-alloc.workspace = true
+# XXH3-64 for the state hash and the file checksum (D59): pure Rust, no
+# dependencies, BSL-1.0, output fixed by the XXH3 specification.
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+# `cargo bench -p kiln-replay`: recording, reading back, hashing, files.
+[[bench]]
+name = "replay"
+harness = false

@@ -76,6 +76,21 @@ impl ButtonSet {
         self.0 == 0
     }
 
+    /// The set as bits: bit `n` is button number `n` (for recordings).
+    #[inline]
+    #[must_use]
+    pub const fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    /// The set from [`to_bits`](ButtonSet::to_bits)'s bits. Bits that name
+    /// no button are dropped.
+    #[inline]
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> ButtonSet {
+        ButtonSet(bits & 0b1_1111)
+    }
+
     /// The buttons in either set.
     #[inline]
     #[must_use]

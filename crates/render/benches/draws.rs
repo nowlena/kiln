@@ -262,6 +262,7 @@ fn measure(name: &str, mut frame: impl FnMut(), mut wait: impl FnMut()) {
     let mut allocs = 0;
     for i in 0..WARM_UP + FRAMES {
         let a = kiln_alloc::stats();
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         frame();
         let us = t.elapsed().as_secs_f64() * 1e6;
@@ -430,10 +431,12 @@ fn phase5(gpu: &Gpu, target: &Offscreen) {
         let (mut fill_us, mut draw_us, mut gpu_us, mut allocs) =
             (Vec::new(), Vec::new(), Vec::new(), 0);
         for i in 0..WARM_UP + FRAMES {
+            #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
             let t = Instant::now();
             fill(&mut canvas, scene);
             let filled = t.elapsed().as_secs_f64() * 1e6;
             let a = kiln_alloc::stats();
+            #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
             let t = Instant::now();
             let mut frame = FrameEncoder::new(gpu, Some(&mut timer));
             {
@@ -471,10 +474,12 @@ fn phase5(gpu: &Gpu, target: &Offscreen) {
     let (mut fill_us, mut draw_us, mut gpu_us, mut allocs) =
         (Vec::new(), Vec::new(), Vec::new(), 0);
     for i in 0..WARM_UP + FRAMES {
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         fill3(&mut lines);
         let filled = t.elapsed().as_secs_f64() * 1e6;
         let a = kiln_alloc::stats();
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         let mut frame = FrameEncoder::new(gpu, Some(&mut timer));
         {

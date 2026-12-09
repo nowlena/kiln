@@ -46,6 +46,7 @@ struct Script {
 }
 
 impl Script {
+    #[allow(clippy::disallowed_methods, reason = "a test times itself")]
     fn next(&mut self, f: &Frame<'_>, step: Step) {
         let line = format!("frame {}: {:?} -> {step:?}", f.index, self.step);
         eprintln!("  {line}");
@@ -165,6 +166,7 @@ impl FrameHandler for Script {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "a test times itself")]
 fn main() {
     if std::env::var_os("KILN_WINDOW_TEST").is_none() {
         println!("window: skipped (opens a window; set KILN_WINDOW_TEST=1 to run it)");

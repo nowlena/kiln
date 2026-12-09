@@ -13,6 +13,7 @@ kiln-input.workspace = true
 kiln-render.workspace = true
 kiln-platform.workspace = true
 kiln-debug.workspace = true
+kiln-replay.workspace = true
 
 [lints]
 workspace = true

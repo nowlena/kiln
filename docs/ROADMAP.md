@@ -13,7 +13,8 @@ library over Vulkan, DirectX 12 and Metal. Phases 1–3 built the foundations
 the GPU, Phase 5 added 2D drawing, text, 3D lines and live shader
 reloading, and Phase 6 the game loop: fixed ticks, keyboard and mouse,
 and recovery from a lost GPU; Phase 7 the in-game overlay and debug
-drawing. The phases after it build the renderer and the tools on top.
+drawing; Phase 8 recording, replays checked tick by tick, pause and
+step. The phases after it build the renderer and the tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
@@ -41,8 +42,8 @@ keeps this possible. What it means for the engine:
 - **Monsters that find you:** pathfinding around walls (Phase 13b).
 - **Feedback on screen:** floating numbers, health bars over monsters, a
   skill tree (Phase 18).
-- **Co-op, maybe:** not decided. Phase 8 records whether its determinism
-  would also serve lockstep networking.
+- **Co-op, maybe:** not decided. Phase 8's determinism would serve
+  lockstep networking, which suits crowds (D63).
 
 **How it's built (since Phase 1):** Claude writes the code and you direct:
 you decide what to build, try what each phase produces, and steer. **Every
@@ -73,7 +74,7 @@ edit-to-run time checked against its budget (D28).
 | 5 | `kiln-render` 2D | Batched quads, lines, text; shaders that hot-reload; a wireframe cube. **Done** |
 | 6 | `kiln-input` + `kiln-runtime` | The game loop, keyboard and mouse, a fly-through camera. **Done** |
 | 7 | `kiln-debug` | The in-game overlay, debug drawing, F12 trace export. **Done** |
-| 8 | Determinism | Record, replay, single-step, identical on every OS |
+| 8 | Determinism | Record, replay, single-step, identical on every OS. **Done** |
 | 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing |
 | 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances |
 | 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded |
@@ -481,40 +482,57 @@ and D55–D56 (the build and its measurements).
 
 ---
 
-## Phase 8: determinism: record, replay, step
+## Phase 8: determinism: record, replay, step (done)
 
 Any bug you can record, you can replay exactly, as often as you like, on
-any machine.
+any machine. Research and evidence: `docs/DECISIONS.md`, D57–D63
+(research) and D64–D65 (the build and its measurements).
 
-**Engine idea:** the same starting state, seed and inputs per tick give
-exactly the same simulation. So recording the inputs records the whole
-game. kiln's maths is bit-identical across platforms (D6, D30), so a replay
-recorded on Windows must pass on Linux.
+**Engine ideas:**
+- **Same start, same inputs, same game.** With a seed and each tick's
+  input recorded, the whole game is recorded. kiln's maths is
+  bit-identical on every platform (D6, D30), so a replay recorded on
+  Windows plays the same on Linux.
+- **A state hash per tick** (a fingerprint of the game's state): a
+  replay compares its own with the recorded ones, and the first that
+  differs names the tick where something went wrong.
+- **A flight recorder.** Recording costs nanoseconds, so it always
+  runs; when a bug happens, it is already recorded.
 
-**Research first:** the replay file format and its versioning; which state
-hash (speed against collision odds); what to do about game code that reads
-the wall clock or iterates in an unstable order. Note, for later, what
-co-op networking would need on top (lockstep or rollback against
-client-server; see the target game above). No networking is built here.
+**Built:**
+- **`kiln-replay`** (D57–D60, D64): `StateHasher` (XXH3-64 through a
+  block buffer; `-0.0` and NaN made canonical), tick records (a mask
+  byte plus the fields that changed), `Recording` and its file (magic,
+  layout version, header with the seed and the action bindings, inputs,
+  hashes, checksum).
+- **`Game::reset(seed)`** and **`Game::hash_state(&mut StateHasher)`**.
+  The runtime records every tick from tick 0. **F5** saves
+  `kiln-YYYYMMDD-HHMMSS.replay` on a background thread; **F6** replays in
+  the window (again to stop); `KILN_REPLAY=path` plays a file at
+  startup; `KILN_SEED=n` sets the seed. At a replay's end the player
+  takes over.
+- **F9** pauses the ticks (drawing goes on, the picture holds between
+  the same two ticks); **F10** runs one tick. A status line shows
+  `PAUSED`, `REPLAY tick / total`, `DIVERGED at tick n`.
+- **Guards** (D61): clippy bans `Instant::now` and `SystemTime::now`
+  (the engine's timing code is marked); the runtime checks every frame
+  that no library has made the CPU flush denormals.
+- **The cross-OS test:** a scripted flight recorded on Windows is
+  checked tick by tick on Linux and Windows in CI.
+- **Sandbox:** `reset` and `hash_state`; F5/F6/F9/F10 on its help panel.
 
-**Steps:**
-1. F5 records `InputState` per tick into a preallocated buffer, saved with
-   the seed. F6 replays it.
-2. F9 pauses the simulation (rendering continues); F10 steps one tick.
-3. A state hash per tick, recorded and compared on replay: the first
-   mismatch names the tick that diverged.
-4. A test replays a recorded session twice and compares hashes. CI runs it
-   on Linux and Windows against the same recorded hashes.
-5. As new deterministic functions are needed (`atan2`, `acos`, `exp`, ...)
-   add them to `kiln-math` per D30.
+**Measured (D65):**
+- Recording 4–8 ns a tick, 1–14 bytes; an hour is 2–5 MB with hashes.
+- Hashing 64 KB of state: 1.5 µs as slices, 7.2 µs field by field.
+- The loop's cost grew by ~45 ns a tick (84–151 ns a frame).
+- The flight replays bit-identically on Linux and Windows; a 0.0001 m/s
+  change in the sandbox's speed is caught at tick 83.
+- kiln 0 allocations per frame; edit-to-run 0.38–0.49 s (budgets 2 s
+  and 5 s).
 
-**Done when:** a session recorded on one OS replays bit-identically on the
-other, and CI proves it on every push.
-
-**Research done** (D57–D63): record from tick 0 and restart with
-`Game::reset(seed)`; changed-field tick records; XXH3 state hashes every
-tick; a versioned binary file; the determinism rules and their guards;
-pause and step; a note on co-op networking. Build next.
+**For co-op later** (D63): lockstep networking needs exactly this; it
+suits crowds of monsters (Path of Exile offers it). Rollback is too
+costly with crowds.
 
 ---
 
@@ -541,7 +559,10 @@ retrofitted.
   parallel-for over slices.
 - Whether the arena needs `unsafe` (it does, inside `kiln-alloc`, the crate
   where `unsafe` is allowed) and how its API stays safe.
-- Deterministic results regardless of which thread runs which job.
+- Deterministic results regardless of which thread runs which job:
+  results combined by job index, never by which finished first (D61).
+  The sandbox's replay test must still pass with work on the pool. Each
+  worker checks `denormals_work()` too (D61).
 - Compare against `rayon` as a baseline, the way D21 compared against ash.
 
 **Steps:**
@@ -674,7 +695,10 @@ it is decided once, by measurement, before the first game.
   run on its own thread.
 - Scene files and save games: the same serialization, versioned, baked
   like any other asset.
-- Deterministic iteration order (Phase 8).
+- Deterministic iteration order, and a `hash_state` that hashes every
+  component array as slices (Phase 8, D59, D61). Save and load give
+  replays snapshots, so a long session replays from the nearest one
+  (D57).
 
 **Steps:**
 1. The entity store and queries chosen above.

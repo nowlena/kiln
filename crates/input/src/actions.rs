@@ -77,6 +77,22 @@ impl Control {
     }
 }
 
+fn write_control(out: &mut Vec<u8>, c: Control) {
+    match c {
+        Control::Key(k) => out.extend_from_slice(&[0, k as u8]),
+        Control::Mouse(b) => out.extend_from_slice(&[1, b as u8]),
+    }
+}
+
+fn read_control(kind: u8, index: u8) -> Option<Control> {
+    let i = usize::from(index);
+    match kind {
+        0 => Key::ALL.get(i).map(|&k| Control::Key(k)),
+        1 => MouseButton::ALL.get(i).map(|&b| Control::Mouse(b)),
+        _ => None,
+    }
+}
+
 /// A set of actions: one bit each, 8 bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActionSet(u64);
@@ -231,6 +247,73 @@ impl ActionMap {
         })
     }
 
+    /// Appends the bindings to `out` as bytes, in order: a `u32` count
+    /// (little-endian), then per binding a tag (0 a button, 1 an axis) and
+    /// its controls and action. Controls are two bytes: 0 and a [`Key`]
+    /// number, or 1 and a [`MouseButton`] number. Replays save the map this
+    /// way (D58, D60), so they don't depend on the player's bindings.
+    pub fn write_to(&self, out: &mut Vec<u8>) {
+        let n = u32::try_from(self.bindings.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&n.to_le_bytes());
+        for b in self.bindings.iter().take(n as usize) {
+            match *b {
+                Binding::Button { control, action } => {
+                    out.push(0);
+                    write_control(out, control);
+                    out.push(action.0);
+                }
+                Binding::Axis {
+                    negative,
+                    positive,
+                    axis,
+                } => {
+                    out.push(1);
+                    write_control(out, negative);
+                    write_control(out, positive);
+                    out.push(axis.0);
+                }
+            }
+        }
+    }
+
+    /// Reads bindings written by [`write_to`](ActionMap::write_to) from
+    /// the start of `bytes`, and moves `bytes` past them. `None` if they
+    /// are cut off or name a key, button, action or axis that doesn't
+    /// exist.
+    #[must_use]
+    pub fn read_from(bytes: &mut &[u8]) -> Option<ActionMap> {
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let (head, rest) = bytes.split_at_checked(n)?;
+            *bytes = rest;
+            Some(head)
+        };
+        let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let mut map = ActionMap::new();
+        for _ in 0..count {
+            match take(1)?[0] {
+                0 => {
+                    let b = take(3)?;
+                    let control = read_control(b[0], b[1])?;
+                    if usize::from(b[2]) >= MAX_ACTIONS {
+                        return None;
+                    }
+                    map.bind(Action(b[2]), control);
+                }
+                1 => {
+                    let b = take(5)?;
+                    let (negative, positive) =
+                        (read_control(b[0], b[1])?, read_control(b[2], b[3])?);
+                    if usize::from(b[4]) >= MAX_AXES {
+                        return None;
+                    }
+                    map.bind_axis(Axis(b[4]), negative, positive);
+                }
+                _ => return None,
+            }
+        }
+        Some(map)
+    }
+
     /// Works out this tick's actions from `input` into `state`. `state`
     /// keeps last tick's, which it needs to tell a press from a hold: call
     /// this once per tick, on the same `state`.
@@ -349,6 +432,26 @@ mod tests {
             .bind_axis(MOVE_X, Key::Left, Key::Right)
             .bind_axis(MOVE_Y, Key::S, Key::W);
         m
+    }
+
+    #[test]
+    fn a_map_round_trips_through_bytes() {
+        let m = map();
+        let mut bytes = Vec::new();
+        m.write_to(&mut bytes);
+        bytes.push(0xAA); // whatever follows is left alone
+        let mut rest = &bytes[..];
+        assert_eq!(ActionMap::read_from(&mut rest), Some(m));
+        assert_eq!(rest, &[0xAA]);
+        // Cut off anywhere: refused, never a panic.
+        for n in 0..bytes.len() - 1 {
+            assert_eq!(ActionMap::read_from(&mut &bytes[..n]), None, "{n} bytes");
+        }
+        // A key number that doesn't exist.
+        let mut bad = Vec::new();
+        ActionMap::new().bind(JUMP, Key::A).write_to(&mut bad);
+        bad[6] = 250;
+        assert_eq!(ActionMap::read_from(&mut &bad[..]), None);
     }
 
     #[test]

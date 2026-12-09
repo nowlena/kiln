@@ -50,7 +50,7 @@ pub use color::{Color, LinearRgba, linear_to_srgb8, srgb8_to_linear};
 pub use mat4::Mat4;
 pub use quat::Quat;
 pub use rng::{Rng, hash64};
-pub use scalar::{cos, lerp, sin, sin_cos, tan};
+pub use scalar::{cos, denormals_work, lerp, sin, sin_cos, tan};
 pub use vec2::Vec2;
 pub use vec3::Vec3;
 pub use vec4::Vec4;

@@ -493,6 +493,10 @@ fn wheel_notches(delta: MouseScrollDelta) -> Vec2 {
 }
 
 impl App<'_> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "frame timing, not the simulation"
+    )]
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlatformError> {
         let attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
@@ -600,6 +604,10 @@ impl App<'_> {
 
     /// One frame, in the order the crate docs give.
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "frame timing, not the simulation"
+        )]
         let start = Instant::now();
         let dt = self.last_frame.map_or(Duration::ZERO, |t| start - t);
         self.last_frame = Some(start);
@@ -716,6 +724,10 @@ impl App<'_> {
             event_loop.exit();
         } else if self.paused {
             // `about_to_wait` runs the retry, so it needs no redraw.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "frame timing, not the simulation"
+            )]
             let start = self.last_frame.unwrap_or_else(Instant::now);
             event_loop.set_control_flow(ControlFlow::WaitUntil(start + PAUSED_RETRY));
         } else {

@@ -8,6 +8,7 @@ use kiln_trace::{CounterView, ZoneView, counter, zone};
 use std::time::Duration;
 
 fn spin(d: Duration) {
+    #[allow(clippy::disallowed_methods, reason = "a test times itself")]
     let t = std::time::Instant::now();
     while t.elapsed() < d {
         std::hint::spin_loop();

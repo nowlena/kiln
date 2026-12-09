@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 fn bench(name: &str, ops: usize, mut f: impl FnMut()) {
     let mut best = f64::MAX;
     for _ in 0..25 {
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         f();
         best = best.min(t.elapsed().as_secs_f64());
@@ -148,6 +149,7 @@ fn main() {
         kiln_debug::end_tick();
         kiln_trace::end_frame();
 
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         overlay.record(&FrameInfo {
             dt: Duration::from_micros(6_944),
@@ -163,6 +165,7 @@ fn main() {
         let mut encoder = FrameEncoder::new(&gpu, Some(&mut timer));
         last_encoder = Some(encoder.id());
         overlay.set_camera(&view, &proj);
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         overlay.draw(&mut encoder, target.target(), 1.0);
         draw.push(t.elapsed().as_secs_f64());

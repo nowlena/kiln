@@ -11,7 +11,8 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
-| 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); record and replay (Phase 8) | math | none |
+| 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
+| 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49) | math, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` (Phase 9) | Worker threads, `scope`, parallel-for | trace | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
@@ -19,7 +20,7 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
 | 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
-| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys (D44, D45, D51) | everything above | none |
+| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step (D44, D45, D51, D57, D62) | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
@@ -35,7 +36,8 @@ discipline:
 - `kiln-platform` does not know how to draw. It owns the window and the
   frame loop's order, and asks `kiln-render` to acquire and present.
 - `kiln-input` does not know winit exists, so input can be recorded,
-  replayed and tested with no window.
+  replayed and tested with no window. `kiln-replay` doesn't know windows
+  exist either: it records its own copy of the window state a tick sees.
 - Only `kiln-platform` touches OS or windowing crates.
 - The renderer is the GPU (docs/DECISIONS.md D21). Game, debug and runtime
   code submit drawing as **commands** (meshes, lines, rects, text) and never
@@ -48,14 +50,20 @@ platform   (screen buffer already acquired at the end of the last frame, D25)
 platform   OS events ─────────────► this frame's InputState; a resize is only noted
 platform   GPU lost? drop surface + GPU, open them again, game.setup_gpu()   (D46)
 platform   resize noted? reconfigure the surface once                          (D46)
-runtime    take F1/F2/F12 out of the input (DebugKeys); toggle, freeze, export (D52, D54)
+runtime    take the debug keys out of the input (DebugKeys): F1/F2/F12 toggle, freeze,
+               export (D52, D54); F5 save the recording, F6 replay, F9 pause (D57, D62)
+runtime    check denormals still work (a library may flush them, D61)
 runtime    fold the frame's input into the ticks' input
 runtime    clock.advance(frame time) → 0 to 8 ticks (60 a second, exact)      (D45)
+               (paused: 0, or 1 on F10; alpha holds still)                     (D62)
 runtime    each tick:                              zone "update"
+               the tick's input: the player's, or the replay's next            (D57)
                debug::begin_tick (last tick's shapes cleared)                  (D53)
                actions.evaluate(input)               (bindings → bits, D47)
                game.update(&mut ctx)                 (fixed step; may queue debug shapes)
-               record input (Phase 8), clear pressed/released/motion
+               game.hash_state(hasher)               zone "hash_state"        (D59)
+               recording.push(input, window, hash); replaying: compare hashes
+               clear pressed/released/motion
 debug      overlay.record: last frame's times, allocs, draws  zone "debug::record"
 runtime    FrameEncoder: one per frame, made by the runtime    (D42, D51)
 runtime    game.render(&mut ctx), with alpha       zone "render" (skipped while minimized)
@@ -75,7 +83,9 @@ platform   push alloc counts as counters; trace.end_frame()   (AllocCounters)
 
 Simulation (`update`) and drawing (`render`) are separate. The simulation
 runs at a fixed 60 ticks per second whatever the frame rate. That keeps
-physics stable and makes replays exact.
+physics stable and makes replays exact: a tick sees only its input and
+window state (both recorded), and `render` never changes simulation
+state (D61).
 
 ## Who owns what
 
@@ -91,6 +101,7 @@ engine design more than anything else, so it is decided up front:
 | InputState | `platform` fills one per frame; `runtime` folds it into the ticks' | `&` during update (since the last tick) and render (since the last frame) |
 | Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread`; the overlay draws them |
 | Frame encoder, GPU timer, overlay | `runtime` | the encoder lent through `RenderCtx` during render (D51) |
+| The recording, a replay, the seed | `runtime` (a `Recording` of every tick since the last reset, D57) | `&mut StateHasher` during `hash_state`; the seed during `reset` |
 | The game's own state | the game (`impl Game`) | nothing |
 | Tracer | thread-local global | `zone!()` from anywhere |
 | Allocation counts | global allocator | `kiln_alloc::stats()`, `scoped_stats()`; wgpu and winit calls run inside `kiln_alloc::enter(Scope::...)` (D34) |
@@ -145,6 +156,7 @@ table also tells you what a change costs:
 |---|---|
 | `games/sandbox` | just the sandbox, then relinks |
 | `kiln-debug` | debug, runtime, kiln, sandbox |
+| `kiln-replay` | replay, runtime, kiln, sandbox |
 | `kiln-math` | almost everything (nearly every crate uses math) |
 
 That is why the bottom layers should be small and settle early, while the

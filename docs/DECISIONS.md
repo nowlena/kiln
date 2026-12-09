@@ -3248,3 +3248,154 @@ natural first thing to try with this engine.
 Factorio's wiki, "Desynchronization":
 <https://wiki.factorio.com/Desynchronization>; Path of Exile wiki,
 "Networking mode": <https://poewiki.net/wiki/Desync>.
+
+---
+
+## D64. Phase 8 as built
+
+*2026-12-08.* Carries out D57–D62.
+
+**`kiln-replay`** (new, layer 2; depends on math, input, alloc and
+`xxhash-rust`):
+- `StateHasher`: a 512-byte buffer feeding XXH3-64. `write_u8/u16/u32/
+  i32/u64/i64/usize/bool/f32`, `write_vec2/vec3/vec4/quat/mat4`, and the
+  bulk `write_f32s`, `write_u32s`, `write_bytes`. Floats go through
+  `x + 0.0`, then one NaN. The hash is XXH3-64 of the bytes written, so
+  how values are split into calls never matters (a property test checks
+  it against one-shot XXH3, 200 seeds). Two golden values pin the
+  output. Two speed-ups found while building: `finish` hashes in one
+  call when everything still fits in the buffer (no copy of XXH3's
+  600-byte streaming state), and `flush` is kept out of line.
+- `TickInput` = `InputState` + `TickWindow` (the runtime's
+  `WindowState`, copied, so the crate needn't know about windows).
+  Encoded as D58's mask byte plus changed fields, at most 90 bytes;
+  floats compared and written by their bits, so `-0.0` and NaN
+  round-trip exactly. A property test runs 200 seeds × 300 random ticks,
+  awkward floats included, and checks every cut-off record reads as
+  `None`.
+- `Recording`: `push`, `ticks`, `hashes`, `restart`, `write`, `read`;
+  `ReplayCursor` reads ticks back without borrowing the recording
+  between ticks. `read` checks the magic, the layout, the checksum, then
+  decodes every tick before accepting the file. Every damaged byte
+  sampled reads as `Damaged`, never a panic.
+
+**`kiln-input`:** `KeySet::to_bits/from_bits`, `ButtonSet::to_bits/
+from_bits` (unknown bits dropped), `ActionMap::write_to/read_from`.
+
+**`kiln-math`:** `denormals_work()` (D61).
+
+**`kiln-debug`:** the export thread also writes plain files
+(`Overlay::write_file`, used by F5); `Overlay::set_status` draws a line
+at the top middle even with the panels hidden; `Overlay::show_message`;
+`Overlay::export_dir`.
+
+**`kiln-runtime`:**
+- `Game::reset(&mut self, seed)` (required) and `Game::hash_state(&self,
+  &mut StateHasher)` (provided, hashes nothing). `Runner::new` calls
+  `reset` before tick 0.
+- `Config::name`, `build_id`, `seed` (`KILN_SEED`), `replay`
+  (`KILN_REPLAY`). `UpdateCtx::tick` now counts from the last reset;
+  `UpdateCtx::replaying` says the tick is a replay's.
+- `DebugKeys` gains `save_replay` (F5), `replay` (F6, again to stop),
+  `pause` (F9), `step` (F10).
+- `Runner::play(recording)`, `replay_progress`, `last_replay` (a
+  `ReplayReport`: ticks, recorded, diverged, checked, finished),
+  `recording`, `seed`, `paused`, `set_paused`. A replay uses the
+  recording's action bindings, and keeps them after it ends, so a new
+  recording made after it still replays. A recording from another tick
+  rate is refused; another build only warns.
+- `FixedClock::step(n)` counts F10's tick without real time passing.
+- The clock ban (D61) is in `clippy.toml`. 27 engine, benchmark and test
+  sites read the clock, each with `#[allow(...)]` and a reason.
+
+**Sandbox:** `reset` puts the camera, its clock and the swarm's settings
+back (`show_triangles` sets the swarm for every reset too); `hash_state`
+hashes both cameras, both times, the swarm's count and visibility; the
+help panel lists F5/F6/F9/F10; `Config::name` and `build_id` are set.
+
+**Tests added:** kiln-replay 13 (round trips, golden hashes,
+canonicalization, damage, buffer growth); kiln-input 2; kiln-runtime 8
+(the replay reproduces every tick at other frame times and the player
+takes over; a divergence planted at tick 37 is reported at 37 and the
+replay plays on; a game that hashes nothing is "not checked"; a replay
+ignores quit and capture; another tick rate is refused; pause and step;
+F5 writes a file that reads back as the recording; F6 starts and stops a
+replay); the sandbox's `replay` test (below).
+
+**The cross-OS test** (`games/sandbox/tests/replay.rs`):
+`data/flight.replay` (997 ticks, 12 KB) is a scripted 1,200-frame flight:
+W, then a click to capture the mouse and Shift, 500 frames of mouse-look,
+T and `=` twice, turning and sinking, Escape to free the mouse, strafing
+and climbing, `-`. Frame times cycle through 60, 144, 30, 250 and 120 Hz.
+It was recorded on Windows (`cargo wtest ... record_the_flight`). The
+test replays it twice at steady 60 Hz frames and checks every hash; a
+second test records the script afresh on the running OS and checks it
+records the same 997 hashes. CI runs both on Linux and Windows.
+
+---
+
+## D65. Phase 8 measurements
+
+*2026-12-08.* Linux benchmarks; Windows by `cargo win` / `cargo wtest`.
+
+**Recording and hashing** (`cargo bench -p kiln-replay`; an hour of each
+input stream, 216,000 ticks):
+
+| | Idle | Walk + mouse-look | ARPG |
+|---|---|---|---|
+| `Recording::push`, per tick | 4.1 ns | 5.7 ns | 7.9 ns |
+| Bytes per tick (input) | 1.00 | 8.31 | 13.58 |
+| An hour, with hashes | 1.9 MB | 3.5 MB | 4.7 MB |
+| Reading a tick back | 9.1 ns | 9.1 ns | 9.3 ns |
+
+| File (an hour of mouse-look, 3.5 MB) | Time |
+|---|---|
+| `Recording::write` into memory | 0.12 ms |
+| `Recording::read` (checksum, then every tick decoded) | 2.1 ms |
+
+| `StateHasher` | Time |
+|---|---|
+| 64 KB as 16 `f32` slices | 1.45–1.50 µs |
+| 64 KB as 16,000 `write_f32` calls | 7.2 µs |
+| 1 MB as one slice | 22.7–23.5 µs |
+| The sandbox's state (a few dozen bytes) | 30 ns |
+
+All as D58 and D59 measured them in scratch. The first field-by-field
+benchmark read 14–25 µs because it `black_box`ed every value, which kept
+the hasher in memory; with the state as structs it matches the scratch
+7.5 µs.
+
+**The loop** (`cargo bench -p kiln-runtime`, an idle game that hashes
+nothing): `Runner::frame` 84 ns at 144 Hz, 114 ns at 60 Hz (one tick),
+151 ns at 30 Hz (two). Before Phase 8: 49 / 68 / 101 ns. Switching off
+one piece at a time: recording a tick ~15 ns (its buffers keep growing
+over the benchmark's 250,000 ticks), the empty hash ~8 ns, the status
+line ~5 ns, the rest copying the tick's input. About 45 ns a tick in
+all: 0.0003% of a 60 Hz frame.
+
+**Determinism:**
+- The flight recorded on Windows replays bit-identically on Linux, and
+  on Windows, twice each, from a different frame rate than it was
+  recorded at. Recording the script afresh on Linux gives the same 997
+  hashes as on Windows.
+- **The test can fail:** changing the sandbox's fast speed from 24.0 to
+  24.0001 m/s makes both tests fail at **tick 83**, the first tick flown
+  with Shift held.
+- In the window on Windows (RTX, Vulkan), `KILN_REPLAY` played the
+  flight to its end: "every tick matched the recording".
+
+**Allocations:** kiln **0** per frame in `zero_alloc` (llvmpipe; RTX on
+Windows, all features) and in the window (20,000 uncapped frames). The
+recording's buffers reserve 1.5 MB at startup.
+
+**Edit-to-run** (D28; touch and rebuild, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.40 s | 0.38 s | 0.42 s | 0.40 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.46 s | 0.45 s | 0.48 s | 0.46 s | 5 s |
+| Engine (`crates/replay/src/recording.rs`) | 0.48 s | 0.47 s | 0.49 s | 0.48 s | 5 s |
+
+**Not checked by hand at the machine yet:** F5, F6, F9 and F10 in the
+window (the unit tests drive each through the real `Runner`), and the
+status line's look.

@@ -18,6 +18,7 @@ const RUNS: usize = 15;
 fn best(ops: usize, mut f: impl FnMut()) -> f64 {
     let mut best = f64::MAX;
     for _ in 0..RUNS {
+        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         f();
         best = best.min(t.elapsed().as_secs_f64());
@@ -53,6 +54,7 @@ fn pairs_8_threads<A: GlobalAlloc + Sync>(a: &A, n: usize) -> f64 {
             let hs: Vec<_> = (0..8)
                 .map(|_| {
                     s.spawn(|| {
+                        #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
                         let t = Instant::now();
                         pairs(a, n);
                         t.elapsed().as_secs_f64()

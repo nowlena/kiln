@@ -7,28 +7,43 @@
 //! A game implements [`Game`] and makes one call:
 //!
 //! ```no_run
-//! use kiln::{Config, Game, RenderCtx, UpdateCtx};
+//! use kiln::{Config, Game, RenderCtx, StateHasher, UpdateCtx};
+//! use kiln::input::Key;
 //! use kiln::render::{Gpu, TargetFormat};
 //!
-//! struct MyGame;
+//! struct MyGame {
+//!     x: f32,
+//! }
 //!
 //! impl Game for MyGame {
 //!     fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
-//!     fn update(&mut self, _ctx: &mut UpdateCtx<'_>) {}
+//!     fn reset(&mut self, _seed: u64) {
+//!         self.x = 0.0; // the state before tick 0
+//!     }
+//!     fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+//!         if ctx.input.is_down(Key::D) {
+//!             self.x += 2.0 * ctx.dt;
+//!         }
+//!     }
+//!     fn hash_state(&self, h: &mut StateHasher) {
+//!         h.write_f32(self.x); // so replays can check every tick
+//!     }
 //!     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
 //!         let _pass = ctx.pass(Some(kiln::math::LinearRgba::BLACK), "scene");
 //!     }
 //! }
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     kiln::run(Config::default().with_env(), &mut MyGame)?;
+//!     kiln::run(Config::default().with_env(), &mut MyGame { x: 0.0 })?;
 //!     Ok(())
 //! }
 //! ```
 //!
 //! F1 shows the debug overlay (frame times, a flame chart, allocations),
 //! F12 writes a Perfetto trace, and `kiln::debug::line(..)` and friends
-//! draw shapes from anywhere in the game's code.
+//! draw shapes from anywhere in the game's code. Every tick is recorded:
+//! F5 saves a replay, F6 plays it back and checks each tick's state hash,
+//! F9 pauses, F10 steps one tick.
 //!
 //! ## Features
 //! - `trace` (on): profiling zones and counters.
@@ -44,11 +59,12 @@ pub use kiln_input as input;
 pub use kiln_math as math;
 pub use kiln_platform as platform;
 pub use kiln_render as render;
+pub use kiln_replay as replay;
 pub use kiln_runtime as runtime;
 pub use kiln_trace as trace;
 
 pub use kiln_platform::PlatformError;
-pub use kiln_runtime::{Config, DebugKeys, Game, RenderCtx, RunInfo, UpdateCtx};
+pub use kiln_runtime::{Config, DebugKeys, Game, RenderCtx, RunInfo, StateHasher, UpdateCtx};
 
 /// Opens the window and runs `game` until it quits, the window closes or
 /// [`Config::max_frames`] is reached: the one call a game makes. Must be

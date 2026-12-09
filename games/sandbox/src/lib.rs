@@ -8,7 +8,9 @@
 //!   Escape again quits; the arrow keys turn too;
 //! - T shows Phase 4's swarm of 2D triangles (`=`/`-`: twice as many, half);
 //! - F1 hides the engine's debug overlay (Phase 7), F2 freezes its flame
-//!   chart, F12 writes a Perfetto trace.
+//!   chart, F12 writes a Perfetto trace;
+//! - F5 saves a replay of everything since the start, F6 plays it back
+//!   (and checks every tick), F9 pauses, F10 steps one tick (Phase 8).
 //!
 //! Each tick (60 a second, whatever the frame rate) moves the camera and
 //! does Phase 3's fake game work on two threads: the main thread sorts
@@ -18,6 +20,11 @@
 //! worker's own marker. Each frame draws the world between the last two
 //! ticks (interpolation, D45) and a small help panel; the engine's overlay
 //! draws the frame graph, the numbers and the flame chart.
+//!
+//! The simulation (the camera, the clock, the swarm's settings) starts
+//! over in [`Game::reset`] and is hashed every tick in
+//! [`Game::hash_state`], so a replay can check it (D57, D59). The worker's
+//! sum and the sorted numbers are fake work that changes nothing.
 //!
 //! Everything is allocated in [`Sandbox::new`] and
 //! [`Game::setup_gpu`]; ticks and frames only reuse it, so once warmed up a
@@ -33,7 +40,7 @@ use kiln::render::{
     TriangleRenderer,
 };
 use kiln::trace::{self, counter, zone};
-use kiln::{Config, Game, RenderCtx, UpdateCtx};
+use kiln::{Config, Game, RenderCtx, StateHasher, UpdateCtx};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -110,6 +117,8 @@ pub fn config() -> Config {
     let mut c = Config {
         actions: bindings(),
         overlay: true,
+        name: "sandbox".into(),
+        build_id: env!("CARGO_PKG_VERSION").into(),
         ..Config::default()
     };
     c.window.title = "kiln sandbox: WASD fly, click to look, Esc to free the mouse or quit".into();
@@ -160,6 +169,8 @@ pub struct Sandbox {
     /// How many to draw, and whether to.
     count: usize,
     show_triangles: bool,
+    /// Whether the swarm is shown at tick 0 ([`Sandbox::show_triangles`]).
+    start_with_triangles: bool,
     /// The cubes, floor and axes, rebuilt every frame.
     lines: Lines3d,
     /// The help panel, rebuilt every frame.
@@ -249,8 +260,7 @@ impl Sandbox {
         // in the first tick.
         let _ = results.recv_timeout(std::time::Duration::from_millis(1));
 
-        // Start south of the grid, a little up, looking at it.
-        let camera = Camera::new(Vec3::new(0.0, 3.0, 28.0), 0.0, -0.08);
+        let camera = start_camera();
         Sandbox {
             camera,
             prev_camera: camera,
@@ -267,6 +277,7 @@ impl Sandbox {
             triangles: Vec::with_capacity(MAX_TRIANGLES),
             count: START_TRIANGLES,
             show_triangles: false,
+            start_with_triangles: false,
             lines: Lines3d::with_capacity(MAX_LINES),
             canvas: Canvas::with_capacity(4096),
             text: String::with_capacity(1024),
@@ -285,9 +296,10 @@ impl Sandbox {
         self.count
     }
 
-    /// Shows or hides the triangle swarm (T).
+    /// Shows or hides the triangle swarm (T), now and at every reset.
     pub fn show_triangles(&mut self, show: bool) {
         self.show_triangles = show;
+        self.start_with_triangles = show;
     }
 
     /// The camera after the latest tick.
@@ -455,7 +467,7 @@ impl Sandbox {
         let cam = self.camera;
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 7: the overlay)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 8: replays)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -480,7 +492,8 @@ impl Sandbox {
         let _ = write!(
             t,
             "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles\n\
-             F1 overlay  F2 freeze flame chart  F12 write trace\n{}",
+             F1 overlay  F2 freeze flame chart  F12 write trace\n\
+             F5 save replay  F6 replay it  F9 pause  F10 step\n{}",
             if ctx.window.mouse_captured {
                 "mouse looks around   Esc: free the mouse"
             } else {
@@ -545,6 +558,11 @@ impl Sandbox {
     }
 }
 
+/// South of the grid, a little up, looking at it.
+fn start_camera() -> Camera {
+    Camera::new(Vec3::new(0.0, 3.0, 28.0), 0.0, -0.08)
+}
+
 impl Game for Sandbox {
     fn setup_gpu(&mut self, gpu: &Gpu, format: TargetFormat) {
         self.gpu_setups += 1;
@@ -553,6 +571,16 @@ impl Game for Sandbox {
             lines: LineRenderer::new(gpu, format, MAX_LINES),
             canvas: CanvasRenderer::new(gpu, format, 4096),
         });
+    }
+
+    /// Back to the start. Nothing here is random, so the seed is unused.
+    fn reset(&mut self, _seed: u64) {
+        self.camera = start_camera();
+        self.prev_camera = self.camera;
+        self.time = 0.0;
+        self.prev_time = 0.0;
+        self.count = START_TRIANGLES;
+        self.show_triangles = self.start_with_triangles;
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
@@ -583,6 +611,17 @@ impl Game for Sandbox {
         self.time += ctx.dt;
         self.fake_work(ctx.tick);
         self.debug_shapes();
+    }
+
+    /// Everything the ticks change.
+    fn hash_state(&self, h: &mut StateHasher) {
+        for c in [&self.camera, &self.prev_camera] {
+            h.write_vec3(c.position);
+            h.write_f32s(&[c.yaw, c.pitch, c.fov_y, c.near]);
+        }
+        h.write_f32s(&[self.time, self.prev_time]);
+        h.write_usize(self.count);
+        h.write_bool(self.show_triangles);
     }
 
     fn render(&mut self, ctx: &mut RenderCtx<'_>) {

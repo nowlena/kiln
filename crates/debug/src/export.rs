@@ -1,7 +1,8 @@
 //! F12: export the trace without a hitch (D54). The frame's thread copies
 //! the trace under its lock (about a millisecond); a background thread
 //! encodes it (up to 110 ms) and writes the file (up to 320 ms into a WSL
-//! folder from Windows).
+//! folder from Windows). The same thread writes other developer files,
+//! such as F5's replays (D57).
 
 use kiln_alloc::Scope;
 use kiln_trace::TraceSnapshot;
@@ -14,17 +15,31 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub(crate) struct Outcome {
     /// The file written, or why it couldn't be.
     pub result: Result<PathBuf, String>,
-    /// Zones in the file.
-    pub zones: usize,
+    /// Zones in the file; `None` for a file that isn't a trace.
+    pub zones: Option<usize>,
+    /// Bytes written.
+    pub bytes: usize,
     /// Time to encode and to write, in ms.
     pub encode_ms: f64,
     pub write_ms: f64,
 }
 
 /// One export for the thread: what to write, and where.
-struct Job {
-    snapshot: TraceSnapshot,
-    path: PathBuf,
+enum Job {
+    /// A trace, to encode first.
+    Trace {
+        snapshot: TraceSnapshot,
+        path: PathBuf,
+    },
+    /// Bytes ready to write.
+    File { bytes: Vec<u8>, path: PathBuf },
+}
+
+/// What the thread hands back: the job's memory, to reuse, and how it
+/// went.
+enum Done {
+    Trace(TraceSnapshot, Outcome),
+    File(Outcome),
 }
 
 /// Runs one export at a time on a thread started with it. A thread made
@@ -35,7 +50,7 @@ struct Job {
 pub(crate) struct Exporter {
     /// `None` if the thread couldn't be started.
     jobs: Option<SyncSender<Job>>,
-    done: Receiver<(TraceSnapshot, Outcome)>,
+    done: Receiver<Done>,
     /// The last export's snapshot, reused by the next (copying into memory
     /// that is already there is quicker, D54).
     spare: Option<TraceSnapshot>,
@@ -52,22 +67,25 @@ impl Exporter {
             .name("trace export".into())
             .spawn(move || {
                 let _dev = kiln_alloc::enter(Scope::Dev);
-                for Job { snapshot, path } in job_rx {
-                    let t = Instant::now();
-                    let mut bytes = Vec::new();
-                    snapshot.encode_perfetto(&mut bytes);
-                    let encode_ms = t.elapsed().as_secs_f64() * 1e3;
-                    let t = Instant::now();
-                    let result = std::fs::write(&path, &bytes)
-                        .map(|()| std::path::absolute(&path).unwrap_or(path))
-                        .map_err(|e| e.to_string());
-                    let outcome = Outcome {
-                        zones: snapshot.zones(),
-                        result,
-                        encode_ms,
-                        write_ms: t.elapsed().as_secs_f64() * 1e3,
+                for job in job_rx {
+                    let done = match job {
+                        Job::Trace { snapshot, path } => {
+                            #[allow(
+                                clippy::disallowed_methods,
+                                reason = "timing a file export, not the simulation"
+                            )]
+                            let t = Instant::now();
+                            let mut bytes = Vec::new();
+                            snapshot.encode_perfetto(&mut bytes);
+                            let encode_ms = t.elapsed().as_secs_f64() * 1e3;
+                            let mut outcome = write(&path, &bytes);
+                            outcome.zones = Some(snapshot.zones());
+                            outcome.encode_ms = encode_ms;
+                            Done::Trace(snapshot, outcome)
+                        }
+                        Job::File { bytes, path } => Done::File(write(&path, &bytes)),
                     };
-                    if done_tx.send((snapshot, outcome)).is_err() {
+                    if done_tx.send(done).is_err() {
                         break;
                     }
                 }
@@ -101,8 +119,24 @@ impl Exporter {
         let _dev = kiln_alloc::enter(Scope::Dev);
         let mut snapshot = self.spare.take().unwrap_or_default();
         kiln_trace::snapshot_into(&mut snapshot);
-        let path = dir.join(file_name(SystemTime::now()));
-        self.busy = jobs.try_send(Job { snapshot, path }).is_ok();
+        let path = dir.join(file_name(now(), "pftrace"));
+        self.busy = jobs.try_send(Job::Trace { snapshot, path }).is_ok();
+        self.busy
+    }
+
+    /// Hands `bytes` to the thread to write into
+    /// `dir/kiln-YYYYMMDD-HHMMSS.<extension>`. Returns `false`, doing
+    /// nothing, if an export is already running or there is no thread.
+    pub fn write_file(&mut self, dir: &Path, extension: &str, bytes: Vec<u8>) -> bool {
+        let Some(jobs) = &self.jobs else {
+            return false;
+        };
+        if self.busy {
+            return false;
+        }
+        let _dev = kiln_alloc::enter(Scope::Dev);
+        let path = dir.join(file_name(now(), extension));
+        self.busy = jobs.try_send(Job::File { bytes, path }).is_ok();
         self.busy
     }
 
@@ -112,16 +146,18 @@ impl Exporter {
             return None;
         }
         let outcome = match self.done.try_recv() {
-            Ok((snapshot, outcome)) => {
+            Ok(Done::Trace(snapshot, outcome)) => {
                 self.spare = Some(snapshot);
                 outcome
             }
+            Ok(Done::File(outcome)) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
                 self.jobs = None;
                 Outcome {
                     result: Err("the export thread stopped".into()),
-                    zones: 0,
+                    zones: None,
+                    bytes: 0,
                     encode_ms: 0.0,
                     write_ms: 0.0,
                 }
@@ -132,13 +168,38 @@ impl Exporter {
     }
 }
 
-/// `kiln-YYYYMMDD-HHMMSS.pftrace` for `now` (UTC).
-fn file_name(now: SystemTime) -> PathBuf {
+/// Writes `bytes` to `path`, timed.
+fn write(path: &Path, bytes: &[u8]) -> Outcome {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "timing a file export, not the simulation"
+    )]
+    let t = Instant::now();
+    let result = std::fs::write(path, bytes)
+        .map(|()| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
+        .map_err(|e| e.to_string());
+    Outcome {
+        result,
+        zones: None,
+        bytes: bytes.len(),
+        encode_ms: 0.0,
+        write_ms: t.elapsed().as_secs_f64() * 1e3,
+    }
+}
+
+/// The wall clock, for file names only: never the simulation's (D61).
+#[allow(clippy::disallowed_methods, reason = "a file name, not the simulation")]
+fn now() -> SystemTime {
+    SystemTime::now()
+}
+
+/// `kiln-YYYYMMDD-HHMMSS.<extension>` for `now` (UTC).
+fn file_name(now: SystemTime, extension: &str) -> PathBuf {
     let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (y, m, d) = civil_from_days(secs / 86_400);
     let s = secs % 86_400;
     PathBuf::from(format!(
-        "kiln-{y:04}{m:02}{d:02}-{:02}{:02}{:02}.pftrace",
+        "kiln-{y:04}{m:02}{d:02}-{:02}{:02}{:02}.{extension}",
         s / 3600,
         s / 60 % 60,
         s % 60
@@ -173,6 +234,13 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_days(20_795), (2026, 12, 8));
         let t = UNIX_EPOCH + Duration::from_secs(20_795 * 86_400 + 13 * 3600 + 4 * 60 + 5);
-        assert_eq!(file_name(t), PathBuf::from("kiln-20261208-130405.pftrace"));
+        assert_eq!(
+            file_name(t, "pftrace"),
+            PathBuf::from("kiln-20261208-130405.pftrace")
+        );
+        assert_eq!(
+            file_name(t, "replay"),
+            PathBuf::from("kiln-20261208-130405.replay")
+        );
     }
 }

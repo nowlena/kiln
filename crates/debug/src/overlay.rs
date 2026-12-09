@@ -56,6 +56,8 @@ const GPU: Color = Color::rgb(255, 120, 220);
 const GOOD: Color = Color::rgb(90, 200, 110);
 const SLOW: Color = Color::rgb(230, 190, 60);
 const BAD: Color = Color::rgb(235, 70, 60);
+/// The status line ("PAUSED", "REPLAY ...").
+const STATUS: Color = Color::rgb(255, 210, 90);
 /// Flame-chart colours, picked by a hash of the zone's name.
 const PALETTE: [Color; 10] = [
     Color::rgb(78, 121, 167),
@@ -182,6 +184,7 @@ pub struct Overlay {
     last_export: Option<PathBuf>,
     message: String,
     message_age: f32,
+    status: String,
 
     camera: Option<(Mat4, Mat4)>,
     live: Canvas,
@@ -241,6 +244,7 @@ impl Overlay {
             last_export: None,
             message: String::with_capacity(512),
             message_age: 0.0,
+            status: String::with_capacity(128),
             camera: None,
             live: Canvas::with_capacity(CANVAS_CAPACITY),
             panel: Canvas::with_capacity(4096),
@@ -311,6 +315,50 @@ impl Overlay {
         started
     }
 
+    /// Writes `bytes` to `kiln-YYYYMMDD-HHMMSS.<extension>` in the export
+    /// folder on the export thread, as [`export_trace`](Overlay::export_trace)
+    /// does a trace: F5's replays (D57). Returns `false`, doing nothing,
+    /// while an export is still running. The panel says when it is written.
+    pub fn write_file(&mut self, extension: &str, bytes: Vec<u8>) -> bool {
+        let started = self.exporter.write_file(&self.export_dir, extension, bytes);
+        if started {
+            let _dev = kiln_alloc::enter(Scope::Dev);
+            self.message.clear();
+            let _ = write!(self.message, "writing the .{extension} file...");
+            self.message_age = 0.0;
+            self.panel_dirty = true;
+        }
+        started
+    }
+
+    /// Shows `text` on the panel for a few seconds (and prints it), as
+    /// export messages are shown.
+    pub fn show_message(&mut self, text: &str) {
+        let _dev = kiln_alloc::enter(Scope::Dev);
+        self.message.clear();
+        self.message.push_str(text);
+        self.message_age = 0.0;
+        self.panel_dirty = true;
+        eprintln!("kiln: {text}");
+    }
+
+    /// Sets the status line, drawn at the top middle of the window even
+    /// when the panels are hidden: "PAUSED", "REPLAY 120 / 600" (D62).
+    /// Empty: no line. Copies only when it changed; doesn't allocate for
+    /// lines up to 128 bytes.
+    pub fn set_status(&mut self, text: &str) {
+        if self.status != text {
+            self.status.clear();
+            self.status.push_str(text);
+        }
+    }
+
+    /// The status line.
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
     /// Whether an export is running.
     #[must_use]
     pub fn exporting(&self) -> bool {
@@ -320,6 +368,12 @@ impl Overlay {
     /// Where [`export_trace`](Overlay::export_trace) writes its files.
     pub fn set_export_dir(&mut self, dir: impl Into<PathBuf>) {
         self.export_dir = dir.into();
+    }
+
+    /// Where exports and F5's replays are written.
+    #[must_use]
+    pub fn export_dir(&self) -> &Path {
+        &self.export_dir
     }
 
     /// The file the last finished export wrote, if it succeeded.
@@ -470,6 +524,20 @@ impl Overlay {
                 layout_texts(live, s, view_proj.as_ref(), size, scale);
             }
         });
+        if !self.status.is_empty() {
+            #[allow(clippy::cast_precision_loss, reason = "window sizes")]
+            let mid = size.0 as f32 * 0.5;
+            let s = 2 * scale;
+            let text = Canvas::text_size(&self.status, s);
+            let pad = 4.0 * sf;
+            let at = Vec2::new((mid - text.x * 0.5).round(), (8.0 * sf).round());
+            self.live.rect(
+                at - Vec2::splat(pad),
+                text + Vec2::splat(2.0 * pad),
+                PANEL_BG,
+            );
+            self.live.text(at, s, STATUS, &self.status);
+        }
         if self.visible {
             let graph = self.build_graph(size, sf, scale);
             self.build_gizmo(
@@ -490,7 +558,7 @@ impl Overlay {
             }
         }
         if let Some(r) = self.renderers.as_mut()
-            && (self.visible || any_shapes)
+            && (self.visible || any_shapes || !self.status.is_empty())
         {
             let mut pass = encoder.pass(target, None, "debug overlay");
             draw::with_main(|tick, frame| {
@@ -526,18 +594,26 @@ impl Overlay {
             match &o.result {
                 Ok(path) => {
                     self.last_export = Some(path.clone());
-                    let _ = write!(
-                        self.message,
-                        "wrote {} ({} zones; encoded in {:.0} ms, written in {:.0} ms)",
-                        path.display(),
-                        o.zones,
-                        o.encode_ms,
-                        o.write_ms
-                    );
+                    let _ = match o.zones {
+                        Some(zones) => write!(
+                            self.message,
+                            "wrote {} ({zones} zones; encoded in {:.0} ms, written in {:.0} ms)",
+                            path.display(),
+                            o.encode_ms,
+                            o.write_ms
+                        ),
+                        None => write!(
+                            self.message,
+                            "wrote {} ({} KB in {:.0} ms)",
+                            path.display(),
+                            o.bytes.div_ceil(1024),
+                            o.write_ms
+                        ),
+                    };
                     eprintln!("kiln: {}", self.message);
                 }
                 Err(e) => {
-                    let _ = write!(self.message, "the trace export failed: {e}");
+                    let _ = write!(self.message, "writing the file failed: {e}");
                     eprintln!("kiln: {}", self.message);
                 }
             }

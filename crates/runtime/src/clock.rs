@@ -58,6 +58,12 @@ impl FixedClock {
         u32::try_from(run).unwrap_or(self.max_ticks)
     }
 
+    /// Counts `n` ticks run without real time passing: F10's single step
+    /// while paused (D62). The leftover time, and so `alpha`, stays.
+    pub fn step(&mut self, n: u32) {
+        self.ticks += u64::from(n);
+    }
+
     /// How far real time has got into the next tick, from 0 (just at the
     /// last tick) up to, not including, 1. Draw moving things at
     /// `previous.lerp(current, alpha)` (D45).

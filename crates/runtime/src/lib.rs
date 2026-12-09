@@ -18,12 +18,20 @@
 //!   `kiln_debug::Overlay` and the frame's `GpuTimer`, takes F1 / F2 / F12
 //!   ([`DebugKeys`]) out of the game's input, and draws the overlay after
 //!   the game in the same frame encoder.
+//! - Replays (Phase 8, D57–D62): the runtime records every tick from tick
+//!   0 (its input and the game's state hash), and can play a recording
+//!   back, checking each tick's hash. F5 saves the recording, F6 replays
+//!   it, F9 pauses the ticks, F10 steps one.
 //!
 //! ## One frame
 //! ```text
 //! take the debug keys out of the frame's input; fold it into the ticks'
-//! clock.advance(frame time)  → n ticks (0 to 8)
-//! n times:  actions.evaluate → game.update(ctx) → input.end_tick()   zone "update"
+//! clock.advance(frame time)  → n ticks (0 to 8; 0 or 1 while paused)
+//! n times:                                                           zone "update"
+//!     the tick's input: the player's, or the replay's next
+//!     actions.evaluate → game.update(ctx) → game.hash_state(hasher)
+//!     recording.push(input, hash); while replaying, compare the hash
+//!     input.end_tick()
 //! overlay.record(the previous frame's times, allocations, draws)
 //! if there is a target:                                              zone "render"
 //!     FrameEncoder::new(gpu, timer)    one encoder for the frame (D51)
@@ -45,9 +53,14 @@
 //! structs for one call. No `Rc<RefCell<_>>`, no globals except the tracer
 //! and the allocator.
 //!
-//! ## Still to come
-//! - Phase 8: F-key debug controls (record, replay, pause, step) and input
-//!   recording, taken from the game's input like [`DebugKeys`].
+//! ## Determinism (D61)
+//! A tick sees only its [`UpdateCtx`]: input and window state, both
+//! recorded, plus the fixed `dt` and the tick number. The same seed and
+//! the same input per tick then give the same simulation on every
+//! machine, if the game keeps to the rules: kiln's maths (clippy bans the
+//! platform's), no clock (clippy bans `Instant::now`), no hash-map order,
+//! no pointer addresses, threads combined in a fixed order, and `render`
+//! never changing simulation state. Replays check it every tick.
 
 mod clock;
 
@@ -61,7 +74,11 @@ use kiln_platform::{Frame, FrameHandler, PlatformError, WindowConfig, WindowStat
 use kiln_render::{
     DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, Target, TargetFormat,
 };
+pub use kiln_replay::StateHasher;
+use kiln_replay::{Header, Recording, ReplayCursor, TickInput, TickWindow};
 use kiln_trace::{counter, zone};
+use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// A game, as the engine sees it. The engine owns the loop and calls these;
@@ -79,6 +96,9 @@ use std::time::Duration;
 ///
 /// impl Game for Counter {
 ///     fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+///     fn reset(&mut self, _seed: u64) {
+///         self.ticks = 0;
+///     }
 ///     fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
 ///         self.ticks += 1;
 ///         if self.ticks == 600 {
@@ -100,14 +120,35 @@ pub trait Game {
     /// and rebuilt (D46): replace everything made from an older [`Gpu`].
     fn setup_gpu(&mut self, gpu: &Gpu, format: TargetFormat);
 
+    /// Puts the simulation back to its state before tick 0, deriving every
+    /// random sequence from `seed` (e.g. `Rng::stream(seed, id)`). Called
+    /// before the first tick, and again before each replay (D57). GPU
+    /// objects and loaded data can stay; everything the ticks change must
+    /// start over, or a replay will play out differently (which its hashes
+    /// will show).
+    fn reset(&mut self, seed: u64);
+
     /// One simulation tick of exactly [`UpdateCtx::dt`] seconds. Runs 60
     /// times a second whatever the frame rate (0, 1 or several times a
     /// frame), so the same input gives the same result on every machine.
+    /// Read only what `ctx` gives: never the clock (D61).
     fn update(&mut self, ctx: &mut UpdateCtx<'_>);
+
+    /// Hashes the simulation state the ticks change, after each tick, so a
+    /// replay can name the first tick that played out differently (D59).
+    /// Write every value that matters; slices of floats are the fastest
+    /// (`h.write_f32s`). The default hashes nothing, and a replay then
+    /// says it can't check.
+    fn hash_state(&self, h: &mut StateHasher) {
+        let _ = h;
+    }
 
     /// Draws one frame into [`RenderCtx::target`], blending the last two
     /// ticks by [`RenderCtx::alpha`], in passes opened with
     /// [`RenderCtx::pass`]. Not called while minimized.
+    ///
+    /// Runs a different number of times per tick on each machine, so it
+    /// must not change simulation state: only what is drawn (D61).
     fn render(&mut self, ctx: &mut RenderCtx<'_>);
 }
 
@@ -134,6 +175,17 @@ pub struct Config {
     /// The frame time the overlay's graph colours against. `None` (the
     /// default): one display refresh with vsync, otherwise 1/60 s (D52).
     pub frame_budget: Option<Duration>,
+    /// The game's name, saved in its replays.
+    pub name: String,
+    /// The game's build, saved in its replays: its version, ideally with
+    /// its commit. A replay recorded by another build plays with a
+    /// warning (D60).
+    pub build_id: String,
+    /// The seed [`Game::reset`] gets before tick 0. `None` (the default):
+    /// a different one each run, from the clock.
+    pub seed: Option<u64>,
+    /// A replay file to play from the start (`KILN_REPLAY`).
+    pub replay: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -147,12 +199,16 @@ impl Default for Config {
             overlay: false,
             debug_keys: DebugKeys::default(),
             frame_budget: None,
+            name: "kiln game".into(),
+            build_id: String::new(),
+            seed: None,
+            replay: None,
         }
     }
 }
 
 /// The keys the runtime takes out of the game's input for its debug tools
-/// (D52). `None` turns one off. Phase 8 adds its keys here.
+/// (D52, D62). `None` turns one off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DebugKeys {
     /// Shows or hides the overlay's panels. F1.
@@ -161,6 +217,15 @@ pub struct DebugKeys {
     pub freeze: Option<Key>,
     /// Writes a Perfetto trace of the last few seconds. F12.
     pub export: Option<Key>,
+    /// Saves everything recorded since tick 0 to a `.replay` file. F5.
+    pub save_replay: Option<Key>,
+    /// Replays the recording from tick 0 in the window, or stops a replay.
+    /// F6.
+    pub replay: Option<Key>,
+    /// Pauses or resumes the ticks (drawing goes on). F9.
+    pub pause: Option<Key>,
+    /// Runs one tick while paused. F10.
+    pub step: Option<Key>,
 }
 
 impl Default for DebugKeys {
@@ -169,18 +234,38 @@ impl Default for DebugKeys {
             overlay: Some(Key::F1),
             freeze: Some(Key::F2),
             export: Some(Key::F12),
+            save_replay: Some(Key::F5),
+            replay: Some(Key::F6),
+            pause: Some(Key::F9),
+            step: Some(Key::F10),
         }
     }
 }
 
+/// Which of the debug keys went down this frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pressed {
+    overlay: bool,
+    freeze: bool,
+    export: bool,
+    save_replay: bool,
+    replay: bool,
+    pause: bool,
+    step: bool,
+}
+
 impl DebugKeys {
-    /// The overlay's help line, e.g. "F1 hide  F2 freeze  F12 export trace".
+    /// The overlay's help line, e.g. "F1 hide  F2 freeze  F12 trace ...".
     fn help(self) -> String {
         let mut s = String::new();
         for (key, what) in [
             (self.overlay, "hide"),
             (self.freeze, "freeze"),
-            (self.export, "export trace"),
+            (self.export, "trace"),
+            (self.save_replay, "save replay"),
+            (self.replay, "replay"),
+            (self.pause, "pause"),
+            (self.step, "step"),
         ] {
             if let Some(k) = key {
                 if !s.is_empty() {
@@ -194,9 +279,8 @@ impl DebugKeys {
         s
     }
 
-    /// Removes the keys from `input`; returns which were pressed:
-    /// (overlay, freeze, export).
-    fn take(self, input: &mut InputState) -> (bool, bool, bool) {
+    /// Removes the keys from `input`; returns which were pressed.
+    fn take(self, input: &mut InputState) -> Pressed {
         let mut take = |key: Option<Key>| {
             key.is_some_and(|k| {
                 let pressed = input.was_pressed(k);
@@ -204,7 +288,15 @@ impl DebugKeys {
                 pressed
             })
         };
-        (take(self.overlay), take(self.freeze), take(self.export))
+        Pressed {
+            overlay: take(self.overlay),
+            freeze: take(self.freeze),
+            export: take(self.export),
+            save_replay: take(self.save_replay),
+            replay: take(self.replay),
+            pause: take(self.pause),
+            step: take(self.step),
+        }
     }
 }
 
@@ -214,7 +306,9 @@ impl Config {
     /// - `KILN_UNCAPPED=1`: no vsync, as many frames as the GPU can draw;
     /// - `KILN_MAX_FPS=n`: at most `n` frames a second;
     /// - `KILN_OVERLAY=1` (or `0`): show the debug overlay from the start
-    ///   (or not).
+    ///   (or not);
+    /// - `KILN_SEED=n`: the seed [`Game::reset`] gets;
+    /// - `KILN_REPLAY=path`: play a replay file from the start.
     #[must_use]
     pub fn with_env(mut self) -> Config {
         let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
@@ -231,6 +325,12 @@ impl Config {
         }
         if let Some(v) = std::env::var_os("KILN_OVERLAY") {
             self.overlay = v != "0";
+        }
+        if let Some(n) = number("KILN_SEED") {
+            self.seed = Some(n);
+        }
+        if let Some(p) = std::env::var_os("KILN_REPLAY") {
+            self.replay = Some(p.into());
         }
         self
     }
@@ -255,10 +355,15 @@ pub struct UpdateCtx<'a> {
     pub actions: &'a ActionState,
     /// The tick's length in seconds: always `1 / ticks_per_second`.
     pub dt: f32,
-    /// Ticks run before this one, from 0.
+    /// Ticks run before this one since [`Game::reset`], from 0.
     pub tick: u64,
-    /// The window: size, focus, minimized, mouse capture.
+    /// The window: size, focus, minimized, mouse capture. Recorded, like
+    /// the input (D58).
     pub window: WindowState,
+    /// The tick is a replay's: its input comes from a recording, and the
+    /// runtime ignores [`quit`](UpdateCtx::quit) and
+    /// [`capture_mouse`](UpdateCtx::capture_mouse) (D57).
+    pub replaying: bool,
     requests: &'a mut Requests,
 }
 
@@ -366,6 +471,79 @@ pub struct Runner<'g> {
     /// The previous frame's encoder id and draws, for the overlay.
     last_encoder: Option<u64>,
     last_draws: DrawCounts,
+    /// The seed the game was last reset with.
+    seed: u64,
+    /// Ticks since the last reset: [`UpdateCtx::tick`].
+    sim_tick: u64,
+    hasher: StateHasher,
+    /// Every tick since the last reset (D57).
+    recording: Recording,
+    replay: Option<Replay>,
+    last_replay: Option<ReplayReport>,
+    paused: bool,
+    /// The build id replays are checked against.
+    build_id: String,
+    /// The game has hashed nothing so far (said once per replay).
+    hashes_nothing: bool,
+    denormals_warned: bool,
+    /// The overlay's status line, rebuilt each frame.
+    status: String,
+}
+
+/// A replay in progress.
+#[derive(Debug)]
+struct Replay {
+    source: Recording,
+    cursor: ReplayCursor,
+    diverged: Option<u64>,
+}
+
+/// How a replay went: [`Runner::last_replay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayReport {
+    /// Ticks the replay ran.
+    pub ticks: u64,
+    /// Ticks the recording held.
+    pub recorded: u64,
+    /// The first tick whose state hash differed from the recording's.
+    pub diverged: Option<u64>,
+    /// The game hashed its state, so divergence could be seen.
+    pub checked: bool,
+    /// It ran to the recording's end (not stopped by F6).
+    pub finished: bool,
+}
+
+/// What a tick sees of the window, for its record.
+fn tick_window(w: &WindowState) -> TickWindow {
+    TickWindow {
+        size: w.size,
+        scale_factor: w.scale_factor,
+        focused: w.focused,
+        minimized: w.minimized,
+        mouse_captured: w.mouse_captured,
+    }
+}
+
+/// A recorded window, as the tick sees it.
+fn window_state(w: &TickWindow) -> WindowState {
+    WindowState {
+        size: w.size,
+        scale_factor: w.scale_factor,
+        focused: w.focused,
+        minimized: w.minimized,
+        mouse_captured: w.mouse_captured,
+    }
+}
+
+/// A seed that differs each run, for games that don't set one (the
+/// runtime may read the clock; the simulation may not, D61).
+#[allow(clippy::disallowed_methods, reason = "the seed, not the simulation")]
+fn clock_seed() -> u64 {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    #[allow(clippy::cast_possible_truncation, reason = "any bits will do")]
+    kiln_math::hash64(ns as u64 ^ u64::from(std::process::id()))
 }
 
 impl std::fmt::Debug for Runner<'_> {
@@ -385,7 +563,17 @@ impl<'g> Runner<'g> {
     /// If `config` asks for 0 ticks a second or 0 ticks per frame.
     #[must_use]
     pub fn new(config: &Config, game: &'g mut dyn Game) -> Runner<'g> {
-        Runner::reserve(Runner {
+        let seed = config.seed.unwrap_or_else(clock_seed);
+        let header = Header {
+            game: config.name.clone(),
+            build_id: config.build_id.clone(),
+            kiln_version: env!("CARGO_PKG_VERSION").into(),
+            ticks_per_second: config.ticks_per_second,
+            seed,
+            actions: config.actions.clone(),
+        };
+        game.reset(seed);
+        let mut runner = Runner::reserve(Runner {
             game,
             clock: FixedClock::new(config.ticks_per_second, config.max_ticks_per_frame),
             input: InputState::default(),
@@ -403,7 +591,247 @@ impl<'g> Runner<'g> {
             timer: None,
             last_encoder: None,
             last_draws: DrawCounts::default(),
-        })
+            seed,
+            sim_tick: 0,
+            hasher: StateHasher::new(),
+            recording: Recording::new(header),
+            replay: None,
+            last_replay: None,
+            paused: false,
+            build_id: config.build_id.clone(),
+            hashes_nothing: false,
+            denormals_warned: false,
+            status: String::with_capacity(128),
+        });
+        if let Some(path) = &config.replay {
+            let played = std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| Recording::read(&b).map_err(|e| e.to_string()))
+                .and_then(|rec| runner.play(rec));
+            match played {
+                Ok(()) => eprintln!("kiln: playing {}", path.display()),
+                Err(e) => eprintln!("kiln: can't play {}: {e}", path.display()),
+            }
+        }
+        runner
+    }
+
+    /// Starts replaying `rec` from its tick 0: the game is reset with its
+    /// seed, and each tick reads the recording's input (with its action
+    /// bindings, which stay in use afterwards) instead of the player's,
+    /// and checks its state hash against the recording's (D57, D59). At
+    /// the recording's end the player takes over; recording goes on
+    /// throughout.
+    ///
+    /// # Errors
+    /// If it was recorded at another tick rate.
+    pub fn play(&mut self, rec: Recording) -> Result<(), String> {
+        let h = &rec.header;
+        if h.ticks_per_second != self.clock.ticks_per_second() {
+            return Err(format!(
+                "recorded at {} ticks a second, the game runs {}",
+                h.ticks_per_second,
+                self.clock.ticks_per_second()
+            ));
+        }
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        if h.build_id != self.build_id {
+            self.overlay.show_message(&format!(
+                "the replay is from build \"{}\", this is \"{}\": it may play out differently",
+                h.build_id, self.build_id
+            ));
+        }
+        self.seed = h.seed;
+        self.map = h.actions.clone();
+        self.recording.header.actions = h.actions.clone();
+        self.recording.restart(self.seed);
+        self.actions = ActionState::default();
+        self.sim_tick = 0;
+        self.hashes_nothing = false;
+        self.game.reset(self.seed);
+        self.replay = Some(Replay {
+            source: rec,
+            cursor: ReplayCursor::new(),
+            diverged: None,
+        });
+        Ok(())
+    }
+
+    /// Ends the replay now (or when it ran out); the player takes over.
+    fn end_replay(&mut self) {
+        let Some(r) = self.replay.take() else {
+            return;
+        };
+        let report = ReplayReport {
+            ticks: r.cursor.tick(),
+            recorded: r.source.ticks(),
+            diverged: r.diverged,
+            checked: !self.hashes_nothing,
+            finished: r.cursor.tick() == r.source.ticks(),
+        };
+        self.last_replay = Some(report);
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        let how = if report.finished {
+            "finished"
+        } else {
+            "stopped"
+        };
+        let verdict = match (report.checked, report.diverged) {
+            (false, _) => "the game hashes no state, so it couldn't be checked".to_owned(),
+            (true, None) => "every tick matched the recording".to_owned(),
+            (true, Some(t)) => format!("it DIVERGED at tick {t}"),
+        };
+        self.overlay.show_message(&format!(
+            "replay {how} after {} of {} ticks: {verdict}",
+            report.ticks, report.recorded
+        ));
+        // A replay ends in `Scope::Dev`, so its recording is freed there.
+        drop(r);
+    }
+
+    /// The replay running now: (ticks played, ticks recorded).
+    #[must_use]
+    pub fn replay_progress(&self) -> Option<(u64, u64)> {
+        self.replay
+            .as_ref()
+            .map(|r| (r.cursor.tick(), r.source.ticks()))
+    }
+
+    /// How the last replay to end went.
+    #[must_use]
+    pub fn last_replay(&self) -> Option<ReplayReport> {
+        self.last_replay
+    }
+
+    /// Everything recorded since the last reset.
+    #[must_use]
+    pub fn recording(&self) -> &Recording {
+        &self.recording
+    }
+
+    /// The seed the game was last reset with.
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Whether the ticks are paused (F9).
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pauses or resumes the ticks; frames go on drawing (D62).
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// F5: hands the recording to the export thread to write.
+    fn save_recording(&mut self) {
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        let mut bytes =
+            Vec::with_capacity(self.recording.input_bytes() + 8 * self.hashes_len() + 256);
+        self.recording.write(&mut bytes);
+        if !self.overlay.write_file("replay", bytes) {
+            self.overlay
+                .show_message("a file is still being written: try F5 again");
+        }
+    }
+
+    fn hashes_len(&self) -> usize {
+        self.recording.hashes().len()
+    }
+
+    /// One tick: its input (the player's or the replay's), the game's
+    /// update and state hash, the record, the replay's check.
+    fn tick(&mut self, window: WindowState, requests: &mut Requests) {
+        zone!("update");
+        let mut tick = TickInput {
+            input: self.input,
+            window: tick_window(&window),
+        };
+        let mut replaying = false;
+        if let Some(r) = &mut self.replay
+            && let Some(t) = r.cursor.next(&r.source)
+        {
+            tick = t;
+            replaying = true;
+        }
+        if self.replay.is_some() && !replaying {
+            self.end_replay();
+        }
+        self.map.evaluate(&tick.input, &mut self.actions);
+        let mut ignored = Requests::default();
+        let mut ctx = UpdateCtx {
+            input: &tick.input,
+            actions: &self.actions,
+            dt: self.clock.dt(),
+            tick: self.sim_tick,
+            window: if replaying {
+                window_state(&tick.window)
+            } else {
+                window
+            },
+            replaying,
+            requests: if replaying { &mut ignored } else { requests },
+        };
+        // Debug shapes queued in a tick last until the next (D53).
+        kiln_debug::begin_tick();
+        self.game.update(&mut ctx);
+        kiln_debug::end_tick();
+        let hash = {
+            zone!("hash_state");
+            self.hasher.reset();
+            self.game.hash_state(&mut self.hasher);
+            self.hashes_nothing |= self.hasher.bytes_written() == 0;
+            self.hasher.finish()
+        };
+        self.recording.push(&tick, hash);
+        if let Some(r) = &mut self.replay
+            && replaying
+            && r.diverged.is_none()
+        {
+            let at = self.sim_tick;
+            let wanted = usize::try_from(at)
+                .ok()
+                .and_then(|i| r.source.hashes().get(i).copied());
+            if wanted != Some(hash) && !self.hashes_nothing {
+                r.diverged = Some(at);
+                let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+                self.overlay.show_message(&format!(
+                    "replay DIVERGED at tick {at}: its state hash differs from the recording's"
+                ));
+            }
+        }
+        // The replay's last tick ends it now, not at the next tick.
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|r| r.cursor.tick() == r.source.ticks())
+        {
+            self.end_replay();
+        }
+        self.sim_tick += 1;
+        self.input.end_tick();
+    }
+
+    /// The overlay's status line: paused, replaying, diverged.
+    fn update_status(&mut self) {
+        let s = &mut self.status;
+        s.clear();
+        if let Some(r) = &self.replay {
+            let _ = write!(s, "REPLAY tick {} / {}", r.cursor.tick(), r.source.ticks());
+            if let Some(t) = r.diverged {
+                let _ = write!(s, "  DIVERGED at tick {t}");
+            }
+        }
+        if self.paused {
+            if !s.is_empty() {
+                s.push_str("   ");
+            }
+            let _ = write!(s, "PAUSED at tick {}", self.sim_tick);
+        }
+        self.overlay.set_status(&self.status);
     }
 
     /// Reserves the main thread's debug-draw queues, here at setup rather
@@ -464,38 +892,63 @@ impl FrameHandler for Runner<'_> {
         let mut requests = Requests::default();
         // The debug keys are the runtime's: the game never sees them.
         let mut input = *frame.input;
-        let (toggle, freeze, export) = self.keys.take(&mut input);
-        if toggle {
+        let keys = self.keys.take(&mut input);
+        if keys.overlay {
             self.overlay.toggle();
         }
-        if freeze {
+        if keys.freeze {
             self.overlay.toggle_freeze();
         }
-        if export && !self.overlay.export_trace() {
+        if keys.export && !self.overlay.export_trace() {
             eprintln!("kiln: a trace export is still running");
+        }
+        if keys.save_replay {
+            self.save_recording();
+        }
+        if keys.replay {
+            if self.replay.is_some() {
+                self.end_replay();
+            } else {
+                let rec = {
+                    let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+                    self.recording.clone()
+                };
+                // Same tick rate: it can't fail.
+                let _ = self.play(rec);
+            }
+        }
+        if keys.pause {
+            self.paused = !self.paused;
+        }
+        // A library may have switched on flush-to-zero (D61).
+        if !self.denormals_warned && !kiln_math::denormals_work() {
+            self.denormals_warned = true;
+            eprintln!(
+                "kiln: denormal floats are flushed to zero on the main thread: a library \
+                 (an audio plugin or an injected overlay?) changed the CPU's float mode, \
+                 so replays will play out differently"
+            );
         }
         self.input.accumulate(&input);
         self.elapsed += frame.dt;
-        let n = self.clock.advance(frame.dt);
-        let dt = self.clock.dt();
-        let first = self.clock.ticks() - u64::from(n);
-        for i in 0..n {
-            zone!("update");
-            self.map.evaluate(&self.input, &mut self.actions);
-            let mut ctx = UpdateCtx {
-                input: &self.input,
-                actions: &self.actions,
-                dt,
-                tick: first + u64::from(i),
-                window: frame.window,
-                requests: &mut requests,
-            };
-            // Debug shapes queued in a tick last until the next (D53).
-            kiln_debug::begin_tick();
-            self.game.update(&mut ctx);
-            kiln_debug::end_tick();
+        // Paused: no time passes for the ticks, so `alpha` holds still;
+        // F10 runs one (D62).
+        let n = if self.paused {
+            let step = u32::from(keys.step);
+            self.clock.step(step);
+            step
+        } else {
+            self.clock.advance(frame.dt)
+        };
+        for _ in 0..n {
+            self.tick(frame.window, &mut requests);
+        }
+        if self.paused && n == 0 {
+            // Presses while paused would otherwise all land in the first
+            // tick after it; held keys stay held (D62).
             self.input.end_tick();
         }
+        self.update_status();
         counter!("ticks this frame", n);
         counter!("ticks dropped", self.clock.dropped());
         self.overlay.record(&FrameInfo {
@@ -606,15 +1059,26 @@ mod tests {
         jumps: u32,
         quit_at: Option<u64>,
         setups: u32,
-        /// Saw an F1, F2 or F12 in a tick or a frame (it never should).
+        /// Saw one of the runtime's keys in a tick or a frame (it never
+        /// should).
         saw_debug_key: bool,
+        resets: u32,
+        seed: u64,
     }
 
     /// Whether `input` shows any of the runtime's keys.
     fn has_debug_key(input: &InputState) -> bool {
-        [Key::F1, Key::F2, Key::F12]
-            .iter()
-            .any(|&k| input.is_down(k) || input.was_pressed(k) || input.was_released(k))
+        [
+            Key::F1,
+            Key::F2,
+            Key::F12,
+            Key::F5,
+            Key::F6,
+            Key::F9,
+            Key::F10,
+        ]
+        .iter()
+        .any(|&k| input.is_down(k) || input.was_pressed(k) || input.was_released(k))
     }
 
     const JUMP: Action = Action(0);
@@ -622,6 +1086,12 @@ mod tests {
     impl Game for Mover {
         fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {
             self.setups += 1;
+        }
+        fn reset(&mut self, seed: u64) {
+            self.pos = 0.0;
+            self.updates = 0;
+            self.resets += 1;
+            self.seed = seed;
         }
         fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
             assert_eq!(ctx.tick, self.updates, "ticks are numbered in order");
@@ -773,11 +1243,15 @@ mod tests {
             overlay: Some(Key::F3),
             freeze: None,
             export: None,
+            save_replay: None,
+            replay: None,
+            pause: None,
+            step: None,
         };
         assert_eq!(c.debug_keys.help(), "F3 hide");
         assert_eq!(
             DebugKeys::default().help(),
-            "F1 hide  F2 freeze  F12 export trace"
+            "F1 hide  F2 freeze  F12 trace  F5 save replay  F6 replay  F9 pause  F10 step"
         );
         let mut game = Mover::default();
         let mut runner = Runner::new(&c, &mut game);
@@ -800,5 +1274,319 @@ mod tests {
         let mut input = InputState::default();
         drive(&mut runner, 1, Duration::from_secs(2), &mut input);
         assert_eq!((runner.clock().ticks(), runner.clock().dropped()), (8, 112));
+    }
+
+    /// Walks with W (and turns with the mouse), plus a random wobble from
+    /// its seed: everything the ticks change is hashed.
+    struct Walker {
+        pos: f32,
+        heading: f32,
+        rng: kiln_math::Rng,
+        jumps: u32,
+        /// Adds a glitch at this tick, as a nondeterministic bug would.
+        glitch_at: Option<u64>,
+        quits: u32,
+    }
+
+    impl Walker {
+        fn new() -> Walker {
+            Walker {
+                pos: 0.0,
+                heading: 0.0,
+                rng: kiln_math::Rng::new(0),
+                jumps: 0,
+                glitch_at: None,
+                quits: 0,
+            }
+        }
+    }
+
+    impl Game for Walker {
+        fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+        fn reset(&mut self, seed: u64) {
+            self.pos = 0.0;
+            self.heading = 0.0;
+            self.jumps = 0;
+            self.rng = kiln_math::Rng::new(seed);
+        }
+        fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+            if ctx.input.is_down(Key::W) {
+                self.pos += ctx.dt * (1.0 + self.rng.next_f32());
+            }
+            self.heading += ctx.input.motion.x * 0.01;
+            if ctx.actions.was_pressed(JUMP) {
+                self.jumps += 1;
+            }
+            if ctx.input.was_pressed(Key::Escape) {
+                self.quits += 1;
+                ctx.quit();
+                ctx.capture_mouse(true);
+            }
+            if self.glitch_at == Some(ctx.tick) {
+                self.pos += 1e-6;
+            }
+        }
+        fn hash_state(&self, h: &mut StateHasher) {
+            h.write_f32s(&[self.pos, self.heading]);
+            h.write_u32(self.jumps);
+            h.write_u64(self.rng.clone().next_u64());
+        }
+        fn render(&mut self, _ctx: &mut RenderCtx<'_>) {}
+    }
+
+    /// Frames of random length (2–40 ms) with random input: W, Space,
+    /// Escape now and then, and mouse motion.
+    fn random_frames(runner: &mut Runner<'_>, frames: u64, seed: u64) -> (bool, bool) {
+        let mut rng = kiln_math::Rng::new(seed);
+        let mut input = InputState::default();
+        let (mut quit, mut capture) = (false, false);
+        for i in 0..frames {
+            if rng.chance(0.1) {
+                input.key_event(Key::W, rng.chance(0.6));
+            }
+            if rng.chance(0.05) {
+                input.key_event(Key::Space, true);
+                input.key_event(Key::Space, false);
+            }
+            if rng.chance(0.02) {
+                input.key_event(Key::Escape, true);
+                input.key_event(Key::Escape, false);
+            }
+            input.add_motion(kiln_math::Vec2::new(rng.range_f32(-5.0, 5.0), 0.0));
+            let dt = Duration::from_micros(2_000 + u64::from(rng.below(38_000)));
+            let mut f = Frame::headless(&input, None, None, WindowState::new(640, 360), dt, i);
+            runner.frame(&mut f);
+            quit |= f.quit_requested();
+            capture |= f.capture_requested().is_some();
+            input.end_tick();
+        }
+        (quit, capture)
+    }
+
+    #[test]
+    fn reset_comes_before_tick_0_with_the_seed() {
+        let mut game = Mover::default();
+        let mut c = config();
+        c.seed = Some(42);
+        let runner = Runner::new(&c, &mut game);
+        assert_eq!((runner.seed(), runner.recording().header.seed), (42, 42));
+        drop(runner);
+        assert_eq!((game.resets, game.seed), (1, 42));
+        // Without a seed, each run gets its own.
+        let (mut a, mut b) = (Mover::default(), Mover::default());
+        let ra = Runner::new(&config(), &mut a).seed();
+        let rb = Runner::new(&config(), &mut b).seed();
+        assert_ne!(ra, rb);
+    }
+
+    /// The Phase 8 idea: replaying the recorded input from a reset gives
+    /// the same state at every tick, whatever the frame times; then the
+    /// player takes over and recording carries on.
+    #[test]
+    fn a_replay_plays_out_the_same_then_the_player_takes_over() {
+        let mut game = Walker::new();
+        let mut c = config();
+        c.seed = Some(7);
+        let mut runner = Runner::new(&c, &mut game);
+        random_frames(&mut runner, 400, 1);
+        let rec = runner.recording().clone();
+        assert!(rec.ticks() > 100);
+        runner.play(rec.clone()).expect("plays");
+        assert_eq!(runner.replay_progress(), Some((0, rec.ticks())));
+        // Different frame times and different live input while it plays.
+        let (quit, capture) = random_frames(&mut runner, 2_000, 99);
+        assert!(runner.replay_progress().is_none(), "it ran to the end");
+        let report = runner.last_replay().expect("a report");
+        assert_eq!(
+            report,
+            ReplayReport {
+                ticks: rec.ticks(),
+                recorded: rec.ticks(),
+                diverged: None,
+                checked: true,
+                finished: true,
+            }
+        );
+        assert_eq!(
+            &runner.recording().hashes()[..rec.hashes().len()],
+            rec.hashes(),
+            "the new recording repeats the old one"
+        );
+        assert!(runner.recording().ticks() > rec.ticks(), "and carries on");
+        let _ = (quit, capture);
+    }
+
+    thread_local! {
+        static GLITCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A game whose tick 37 differs on replay: the replay names tick 37.
+    #[test]
+    fn a_divergence_names_its_tick() {
+        struct Glitchy(Walker);
+        impl Game for Glitchy {
+            fn setup_gpu(&mut self, g: &Gpu, f: TargetFormat) {
+                self.0.setup_gpu(g, f);
+            }
+            fn reset(&mut self, seed: u64) {
+                self.0.reset(seed);
+                self.0.glitch_at = GLITCH.get();
+            }
+            fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+                self.0.update(ctx);
+            }
+            fn hash_state(&self, h: &mut StateHasher) {
+                self.0.hash_state(h);
+            }
+            fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+                self.0.render(ctx);
+            }
+        }
+        let mut game = Glitchy(Walker::new());
+        let mut runner = Runner::new(&config(), &mut game);
+        random_frames(&mut runner, 300, 3);
+        let rec = runner.recording().clone();
+        GLITCH.set(Some(37));
+        runner.play(rec).expect("plays");
+        random_frames(&mut runner, 2_000, 4);
+        let report = runner.last_replay().expect("a report");
+        assert_eq!(report.diverged, Some(37));
+        assert!(report.finished, "it plays on after diverging");
+        GLITCH.set(None);
+    }
+
+    /// A game that hashes nothing can be replayed but not checked.
+    #[test]
+    fn a_game_that_hashes_nothing_is_not_checked() {
+        let mut game = Mover::default();
+        let mut runner = Runner::new(&config(), &mut game);
+        random_frames(&mut runner, 50, 5);
+        let rec = runner.recording().clone();
+        runner.play(rec).expect("plays");
+        random_frames(&mut runner, 500, 6);
+        let report = runner.last_replay().expect("a report");
+        assert!(!report.checked && report.diverged.is_none() && report.finished);
+    }
+
+    /// While replaying, the game's quit and capture requests don't reach
+    /// the window: the recording, not the player, is driving.
+    #[test]
+    fn a_replay_ignores_quit_and_capture() {
+        let mut game = Walker::new();
+        let mut runner = Runner::new(&config(), &mut game);
+        let (quit, capture) = random_frames(&mut runner, 400, 8);
+        assert!(quit && capture, "the recording quit and captured");
+        let rec = runner.recording().clone();
+        runner.play(rec.clone()).expect("plays");
+        // Short frames, no Escape from the player: only the replay's.
+        let mut input = InputState::default();
+        let dt = Duration::from_millis(5);
+        let mut asked = false;
+        while runner.replay_progress().is_some() {
+            let mut f = Frame::headless(&input, None, None, WindowState::new(640, 360), dt, 0);
+            runner.frame(&mut f);
+            asked |= f.quit_requested() || f.capture_requested().is_some();
+            input.end_tick();
+        }
+        assert!(!asked);
+        drop(runner);
+        assert!(game.quits >= 2, "the game did ask, in the replay too");
+    }
+
+    #[test]
+    fn a_recording_from_another_tick_rate_is_refused() {
+        let mut game = Walker::new();
+        let mut c = config();
+        c.ticks_per_second = 30;
+        let mut runner = Runner::new(&c, &mut game);
+        random_frames(&mut runner, 20, 1);
+        let rec = runner.recording().clone();
+        let mut other = Mover::default();
+        let mut runner = Runner::new(&config(), &mut other);
+        assert!(runner.play(rec).is_err());
+        assert!(runner.replay_progress().is_none());
+    }
+
+    /// F9 stops the ticks (and `alpha`); F10 runs exactly one, with the
+    /// held keys; presses while paused are dropped (D62).
+    #[test]
+    fn pause_and_step() {
+        let mut game = Mover::default();
+        let mut runner = Runner::new(&config(), &mut game);
+        let mut input = InputState::default();
+        let dt = Duration::from_millis(7);
+        drive(&mut runner, 10, dt, &mut input);
+        input.key_event(Key::F9, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert!(runner.paused());
+        let (ticks, alpha) = (runner.clock().ticks(), runner.clock().alpha());
+        input.key_event(Key::Space, true);
+        drive(&mut runner, 30, dt, &mut input);
+        assert_eq!(runner.clock().ticks(), ticks, "no ticks while paused");
+        assert_eq!(runner.clock().alpha(), alpha, "the picture holds still");
+        assert_eq!(runner.overlay().status(), format!("PAUSED at tick {ticks}"));
+        input.key_event(Key::F10, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert_eq!(runner.clock().ticks(), ticks + 1, "F10: one tick");
+        input.key_event(Key::F10, false);
+        drive(&mut runner, 10, dt, &mut input);
+        assert_eq!(runner.clock().ticks(), ticks + 1, "held F10: still one");
+        input.key_event(Key::F9, false);
+        input.key_event(Key::F9, true);
+        drive(&mut runner, 10, dt, &mut input);
+        assert!(!runner.paused() && runner.clock().ticks() > ticks + 1);
+        assert_eq!(runner.overlay().status(), "");
+        let recorded = runner.recording().ticks();
+        assert_eq!(recorded, runner.clock().ticks(), "every tick recorded");
+        drop(runner);
+        assert_eq!(game.presses, 0, "the press during the pause was dropped");
+        assert!(!game.saw_debug_key);
+    }
+
+    /// F6 replays in the session (the status line says so) and F6 again
+    /// stops; F5 writes a file that reads back as the recording.
+    #[test]
+    fn f5_saves_and_f6_replays() {
+        let mut game = Walker::new();
+        let mut runner = Runner::new(&config(), &mut game);
+        let dir = std::env::temp_dir().join(format!("kiln-f5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        runner.overlay_mut().set_export_dir(&dir);
+        random_frames(&mut runner, 100, 2);
+        let recorded = runner.recording().ticks();
+        let mut input = InputState::default();
+        let dt = Duration::from_millis(10);
+        input.key_event(Key::F5, true);
+        drive(&mut runner, 1, dt, &mut input);
+        input.key_event(Key::F5, false);
+        let mut written = None;
+        for _ in 0..500 {
+            drive(&mut runner, 1, dt, &mut input);
+            if let Some(p) = runner.overlay().last_export() {
+                written = Some(p.to_owned());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let path = written.expect("F5 wrote a file");
+        assert!(path.extension().is_some_and(|e| e == "replay"));
+        let back = Recording::read(&std::fs::read(&path).expect("reads")).expect("parses");
+        // F5 was pressed after `recorded` ticks, in a frame that ran one.
+        assert!(back.ticks() >= recorded && back.ticks() <= recorded + 1);
+        assert_eq!(
+            back.hashes(),
+            &runner.recording().hashes()[..back.hashes().len()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        input.key_event(Key::F6, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert!(runner.replay_progress().is_some());
+        assert!(runner.overlay().status().starts_with("REPLAY tick "));
+        input.key_event(Key::F6, false);
+        input.key_event(Key::F6, true);
+        drive(&mut runner, 1, dt, &mut input);
+        assert!(runner.replay_progress().is_none());
+        assert!(!runner.last_replay().expect("a report").finished);
     }
 }

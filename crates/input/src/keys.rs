@@ -10,8 +10,8 @@ macro_rules! keys {
         /// That is what movement keys want. kiln's own numbering, so
         /// recordings don't depend on the OS or the windowing library.
         ///
-        /// The numbers become fixed once Phase 8 records them: new keys go at
-        /// the end. Room for 128 ([`KeySet`]).
+        /// The numbers are fixed, because replays record them (Phase 8): new
+        /// keys go at the end. Room for 128 ([`KeySet`]).
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         #[repr(u8)]
         pub enum Key {
@@ -257,6 +257,23 @@ pub struct KeySet([u64; 2]);
 
 const _: () = assert!(size_of::<KeySet>() == 16);
 
+/// The bits that name a key.
+const VALID: [u64; 2] = {
+    let n = Key::ALL.len();
+    if n >= 64 {
+        [
+            u64::MAX,
+            if n == 128 {
+                u64::MAX
+            } else {
+                (1 << (n - 64)) - 1
+            },
+        ]
+    } else {
+        [(1 << n) - 1, 0]
+    }
+};
+
 impl KeySet {
     /// No keys.
     pub const EMPTY: KeySet = KeySet([0; 2]);
@@ -311,6 +328,22 @@ impl KeySet {
         KeySet([self.0[0] | o.0[0], self.0[1] | o.0[1]])
     }
 
+    /// The set as two 64-bit words: bit `k` is key number `k`. For
+    /// recordings (Phase 8, D58).
+    #[inline]
+    #[must_use]
+    pub const fn to_bits(self) -> [u64; 2] {
+        self.0
+    }
+
+    /// The set from [`to_bits`](KeySet::to_bits)'s words. Bits that name
+    /// no key are dropped.
+    #[inline]
+    #[must_use]
+    pub const fn from_bits(bits: [u64; 2]) -> KeySet {
+        KeySet([bits[0] & VALID[0], bits[1] & VALID[1]])
+    }
+
     /// The keys in the set, in numbering order.
     pub fn iter(self) -> impl Iterator<Item = Key> {
         Key::ALL.iter().copied().filter(move |&k| self.contains(k))
@@ -358,6 +391,18 @@ mod tests {
             s.remove(k);
         }
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn bits_round_trip_and_drop_unknown_keys() {
+        let mut s = KeySet::EMPTY;
+        s.insert(Key::A);
+        s.insert(Key::IntlBackslash);
+        assert_eq!(KeySet::from_bits(s.to_bits()), s);
+        assert_eq!(
+            KeySet::from_bits([u64::MAX; 2]).len() as usize,
+            Key::ALL.len()
+        );
     }
 
     #[test]

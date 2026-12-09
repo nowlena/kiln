@@ -22,9 +22,15 @@ disallowed-types = [
 # golden-hash test. `+ - * /` and `sqrt` are exact everywhere and stay allowed.
 #
 # Code that never feeds the simulation (a benchmark comparing against std, a
-# debug print) can opt out on that one item with
+# debug print, the engine timing a frame) can opt out on that one item with
 # `#[allow(clippy::disallowed_methods)]` and a comment saying why.
 disallowed-methods = [
+    # The simulation must never read the clock: a replay runs at another
+    # time and speed, so a tick that reads it plays out differently (D61).
+    # The engine's own timing code (frame times, profiling, file names)
+    # allows it per item with a reason; so do benchmarks and tests.
+    { path = "std::time::Instant::now", reason = "the simulation must not read the clock (D61): take time from UpdateCtx::dt / tick; engine timing code allows it per item" },
+    { path = "std::time::SystemTime::now", reason = "the simulation must not read the clock (D61): take time from UpdateCtx::dt / tick; engine timing code allows it per item" },
     { path = "f32::sin", reason = "not bit-identical across platforms: use kiln_math::sin" },
     { path = "f32::cos", reason = "not bit-identical across platforms: use kiln_math::cos" },
     { path = "f32::tan", reason = "not bit-identical across platforms: use kiln_math::tan" },
