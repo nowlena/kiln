@@ -681,6 +681,27 @@ time, draw calls. Compare culling on and off while looking away.
 **Done when:** you can fly through 100,000 lit cubes at 60 fps with 0 kiln
 allocations per frame.
 
+**Research done** (D74–D80): GPU-driven drawing. Instances live on the
+GPU and are uploaded only when they change. A compute pass culls all
+100,000 in 2–5 µs (the best CPU version: 7–9 µs on 8 cores, plus
+re-uploading the visible list every frame). One multi-draw-indirect per
+pipeline (no feature flag since wgpu 27). The instance is 48 bytes
+(position, quaternion, scale, tint, four 0–1 effect values); layout made
+no GPU difference, but uploads cost ~2.9 µs per 1,000 × 64 B at any
+thread count, so bytes count. Never build in mapped memory (10–30×
+slower). The vertex is 24 bytes (octahedral normal); `u16` indices in
+shared mesh buffers (29% faster in one view); triangle order matters
+(+53–77% when shuffled: meshoptimizer in the baker). Opaque work is
+binned, not sorted (front to back gains 4–13%; a depth pre-pass loses).
+`Rgba16Float` + `Depth32Float` reversed + MSAA 4× (+16–32%) + a PBR
+Neutral tonemap into the sRGB screen (10–16 µs). Handles are 8 bytes
+(index + generation) in a new `kiln-core`; a slot whose generation would
+wrap is retired. AVX-512 (`native`) built matrices
+2.5–3× slower than `x86-64-v3`: CPU benchmarks run both ways from now
+on, and the build looks into kiln-math's constructors. One big
+instanced draw was ~2× slower on DX12 than Vulkan (8 smaller ones
+matched): checked again in the build. Build next.
+
 ---
 
 ## Phase 11: assets: `kiln-bake`, the baked format, loading and hot reload

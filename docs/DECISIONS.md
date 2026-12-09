@@ -4098,3 +4098,481 @@ the arena costs ~1 ns; the counters compile out without `trace`.
 **Not checked by hand at the machine yet:** the job rows in the
 overlay's flame chart and the crowd's debug crosses in the window (the
 Perfetto export was checked with `trace_processor_shell`).
+
+---
+
+## D74. The mesh renderer is GPU-driven: instances live on the GPU, a compute pass culls them, one indirect draw per pipeline
+
+*2026-12-09, Phase 10 research.* Scratch programs (`p10gpu`, `p10cpu`),
+release builds, run as Windows `.exe`s on the RTX 5070 Ti (Vulkan and
+DX12) and on llvmpipe. Offscreen 1920 × 1080, `Rgba16Float` colour,
+`Depth32Float` reversed depth, a Lambert shader. GPU times are timestamp
+queries, p50 of 120 frames after 20 warm-up frames, the CPU waiting for
+the GPU after each frame. Recorded numbers come from two runs on an idle
+machine (Windows at its ~10% background load, WSL2 >99% idle); runs
+during a video call had matched the GPU times within 2–3%.
+
+**Question:** a frame is "this mesh, this material, this transform" ×
+100,000. Who decides what is visible (CPU or GPU), and how do the draws
+reach the GPU?
+
+**The scene:** 100,000 cubes in 8 mesh kinds, scattered over a
+400 × 40 × 400 m box. Three cameras: *forward* (standing in the field,
+28,007 visible), *overview* (above it, all 100,000 visible), *sky*
+(looking up, 120 visible). GPU µs; Vulkan / DX12:
+
+| Path | forward | overview | sky |
+|---|---|---|---|
+| No culling: 8 instanced draws of 12,500 | 446 / 463 | 474 / 490 | 419 / 441 |
+| CPU culling, upload only the visible, 8 draws | 142 / 158 | 474 / 490 | 13.6 / 12.4 |
+| **GPU culling** (compute) + 1 multi-draw-indirect: cull pass | **2.2 / 5.4** | 2.2 / 5.4 | 2.1 / 4.8 |
+| … draw pass | 142 / 159 | 476 / 492 | 13.4 / 12.0 |
+| … the whole frame (args reset, barriers, wgpu's checks) | 164 / 175 | 498 / 508 | 36 / 26 |
+
+(Two runs on an idle machine agreed within 1%.)
+
+- **Drawing what can't be seen costs real GPU time:** 100,000 cubes
+  with none on screen still take 420 µs (2.4 million vertices run
+  through the vertex shader). Culling is worth having.
+- **The GPU culls 100,000 spheres in 2–5 µs.** The best CPU version
+  takes 7–9 µs on all 8 cores, 36–53 µs on one (D80). And CPU culling
+  has a second cost: the visible list changes every frame, so it must
+  be rebuilt and uploaded every frame, static objects included.
+  Uploads are the expensive part (D75).
+- The GPU's count of visible objects matched the CPU's exactly in every
+  view, on Vulkan, DX12 and llvmpipe.
+
+**Multi-draw-indirect** ("indirect" means the draw's numbers, such as
+how many instances, are read from a GPU buffer the cull pass wrote,
+not from the CPU):
+- **wgpu 31 needs no feature flag for it:** `MULTI_DRAW_INDIRECT` was
+  removed in wgpu 27. Where a driver lacks it, wgpu loops over single
+  indirect draws.
+- **Each batch's region in the visible list starts at its
+  `first_instance`**, which needs `INDIRECT_FIRST_INSTANCE`. The RTX
+  (Vulkan, DX12) and llvmpipe have it. GL doesn't; there each batch
+  gets its own draw, with the region's start as a dynamic uniform
+  offset.
+- **wgpu checks every indirect draw, even in release builds** (a small
+  compute pass). Turning that off (`WGPU_VALIDATION_INDIRECT_CALL=0`)
+  changed the whole frame by ≤6 µs. It stays on: on DX12, the check is
+  also what makes `first_instance` reach the shader.
+- One multi-draw against 8 separate `draw_indexed_indirect` calls: the
+  same GPU and CPU time (30 µs to record and submit the frame on Vulkan,
+  52 µs on DX12).
+- I found no wgpu bug report, but wgpu's DX12 `draw_indexed_indirect_count`
+  seems to skip the `first_instance` constant. kiln uses the plain
+  (count-less) multi-draw, which the RTX ran correctly on DX12.
+
+**An open question for the build: one big draw on DX12.** In D74's
+table, DX12 is within 4% of Vulkan (8 draws of 12,500 instances). But a
+*single* draw of many instances of one mesh was ~2× slower on DX12 in
+every run: 100,000 cubes 623 against 332 µs, 28,007 cubes 200 against
+123 µs (D77, D78). Not yet explained. The build's benchmark checks
+whether kiln's batches avoid it. Vulkan stays the Windows default (as
+wgpu already picks).
+
+**What others do:** Bevy 0.16+ culls on the GPU per instance
+(`mesh_preprocess.wgsl`, workgroups of 64, 5 frustum planes) and draws
+with multi-draw-indirect. Niagara (Kapoulkine) culls on the GPU.
+Godot 4 and Unity's BatchRendererGroup cull on the CPU across threads.
+
+**Decision:**
+- **Instances are GPU-resident.** Each has a slot in GPU buffers (a
+  handle, D79). The CPU uploads a slot only when it changes: static
+  scenery costs nothing per frame.
+- **A compute pass culls every instance** against the camera's 5 planes
+  (the far plane is at infinity, D5), using a bounding sphere per mesh.
+  Visible instances are appended to their batch's region of a visible
+  list, and the batch's indirect `instance_count` is bumped with an
+  atomic add. The vertex shader reads `instances[visible[instance_index]]`.
+- **One `multi_draw_indexed_indirect` per pipeline.** A *batch* is one
+  pipeline + material + mesh, with one indirect args entry each. With
+  no `INDIRECT_FIRST_INSTANCE`: one draw per batch.
+- `kiln-math` gains a `Frustum` (planes from a view-projection, sphere
+  test) for CPU-side queries and as the reference the GPU's culling is
+  tested against.
+- **The order inside a batch** follows the atomic adds. That is roughly
+  instance order and varies a little run to run. The image can only
+  differ between equal-depth fragments, and the simulation never sees
+  it.
+- **Later:** two-phase occlusion culling (Bevy's, Phase 16) needs
+  exactly this layout; with CPU culling it would be out of reach.
+
+**Sources:** wgpu 31 CHANGELOG, "Multi-draw indirect is now
+unconditionally supported" (#8162,
+<https://github.com/gfx-rs/wgpu/blob/v31.0.1/CHANGELOG.md>);
+`wgpu-types/src/features.rs` and `instance.rs` (`VALIDATION_INDIRECT_CALL`
+on in release); `wgpu-hal/src/dx12/command.rs` (the `first_instance`
+root constant); Bevy 0.19.1 `crates/bevy_pbr/src/render/mesh_preprocess.wgsl`,
+`build_indirect_params.wgsl`, and the 0.16 notes
+(<https://bevy.org/news/bevy-0-16/>); Niagara's `drawcull.comp.glsl`
+(<https://github.com/zeux/niagara>); Godot's `renderer_scene_cull.cpp`;
+Unity BatchRendererGroup
+(<https://docs.unity3d.com/Manual/batch-renderer-group-creating-draw-commands.html>).
+
+---
+
+## D75. Instance data: 48 bytes, position + rotation + scale + two per-instance values, in a storage buffer; uploads are paid per byte
+
+*2026-12-09, Phase 10 research.* Same programs and machine as D74.
+
+**Question:** what does one instance look like on the GPU, and what
+does it cost to get it there?
+
+**The layout doesn't change GPU time** (D74's scene, no culling, data
+already on the GPU; Vulkan GPU µs, forward / overview):
+
+| Instance layout | Bytes | GPU µs |
+|---|---|---|
+| 3×4 affine matrix + tint + values, storage buffer | 64 | 446 / 474 |
+| The same, as instance vertex attributes | 64 | 455 / 482 |
+| Full `Mat4` + tint + values, storage buffer | 80 | 450 / 477 |
+| **Position + uniform scale + quaternion + tint + values** (the shader rotates) | **48** | 449 / 476 |
+
+(DX12: the same within 1.5%, 4% above Vulkan.)
+
+Building the GPU record from the game's position/rotation/scale
+(100,000 objects, µs, one thread / the pool, `x86-64-v3`): `Mat4`
+221 / 35, 3×4 232 / 31, **position + quaternion 74–78 / 15–17**. With
+`native` (AVX-512) the matrices take 2.5–3× longer (D80); the record
+that just copies its fields doesn't care.
+
+**Uploading is not cheap, and it is paid per byte.** CPU µs a frame
+for 100,000 64-byte instances (6.4 MB), submit included; Vulkan / DX12:
+
+| How | 100,000 | 28,000 | 10,000 |
+|---|---|---|---|
+| Build into a `Vec` on one thread, `queue.write_buffer` | 770 / 776 | 232 / 238 | 97 / 101 |
+| Build into a `Vec` on the pool, one copy into the staging belt | 328 / 337 | 112 / 117 | 58 / 59 |
+| **Each chunk builds 256 on its stack, copies them in one block (pool)** | **284–287 / 286–301** | **91–94 / 94–103** | **49–50 / 49–50** |
+| Build each instance straight into the belt's mapped memory (one thread) | 10,054 / 10,113 | 2,827 / 2,827 | 1,020 / 1,018 |
+| The same on the pool | 3,252 / 3,253 | 953 / 922 | 362 / 351 |
+
+- **The copy into upload memory runs at ~23 GB/s and more threads
+  barely speed it up** (copying each chunk's part on the pool saved
+  4%): it is limited by the memory's bandwidth, not by the CPU. About
+  2.9 µs per 1,000 64-byte instances. The GPU's own copy
+  of those 6.4 MB takes 15.6 µs (Vulkan) / 6.7 µs (DX12).
+- **Never build instance data in place in mapped memory:** 64-byte
+  writes, one at a time, are 10–30× slower than building in normal
+  memory and copying blocks of ≥16 KB. (That memory is uncached and
+  write-combined; wgpu hands it out as a `WriteOnly` slice for that
+  reason.)
+- So upload size, not shader cost, decides the layout: 48 bytes is 25%
+  less to send than 64, and 40% less than 80.
+
+**Per-instance values** (the target games' poison, decay and slow looks):
+a tint (`Color`, sRGB + alpha, 4 bytes) and four 0–1 values as
+`Unorm8x4` (4 bytes): decay, effect 1–3. The material's shader decides
+what they mean.
+
+**Decision:**
+- **The instance record is 48 bytes**, three 16-byte rows (a WGSL
+  struct, array stride 48):
+
+  | Bytes | Field |
+  |---|---|
+  | 0–11 | position, `f32 × 3` |
+  | 12–15 | tint, `Color` (sRGB bytes) |
+  | 16–31 | rotation, quaternion `f32 × 4` |
+  | 32–43 | scale, `f32 × 3` (non-uniform allowed; the shader divides the normal by it) |
+  | 44–47 | values, `Unorm8x4` |
+
+  The mesh and material live in a separate 4-byte record per instance
+  (its batch number), uploaded only when they change.
+- **Storage buffers, not instance vertex attributes:** 1–2% faster, and
+  culling needs the indirection anyway (D74).
+- **No `Affine3`/`Mat3` in `kiln-math` for now.** The instance carries
+  position/rotation/scale, as the game does. A 3×4 matrix (shear,
+  arbitrary transforms) can be a second record kind later.
+- **Uploads:** the CPU builds changed records in normal memory (on the
+  pool when there are many) and copies them in blocks of ≥16 KB through
+  the staging belt. The cost to budget is ~2.2 µs per 1,000 changed
+  instances per upload.
+- **Later (Phase 12, the world):** upload at the tick rate, not the
+  frame rate. Keep the previous tick's record next to the current one
+  and let the vertex shader blend them by the frame's `alpha` (D45). At
+  144 fps and 60 ticks that is 2.4× fewer uploads.
+
+---
+
+## D76. Vertices: 24 bytes; 16-bit indices in shared mesh buffers; triangle order matters
+
+*2026-12-09, Phase 10 research.* Same programs and machine.
+
+**Question:** how big is a vertex, which index size, and does the order
+of triangles matter on a 2025 GPU?
+
+**A vertex-heavy scene:** 4,000 spheres of 16,384 triangles (8,385
+vertices), 65 million triangles a frame, GPU µs, Vulkan / DX12:
+
+| Vertex format | Indices | overview | forward |
+|---|---|---|---|
+| 32 B: position, normal, uv all `f32` | `u32` | 3,266 / 3,281 | 2,571 / 2,569 |
+| 32 B | **`u16`** | 3,266 / 3,280 | **1,824 / 1,828** |
+| 20 B: position `f32×3`, octahedral normal `Snorm16x2`, uv `Unorm16x2` | `u16` | 3,266 / 3,281 | 1,824 / 1,828 |
+| 16 B: position `Snorm16x4` (scaled by the mesh's size), oct normal, uv | `u16` | 3,266 / 3,281 | 1,823 / 1,828 |
+| 20 B | `u32` | 3,266 / 3,281 | 2,571 / 2,567 |
+| 32 B, `u32`, **triangles in random order** | `u32` | **5,037–5,205 / 5,009–5,300** | **4,298 / 4,299–4,550** |
+
+- **Vertex size made no difference** on the RTX: its caches keep up even
+  at 32 bytes. It matters for memory and for upload time (D75's
+  ~20 GB/s), not for drawing.
+- **16-bit indices were 29% faster** in the forward view and never
+  slower, at half the memory.
+- **Triangle order matters a lot: random order costs 53–77% more.**
+  The GPU reuses a vertex it has just transformed only while it is
+  still in its small post-transform cache. meshoptimizer's
+  `optimizeVertexCache` + `optimizeVertexFetch` produce the good order;
+  its README says to run them for modern GPUs too.
+- **Octahedral normals** (Cigolle et al. 2014): 2 × 16 bits store a unit
+  vector to within 0.0013° on average (0.0037° worst). The 3 × `f32`
+  form is 12 bytes for no visible gain.
+
+**Decision:**
+- **The vertex is 24 bytes:** position `f32 × 3` (12), normal octahedral
+  `Snorm16x2` (4), uv `f32 × 2` (8). UVs stay `f32`: generated terrain
+  tiles its textures with UVs far beyond 0–1, where `f16` would lose
+  precision (its step is 1/32 at 50). Tangents come with normal maps in
+  Phase 16 (+4 bytes, octahedral; Kapoulkine's 2026 survey).
+- **Meshes share big GPU buffers:** one vertex buffer and one `u16` index
+  buffer, sub-allocated per mesh. A mesh's indices count from its own
+  first vertex (`base_vertex`), so `u16` works for any mesh up to 65,535
+  vertices. A bigger mesh goes in a second pool with `u32` indices, as
+  its own batch.
+- **Built-in and generated meshes are emitted in a cache-friendly
+  order** (grid rows in strips). The baker (Phase 11) runs meshoptimizer
+  on imported meshes.
+- **Runtime meshes use the same path** (the tower defense's terrain):
+  `add`, `replace` and `remove` on the mesh store, with the upload going
+  through the staging belt. A 256 × 256 terrain grid (66,049 vertices
+  × 24 B = 1.6 MB) is ~80 µs to upload by D75's rate.
+
+**Sources:** Cigolle et al., "A Survey of Efficient Representations for
+Independent Unit Vectors", JCGT 2014 (<https://jcgt.org/published/0003/02/01/>);
+meshoptimizer README (<https://github.com/zeux/meshoptimizer>);
+Kapoulkine, "Quantizing tangent frames" (2026,
+<https://zeux.io/2026/04/30/quantizing-tangent-frames/>); Kerbl et al. 2018
+on NVIDIA's batches of vertex reuse (<https://erkaman.github.io/posts/kerbl2018_tldr.html>);
+Godot 4's compressed vertex format (`Mesh` docs); Bevy PR #21926
+(octahedral normals, opt-in).
+
+---
+
+## D77. Draw order: batches, not sorted instances
+
+*2026-12-09, Phase 10 research.*
+
+**Question:** should every frame sort instances front to back (so the
+depth test throws away hidden pixels early), and how?
+
+**Does order matter on the GPU?** The 28,007 visible cubes of D74's
+forward view in one draw; GPU µs, Vulkan / DX12:
+
+| Order | Cheap shader (Lambert) | Expensive shader (~200 ALU ops a pixel) |
+|---|---|---|
+| Random | 123–127 / 200 | 137 / 201 |
+| **Front to back** | **107–117 / 188** | **132 / 189** |
+| 16 coarse distance buckets, random inside each | 108–119 / 189 | 136 / 190 |
+| Back to front (the worst case) | 172 / 249 | 238 / 312 |
+| Random, after a depth-only pre-pass | 217 / 369 | 221 / 371 |
+
+- Front to back gains **4–13%** over random order here. A full sort
+  isn't needed for most of that: 16 coarse buckets give nearly all of
+  it with the cheap shader.
+- **A depth pre-pass loses** (+62–85%): every cube's vertices are
+  transformed twice, and the pass saves almost no pixel work.
+- Back to front is to be avoided (+24–74%).
+
+**What sorting costs on the CPU** (one thread, µs, `x86-64-v3` /
+`native`):
+
+| Sort | 100,000 keys | 25,000 keys |
+|---|---|---|
+| `sort_unstable` on 64-bit keys | 845 / 718 | 147 / 125 |
+| Radix sort, 11-bit digits, 32-bit key + index | **330–341 / 320** | **79 / 79** |
+| Counting sort by batch only (32 batches) | 67 / 67 | 17 / 17 |
+
+**Decision:**
+- **Opaque instances are binned, not sorted:** each batch's instances are
+  drawn in whatever order the cull pass appended them (D74). Batches
+  themselves are ordered by an integer key (pipeline, then material,
+  then mesh: Ericson's "Order your graphics draw calls around!") over a
+  few hundred batches, not 100,000 instances.
+- **No depth pre-pass.**
+- **Measured option, not built:** coarse front-to-back order on the GPU.
+  The cull pass would put each instance into (batch, distance bucket)
+  regions, one indirect args entry each, drawn bucket by bucket in a
+  single multi-draw. That is worth 4–13% of draw time; add it when a
+  scene is limited by pixel work.
+- **Transparent objects (Phase 16) are sorted back to front** with the
+  11-bit radix sort on 32-bit keys (79 µs for 25,000).
+
+**Sources:** Christer Ericson, "Order your graphics draw calls around!"
+(<https://realtimecollisiondetection.net/blog/?p=86>); Bevy's binned
+and sorted render phases (`bevy_core_pipeline/src/core_3d/mod.rs`);
+MJP, "To Early-Z, or Not To Early-Z" (2025,
+<https://therealmjp.github.io/posts/to-earlyz-or-not-to-earlyz>).
+
+---
+
+## D78. Render targets: `Rgba16Float` HDR, `Depth32Float` reversed, MSAA 4×, a PBR Neutral tonemap into the sRGB screen
+
+*2026-12-09, Phase 10 research.*
+
+**Question:** which colour and depth formats, which anti-aliasing, and
+which tonemap curve (the step that squeezes HDR light values into the
+screen's 0–1)?
+
+**Cost** (100,000 cubes, forward view, one draw; GPU µs of the scene
+pass + the tonemap pass; Vulkan, two runs agreeing within 1%):
+
+| Targets | 1920 × 1080 | 2560 × 1440 |
+|---|---|---|
+| LDR `Rgba8UnormSrgb`, no tonemap (reference) | 332 | 340 |
+| **`Rgba16Float` + tonemap** | 337 + 10 | 344 + 17 |
+| `Rgba16Float`, `Depth24Plus` instead of `Depth32Float` | 333 + 10 | 342 + 17 |
+| `Rg11b10Ufloat` + tonemap | 332 + 10 | 340 + 17 |
+| LDR, MSAA 4× | 367 | 397 |
+| **`Rgba16Float`, MSAA 4×** + tonemap | **390 + 11** | **454 + 17** |
+| `Rg11b10Ufloat`, MSAA 4× + tonemap | 368 + 10 | 397 + 17 |
+
+On DX12 every scene pass here took ~2× as long (the single-draw
+question in D74: 626 / 635 µs for `Rgba16Float`), but the differences
+between rows were the same size: MSAA 4× +47 / +85 µs, the tonemap
+9 / 16 µs.
+
+Tonemap curves (2560 × 1440, the tonemap pass alone): plain clamp 16.5,
+ACES (Narkowicz fit) 16.6, **Khronos PBR Neutral 16.5**, AgX (analytic)
+24.6 µs.
+
+- **HDR costs little:** `Rgba16Float` adds 1–2% to the scene and a
+  10–17 µs pass.
+- **`Depth24Plus` is no faster** (it is 4 bytes either way) and is much
+  less precise with reversed depth (D5).
+- **MSAA 4× costs 16% at 1080p and 32% at 1440p** with `Rgba16Float`.
+  `Rg11b10Ufloat` roughly halves that, but has no alpha and no sign, and only
+  5–6 mantissa bits (Unity documents its "subtle blue/yellow banding").
+- **The curve barely matters for speed;** AgX costs 50% more. What
+  differs is the look. **PBR Neutral** leaves colours below 0.76 almost
+  unchanged and only rolls off highlights. That suits stylised games
+  whose artists pick exact colours: the shmup and the tower defense.
+  ACES shifts hues and oversaturates bright colours (its fitter's own
+  note).
+- What others pick: Bevy `Rgba16Float`, MSAA 4×, TonyMcMapface (a 3D
+  lookup table). Godot 4 RGBA16F, no AA, no tonemap. Unity URP R11G11B10.
+
+**Decision:**
+- **Scene colour `Rgba16Float`, depth `Depth32Float`**: reversed
+  (cleared to 0, `Greater`), infinite far plane (D5).
+- **MSAA 4× by default**, resolved by the render pass (`resolve_target`);
+  `Config` can turn it off (1×). If high-contrast edges look jagged
+  after the resolve, a custom resolve that tonemaps each sample can
+  follow (MJP's "MSAA overview").
+- **A fullscreen tonemap pass, PBR Neutral by default** (exposure, then
+  the curve). Clamp and ACES are one-line alternatives. It writes into
+  the surface's `*Srgb` format, so the hardware does the sRGB encode
+  (wgpu handles DX12's flip-model rule for us). The 2D overlay draws
+  after it, on the screen image, unchanged.
+- The 3D lines (Phase 5) and debug draw (Phase 7) move into the HDR
+  pass, depth-tested against the scene, as D53 promised.
+
+**Sources:** Khronos PBR Neutral
+(<https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/README.md>);
+Narkowicz, "ACES Filmic Tone Mapping Curve" (2016); MJP, "A Quick
+Overview of MSAA" (<https://therealmjp.github.io/posts/msaa-overview/>);
+Unity URP `HDRColorBufferPrecision`; Bevy `ViewTarget`, `Msaa`,
+`Tonemapping` docs; Godot internal rendering architecture; Reed, "Depth
+Precision Visualized" (NVIDIA); Walbourn, "Care and Feeding of Modern
+Swap Chains"; wgpu `wgpu-hal/src/dx12/mod.rs` (`map_texture_format_nosrgb`).
+
+---
+
+## D79. Handles: index + generation, 8 bytes, in a new `kiln-core`; names are compile-time hashes
+
+*2026-12-09, Phase 10 research.*
+
+**Question:** meshes, materials and instances are referred to by
+*handles* (like an ID in a database row, not a pointer). How are they
+laid out, and what happens to a handle whose thing was removed?
+
+**A handle check costs nothing** (1,000,000 random lookups in 10,000
+slots, ns each, Linux and Windows, every target): plain index
+0.38–0.43, 32-bit handle (24-bit index + 8-bit generation) 0.38–0.43,
+**64-bit handle (32 + 32) 0.38–0.43**.
+
+**What others do:** floooh ("Handles are the better pointers") puts a
+per-slot counter next to the index and *retires* a slot whose counter
+would wrap. `slotmap`, `thunderdome` and Bevy's `Entity` use a 32-bit
+index + 32-bit generation and let the generation wrap (a stale handle
+could, in theory, alias). EnTT uses 20 + 12 bits.
+
+**Decision:**
+- **A new crate, `kiln-core`** (below `kiln-render` and the future
+  asset and world crates): `Handle<T>` = `u32` index + `NonZeroU32`
+  generation, 8 bytes, with `Option<Handle<T>>` also 8 bytes. A `Pool<T>`
+  stores slots in a `Vec` with a free list (no `HashMap`, D1).
+  Removing bumps the slot's generation, so old handles stop matching.
+  **A slot whose generation would wrap is retired, never reused**
+  (floooh's rule). With 2³² generations that never happens in practice.
+  8 bits would wrap after 256 reuses: a shmup's bullet slots do that in
+  seconds.
+- Why not 32 bits: the check costs the same, and handles don't sit in
+  GPU data or tight loops (instances reach the GPU as slot numbers).
+- **Names** (for assets in Phase 11): `Name` is a 64-bit XXH3 hash of the
+  string, computed at compile time (`xxhash-rust`'s `const_xxh3`; the
+  crate is already in kiln for D59). Debug builds keep the strings in a
+  sorted `Vec` to catch two names with the same hash (Naughty Dog's
+  practice: a 64-bit hash since The Last of Us Part II). Built when
+  Phase 11 needs it, not now.
+
+**Sources:** floooh, "Handles are the better pointers" (2018,
+<https://floooh.github.io/2018/06/17/handles-vs-pointers.html>);
+`slotmap` (`src/lib.rs`), `thunderdome` (`src/generation.rs`), Bevy 0.17
+`bevy_ecs/src/entity/mod.rs`, EnTT `entity.hpp`; Jason Gregory, Game
+Engine Architecture, string IDs.
+
+---
+
+## D80. `x86-64-v3` against `native`: AVX-512 builds matrices 2.5–3× slower
+
+*2026-12-09, Phase 10 research.* D2 compiles for this machine's CPU
+(`native`, AVX-512); a player's CPU is more like `x86-64-v3` (AVX2).
+Phase 10's CPU loops built three ways (µs, one thread / the pool of 8;
+Linux, idle machine; the Windows `.exe`s agreed within 10%):
+
+| Loop (100,000 items) | plain `x86-64` | `x86-64-v3` | `native` |
+|---|---|---|---|
+| Frustum cull, spheres as separate x/y/z/r arrays | 82 / 13.4 | 52 / 8.9 | **36 / 6.9** |
+| Frustum cull, an array of spheres | 104 / 15.4 | 105 / 15.2 | 99 / 15.5 |
+| Frustum cull, the obvious loop (early exit, `Vec::push`) | 798 | 803 | 791 |
+| `kiln_math::Mat4::from_scale_rotation_translation` + extras | 291 / 43 | **221 / 35** | 670 / 106–121 |
+| 3×4 matrix from position/quaternion/scale | **190** / 33 | 232 / 31–42 | 575 / 95–136 |
+| Position + quaternion record (a field copy) | 77 / 15 | 74–78 / 15–17 | 68–79 / 16 |
+| `sort_unstable`, 64-bit keys | 732 | 845 | **718** |
+| Radix sort, 11-bit digits | 354 | 330–341 | **320** |
+
+- **AVX-512 code builds matrices 2.5–3× slower** than the other two
+  targets, including kiln-math's own `Mat4` constructor (on Windows too:
+  648 against 218 µs). It culls 1.4× faster than `x86-64-v3`. Neither
+  target always wins.
+- **How a loop is written matters more than the target:** the obvious
+  cull loop is 22× slower than the branch-free one over separate
+  arrays.
+- The pool's 8 threads give 5–8× on these loops.
+- (A first draft of this table compared `x86-64-v3` with the plain
+  target by mistake: a scratch folder outside the repository doesn't
+  get `.cargo/config.toml`'s `native` flag. The binaries were checked
+  for `zmm`/`ymm` registers this time.)
+
+**Decision:**
+- From Phase 10 on, **CPU benchmarks run both ways**, and decisions use
+  the `x86-64-v3` numbers when the two disagree, since players run that.
+  `cargo bench` takes `RUSTFLAGS="-C target-cpu=x86-64-v3"`, which
+  replaces `.cargo/config.toml`'s flag.
+- **To do in the Phase 10 build:** run `cargo bench -p kiln-math` both
+  ways and find out why AVX-512 slows the matrix constructors (Phase 1's
+  D2 measured point transforms, not constructors). If `native` keeps
+  losing on code the engine runs every frame, the development default
+  changes to `x86-64-v3` (a new decision, not a silent edit of D2).

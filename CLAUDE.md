@@ -399,8 +399,48 @@ a crash there again, the last `gpu: <name> ...` line names the test.
 Windows jobs passed. The new `miri` job's result isn't confirmed yet:
 ask the user.
 
-**Next session: Phase 10 research** (3D meshes: the core scene
-renderer). Research first, D74+.
+**Phase 10 research decided** (D74–D80; numbers in DECISIONS):
+- D74: **GPU-driven.** Instances are GPU-resident slots (uploaded only
+  when changed); a compute pass culls them (bounding sphere, 5 planes:
+  2.2 µs Vulkan / 5.4 µs DX12 for 100,000) into per-batch regions with
+  atomic counts; one `multi_draw_indexed_indirect` per pipeline (core
+  since wgpu 27). Needs `INDIRECT_FIRST_INSTANCE` (RTX, llvmpipe have
+  it); without it, one draw per batch with a dynamic offset. wgpu
+  checks indirect draws in release (≤6 µs; keep it, DX12's
+  `first_instance` relies on it). `kiln-math` gains `Frustum`.
+- D75: **instance = 48 bytes**: position `f32×3`, tint `Color`, quat
+  `f32×4`, scale `f32×3`, four `Unorm8x4` effect values; plus a 4-byte
+  batch number record. Storage buffer. Uploads are bandwidth-bound
+  (~23 GB/s, threads barely help; ~2.9 µs per 1,000 × 64 B): **build in normal memory, copy ≥16 KB
+  blocks; never write instance by instance into mapped memory** (10–30×
+  slower). Later: upload per tick, interpolate on the GPU (Phase 12).
+- D76: **vertex = 24 bytes** (pos `f32×3`, octahedral normal
+  `Snorm16x2`, uv `f32×2`); one shared vertex buffer + `u16` index
+  buffer (`base_vertex`), a `u32` pool for meshes over 65,535 vertices.
+  Triangle order matters (+53–77% shuffled): generated meshes in strip
+  order, meshoptimizer in the baker. Runtime meshes: add/replace/remove.
+- D77: opaque is **binned, not sorted**; batches ordered by an integer
+  key. No depth pre-pass. Coarse GPU distance buckets are a measured
+  4–13% option, not built. Transparent (Phase 16): 11-bit radix sort.
+- D78: **`Rgba16Float` + `Depth32Float` reversed + MSAA 4×** (resolve
+  target; `Config` can turn it off) + **PBR Neutral** tonemap pass into
+  the surface's `*Srgb` format; overlay after it. 3D lines and debug
+  draw move into the depth-tested HDR pass.
+- D79: **`kiln-core`**: `Handle<T>` = `u32` index + `NonZeroU32`
+  generation; `Pool<T>` with a free list; a slot whose generation
+  would wrap is retired. `Name` (const XXH3-64) waits for Phase 11.
+- D80: **AVX-512 (`native`) builds matrices 2.5–3× slower** than
+  `x86-64-v3` (kiln-math's `Mat4::from_scale_rotation_translation`:
+  670 vs 221 µs per 100,000) but culls 1.4× faster. **CPU benchmarks
+  run both ways; `x86-64-v3` decides.** The build must look into
+  kiln-math's constructors under `native`. A scratch folder outside the
+  repo doesn't get `.cargo/config.toml`'s `native` flag: check binaries
+  for `zmm` registers.
+- **Open: one big instanced draw is ~2× slower on DX12** than Vulkan
+  (100,000 cubes 623 vs 332 µs); 8 draws of 12,500 match within 4%.
+  The build's benchmark checks it. Vulkan stays the Windows default.
+
+**Next: the Phase 10 build** (steps in ROADMAP; D74–D80).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

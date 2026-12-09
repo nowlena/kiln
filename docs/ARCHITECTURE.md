@@ -11,9 +11,10 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
+| 0 | `kiln-core` (Phase 10) | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes, materials and instances; later compile-time hashed `Name`s (D79) | nothing | none (`xxhash-rust` once names arrive, D59) |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
-| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49) | math, trace, alloc | `wgpu`, `bytemuck` |
+| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). Phase 10: meshes, materials and GPU-resident instances, culled on the GPU and drawn with multi-draw-indirect into an HDR target, then tonemapped (D74–D78) | math, core, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` | The job pool: worker threads (cores − 1) and the caller; ranges cut into chunks claimed with one atomic add, tree wake, results by chunk number, a scratch arena per thread; `unsafe` fenced in `pool.rs` (D66–D72) | trace, alloc, math | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
