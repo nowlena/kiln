@@ -526,7 +526,8 @@ keeps the findings). Things to know from it:
   `#[inline(never)]` function and compare against a HEAD worktree.
 - Under zsh, a command held in a variable runs with `${=cmd}`.
 - Not yet checked by hand on Windows: hold Escape over a dialog and
-  close it (R2), a live resize (R10). Not yet committed: ask the user.
+  close it (R2), a live resize (R10). Committed as 4982aa3: ask the
+  user what CI showed.
 
 **Next: Phase 11 research** (assets: `kiln-bake`, the baked format,
 loading, hot reload; ROADMAP). Phase 10 left for it: `Name` (const
