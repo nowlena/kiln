@@ -13,6 +13,9 @@
 //!   occlusion BC4 (D103). Mips made here, in linear light (D104).
 //! - `.png` / `.jpg` no model uses → colour textures (normal maps if the
 //!   file name contains `normal` or ends `_n`).
+//! - `.scene` text files, and glTF files whose nodes have a `kind`
+//!   custom property (as `file.gltf#scene`) → scenes: things to spawn
+//!   (D113; the [`scene`] module describes both forms).
 //! - Any other file → a data asset holding its bytes (levels, tuning
 //!   tables: D106's simulation data).
 //!
@@ -37,6 +40,7 @@ pub mod encode;
 pub mod gltf;
 pub mod image;
 pub mod out;
+pub mod scene;
 pub mod watch;
 
 use crate::image::Usage;
@@ -181,12 +185,15 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
     }
     used.sort();
     let mut data = Vec::new();
+    let mut scenes = Vec::new();
     for label in &files {
         let ext = extension(label);
         if matches!(ext.as_str(), "gltf" | "glb") || used.binary_search(label).is_ok() {
             continue;
         }
-        if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        if ext == "scene" {
+            scenes.push(label.clone());
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
             if !textures.iter().any(|t| t.label == *label) {
                 let stem = label
                     .rsplit('/')
@@ -228,6 +235,21 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
     names.extend(
         data.iter()
             .map(|l| (Name::new(l), l.clone(), AssetKind::Data)),
+    );
+    // glTF files with `kind` nodes make a scene each, beside their model.
+    let mut gltf_scenes = Vec::new();
+    for m in &models {
+        let nodes = m.scene_nodes(&mut report.warnings);
+        if !nodes.is_empty() {
+            let label = format!("{}#scene", m.label);
+            names.push((Name::new(&label), label.clone(), AssetKind::Scene));
+            gltf_scenes.push((label, nodes, m.content_hash));
+        }
+    }
+    names.extend(
+        scenes
+            .iter()
+            .map(|l| (Name::new(l), l.clone(), AssetKind::Scene)),
     );
     names.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for w in names.windows(2) {
@@ -310,6 +332,29 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
     // Data files.
     for label in &data {
         match bake_data(src, out, label) {
+            Ok(Some(w)) => written.push(w),
+            Ok(None) => {}
+            Err(e) => report.errors.push((label.clone(), e)),
+        }
+    }
+
+    // Scenes.
+    for label in &scenes {
+        let baked = std::fs::read(src.join(label))
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let text = std::str::from_utf8(&bytes).map_err(|_| "not UTF-8 text".to_string())?;
+                let nodes = scene::parse_text(text)?;
+                write_scene(out, label, &nodes, key_of(&[&bytes, b"scene"]))
+            });
+        match baked {
+            Ok(Some(w)) => written.push(w),
+            Ok(None) => {}
+            Err(e) => report.errors.push((label.clone(), e)),
+        }
+    }
+    for (label, nodes, hash) in &gltf_scenes {
+        match write_scene(out, label, nodes, key_of(&[&hash.to_le_bytes(), b"scene"])) {
             Ok(Some(w)) => written.push(w),
             Ok(None) => {}
             Err(e) => report.errors.push((label.clone(), e)),
@@ -437,6 +482,21 @@ fn bake_data(src: &Path, out: &Path, label: &str) -> Result<Option<(Name, String
     let mut w = Writer::new(AssetKind::Data, name, BAKER_VERSION);
     w.set_key(key).bytes(SectionKind::DATA, &bytes);
     let file = w.finish();
+    out::write_atomic(&out::path_of(out, name), &file).map_err(|e| e.to_string())?;
+    Ok(Some((name, label.to_string(), file.len() as u64)))
+}
+
+fn write_scene(
+    out: &Path,
+    label: &str,
+    nodes: &[kiln_format::scene::NodeSource],
+    key: u64,
+) -> Result<Option<(Name, String, u64)>, String> {
+    let name = Name::new(label);
+    if out::existing_key(out, name) == Some(key) {
+        return Ok(None);
+    }
+    let file = kiln_format::scene::write(name, BAKER_VERSION, key, nodes);
     out::write_atomic(&out::path_of(out, name), &file).map_err(|e| e.to_string())?;
     Ok(Some((name, label.to_string(), file.len() as u64)))
 }

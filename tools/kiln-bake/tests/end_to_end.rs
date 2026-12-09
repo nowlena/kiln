@@ -40,7 +40,7 @@ fn the_sandbox_scene_bakes_and_loads() {
     let out = dir("e2e-baked");
     let report = bake(&sources(), &out, &Options::default()).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.assets, 12);
+    assert_eq!(report.assets, 13);
 
     let mut assets = Assets::open(&out).unwrap();
     let crate_ = assets.load_model(Name::new("models/crate.gltf"));
@@ -68,6 +68,23 @@ fn the_sandbox_scene_bakes_and_loads() {
         Some("textures/crate_n.png")
     );
 
+    // Phase 12: the arena's scene, its towers and the props under them.
+    let level = assets.load_scene(Name::new("levels/arena.scene"));
+    assets.wait();
+    let scene = assets.scene(level).expect("the arena");
+    let kinds = |k: &str| {
+        scene
+            .nodes
+            .iter()
+            .filter(|n| n.kind() == Name::new(k))
+            .count()
+    };
+    assert_eq!((kinds("tower"), kinds("prop")), (3, 6));
+    let west = scene.nodes[0];
+    assert_eq!(scene.text(west.name()), Some("west"));
+    assert_eq!(scene.nodes[1].parent(), Some(0));
+    assert_eq!(west.model(), Name::new("models/crate.gltf"));
+
     // With a GPU, the textures arrive too.
     let Ok(gpu) = Gpu::headless() else {
         eprintln!("no GPU: textures not checked");
@@ -84,7 +101,7 @@ fn the_sandbox_scene_bakes_and_loads() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let st = assets.stats();
-    assert_eq!((st.loading, st.ready, st.failed), (0, 11, 0), "{st:?}");
+    assert_eq!((st.loading, st.ready, st.failed), (0, 12, 0), "{st:?}");
     for t in [
         "textures/crate.png",
         "textures/crate_n.png",

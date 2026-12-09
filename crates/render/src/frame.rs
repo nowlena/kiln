@@ -41,6 +41,30 @@ pub struct FrameEncoder<'a> {
     belt: StagingBelt,
     timer: Option<&'a mut GpuTimer>,
     id: u64,
+    blend: Blend,
+}
+
+/// Where a frame falls between the simulation's last two ticks (D45,
+/// D112): what a renderer that interpolates on the GPU needs. The runtime
+/// sets it on each frame's encoder ([`FrameEncoder::set_blend`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blend {
+    /// 0 draws the tick before the latest, 1 the latest; between, a mix.
+    pub alpha: f32,
+    /// Ticks run so far. When it changes, the latest tick's instances
+    /// become the previous ones on the GPU.
+    pub tick: u64,
+}
+
+impl Default for Blend {
+    /// The latest tick as it is (alpha 1), tick 0: what a frame drawn
+    /// outside the runtime (a test, a tool) gets.
+    fn default() -> Blend {
+        Blend {
+            alpha: 1.0,
+            tick: 0,
+        }
+    }
 }
 
 impl std::fmt::Debug for FrameEncoder<'_> {
@@ -81,7 +105,23 @@ impl<'a> FrameEncoder<'a> {
             belt,
             timer,
             id,
+            blend: Blend::default(),
         }
+    }
+
+    /// Where this frame falls between ticks. Set by the runtime before the
+    /// game draws; [`Blend::default`] (the latest tick, unblended) until
+    /// then.
+    #[must_use]
+    pub fn blend(&self) -> Blend {
+        self.blend
+    }
+
+    /// Sets where this frame falls between ticks: what the runtime does
+    /// for every frame. A frame made by hand draws the latest tick unless
+    /// told otherwise.
+    pub fn set_blend(&mut self, blend: Blend) {
+        self.blend = blend;
     }
 
     /// This frame's number on its [`Gpu`]: each `FrameEncoder` made from a
@@ -121,6 +161,7 @@ impl<'a> FrameEncoder<'a> {
             belt,
             timer,
             id,
+            ..
         } = self;
         let load = match clear {
             Some(c) => wgpu::LoadOp::Clear(wgpu::Color {

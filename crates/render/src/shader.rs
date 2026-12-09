@@ -349,6 +349,7 @@ mod tests {
     /// a pipeline that doesn't match its shader is caught too.
     #[test]
     fn errors_are_reported_not_panicked() {
+        let _one = crate::gpu_test("errors_are_reported_not_panicked");
         let Ok(gpu) = Gpu::headless() else {
             return;
         };

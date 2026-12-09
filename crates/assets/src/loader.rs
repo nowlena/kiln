@@ -63,6 +63,7 @@ pub(crate) enum Payload {
     Material(MaterialInfo),
     Model(Vec<ModelPart>),
     Data(Vec<u8>),
+    Scene(kiln_format::scene::Scene),
 }
 
 /// To the main thread.
@@ -327,6 +328,9 @@ impl Loader {
                 Payload::Model(kiln_format::model::read(&file).map_err(e)?.to_vec())
             }
             AssetKind::Data => Payload::Data(file.section(SectionKind::DATA).map_err(e)?.to_vec()),
+            AssetKind::Scene => {
+                Payload::Scene(kiln_format::scene::read(&file).map_err(e)?.to_owned())
+            }
         })
     }
 

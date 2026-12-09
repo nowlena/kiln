@@ -15,7 +15,10 @@ kiln-math.workspace = true
 kiln-format.workspace = true
 # glTF 2.0 and .glb (D104). No `import` feature: it pulls in the `image`
 # crate; the baker reads buffers and images itself.
-gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength"] }
+# Reads glTF nodes' custom properties (`extras`) for scenes (D113); gltf
+# already depends on it.
+serde_json = "1"
 # JPEG (222 MP/s) and PNG (141 MP/s) decoders, the fastest measured (D104).
 zune-jpeg = "0.5.15"
 zune-core = "0.5.4"

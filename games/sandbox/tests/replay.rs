@@ -2,7 +2,8 @@
 //! one OS replays bit-identically on another (D57–D61).
 //!
 //! `data/flight.replay` is a scripted flight (flying, mouse-look, the
-//! swarm switched on, turning, the mouse freed), recorded on Windows by
+//! swarm switched on, turning, the mouse freed, the run restarted with
+//! R), recorded on Windows by
 //! `record_the_flight` below. CI replays it on Linux and on Windows and
 //! checks every tick's state hash against the recorded one, then records
 //! the same script afresh and checks that it records the same hashes.
@@ -70,6 +71,7 @@ fn script(i: u64, input: &mut InputState) {
             input.key_event(Key::E, true);
             input.key_event(Key::Up, true);
         }
+        800 => tap(input, Key::R), // restart the run (Phase 12)
         900 => tap(input, Key::Minus),
         1000 => {
             input.key_event(Key::D, false);

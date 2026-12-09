@@ -11,8 +11,9 @@ use crate::image::Usage;
 use kiln_core::Name;
 use kiln_format::material::{AlphaMode, MaterialInfo, SamplerKey, Wrap};
 use kiln_format::model::ModelPart;
+use kiln_format::scene::{NodeSource, ParamSource};
 use kiln_format::{Vertex, mesh, model};
-use kiln_math::{Quat, Vec2, Vec3};
+use kiln_math::{Quat, Transform, Vec2, Vec3};
 use std::path::Path;
 
 /// An image a model uses.
@@ -325,6 +326,84 @@ impl Source {
         let model_bytes = model::write(Name::new(&self.label), baker_version, model_key, &parts);
         files.insert(0, (self.label.clone(), model_bytes));
         Ok(files)
+    }
+
+    /// The nodes with a `kind` custom property, as scene records (D113),
+    /// parents first; each placed relative to its nearest ancestor that
+    /// has a `kind` too. Empty if no node has one. Properties that aren't
+    /// numbers, booleans or strings are skipped with a warning.
+    pub fn scene_nodes(&self, warn: &mut Vec<String>) -> Vec<NodeSource> {
+        let mut out: Vec<NodeSource> = Vec::new();
+        let Some(scene) = self
+            .doc
+            .default_scene()
+            .or_else(|| self.doc.scenes().next())
+        else {
+            return out;
+        };
+        // (node, the record it hangs under, its transform since that record)
+        let mut stack: Vec<(gltf::Node<'_>, Option<usize>, [[f32; 4]; 4])> =
+            scene.nodes().map(|n| (n, None, IDENTITY)).collect();
+        stack.reverse();
+        while let Some((node, under, since)) = stack.pop() {
+            let m = mul(&since, &node.transform().matrix());
+            let props = node
+                .extras()
+                .as_ref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok());
+            let kind = props
+                .as_ref()
+                .and_then(|p| p.get("kind"))
+                .and_then(serde_json::Value::as_str);
+            let (next_under, next_since) = match (kind, &props) {
+                (Some(kind), Some(serde_json::Value::Object(map))) => {
+                    let (t, r, s) = decompose(&m);
+                    let mut rec = NodeSource {
+                        kind: kind.to_string(),
+                        name: node.name().unwrap_or_default().to_string(),
+                        model: String::new(),
+                        parent: under,
+                        local: Transform::new(t, r, s),
+                        tick: 0,
+                        params: Vec::new(),
+                    };
+                    for (key, value) in map {
+                        let label = || format!("{}: node {:?}: `{key}`", self.label, node.name());
+                        match (key.as_str(), value) {
+                            ("kind", _) => {}
+                            ("model", serde_json::Value::String(v)) => rec.model = v.clone(),
+                            ("tick", v) if v.as_u64().is_some() => {
+                                rec.tick =
+                                    u32::try_from(v.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+                            }
+                            (_, serde_json::Value::Number(v)) => {
+                                #[allow(
+                                    clippy::cast_possible_truncation,
+                                    reason = "f32 parameters"
+                                )]
+                                let x = v.as_f64().unwrap_or(0.0) as f32;
+                                rec.params.push((key.clone(), ParamSource::Number(x)));
+                            }
+                            (_, serde_json::Value::Bool(b)) => rec
+                                .params
+                                .push((key.clone(), ParamSource::Number(f32::from(u8::from(*b))))),
+                            (_, serde_json::Value::String(v)) => {
+                                rec.params.push((key.clone(), ParamSource::Text(v.clone())));
+                            }
+                            _ => warn.push(format!("{}: skipped (not a number or text)", label())),
+                        }
+                    }
+                    out.push(rec);
+                    (Some(out.len() - 1), IDENTITY)
+                }
+                _ => (under, m),
+            };
+            let children: Vec<_> = node.children().collect();
+            for c in children.into_iter().rev() {
+                stack.push((c, next_under, next_since));
+            }
+        }
+        out
     }
 
     fn material(&self, m: &gltf::Material<'_>) -> MaterialInfo {

@@ -413,6 +413,7 @@ mod tests {
 
     #[test]
     fn simulate_loss_sets_the_flag_at_once() {
+        let _one = crate::gpu_test("simulate_loss_sets_the_flag_at_once");
         let Some(gpu) = own_gpu() else { return };
         assert!(!gpu.is_lost());
         // With work still in flight, as after a frame's submit.
@@ -430,6 +431,7 @@ mod tests {
     /// (D46), naming the error.
     #[test]
     fn a_wgpu_error_panics_in_debug_builds() {
+        let _one = crate::gpu_test("a_wgpu_error_panics_in_debug_builds");
         let Some(gpu) = own_gpu() else { return };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _scope = kiln_alloc::enter(Scope::Renderer);

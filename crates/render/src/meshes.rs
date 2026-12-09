@@ -142,7 +142,9 @@ const _: () = assert!(ARGS_SIZE == 20);
 struct CullRaw {
     planes: [[f32; 4]; 5],
     count: u32,
-    pad: [u32; 3],
+    /// How far between the previous tick and the latest (D112).
+    alpha: f32,
+    pad: [u32; 2],
 }
 
 /// `View` in mesh.wgsl.
@@ -342,13 +344,24 @@ pub struct MeshRenderer {
     scratch16: Vec<u16>,
     meshes_changed: bool,
 
-    // The GPU's copy of the instances.
+    // The GPU's copy of the instances: as of the latest tick (`instances`)
+    // and the tick before (`previous`); the cull pass blends the two by
+    // the frame's alpha into `drawn`, which the vertex shader reads (D112).
     instances: Buf,
+    previous: Buf,
+    drawn: Buf,
     mesh_of: Buf,
     visible: Buf,
-    /// Instance slots the three buffers above hold: they grow together
-    /// (D90, P5).
+    /// Instance slots the buffers above hold: they grow together (D90,
+    /// P5).
     slot_capacity: usize,
+    /// The tick count (`Blend::tick`) of the last `prepare`: when it
+    /// changes, `instances` is copied to `previous` before the new tick's
+    /// changes are sent.
+    last_tick: Option<u64>,
+    /// `previous` holds the same as `instances`: nothing to copy at the
+    /// next tick (a scene that doesn't move costs nothing per tick).
+    previous_same: bool,
     /// The store the copy is of (its id), and the epoch it was last
     /// synced at: changes stamped later are sent next (D90).
     synced: Option<(u64, u64)>,
@@ -461,6 +474,8 @@ impl MeshRenderer {
                 buffer_entry(3, compute, read, false, 0),
                 buffer_entry(4, compute, write, false, 0),
                 buffer_entry(5, compute, write, false, 0),
+                buffer_entry(6, compute, read, false, 0),
+                buffer_entry(7, compute, write, false, 0),
             ],
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -518,9 +533,23 @@ impl MeshRenderer {
             scratch16: Vec::new(),
             meshes_changed: true,
             instances: Buf::new(gpu, "mesh instances", STORAGE, START_SLOTS as u64 * 48),
+            previous: Buf::new(
+                gpu,
+                "mesh instances, previous tick",
+                STORAGE,
+                START_SLOTS as u64 * 48,
+            ),
+            drawn: Buf::new(
+                gpu,
+                "mesh instances, blended",
+                STORAGE,
+                START_SLOTS as u64 * 48,
+            ),
             mesh_of: Buf::new(gpu, "mesh instance meshes", STORAGE, START_SLOTS as u64 * 8),
             visible: Buf::new(gpu, "mesh visible list", STORAGE, START_SLOTS as u64 * 4),
             slot_capacity: START_SLOTS,
+            last_tick: None,
+            previous_same: false,
             synced: None,
             batches: Buf::new(gpu, "mesh batches", STORAGE, 1 << 10),
             args: Buf::new(
@@ -962,6 +991,8 @@ impl MeshRenderer {
             let cap = (slots.max(2 * self.slot_capacity) as u64).min(max_slots) as usize;
             self.slot_capacity = cap;
             self.instances.replace(gpu, cap as u64 * record);
+            self.previous.replace(gpu, cap as u64 * record);
+            self.drawn.replace(gpu, cap as u64 * record);
             self.mesh_of.replace(gpu, cap as u64 * 8);
             self.visible.replace(gpu, cap as u64 * 4);
         }
@@ -995,6 +1026,9 @@ impl MeshRenderer {
             );
             write(upload, belt, &self.regions.buffer, 0, &self.regions_cpu);
         }
+        let blend = frame.blend();
+        let ticked = self.last_tick != Some(blend.tick);
+        self.last_tick = Some(blend.tick);
         {
             let (_, upload, belt) = frame.uploads();
             let (records, changed_records, meshes, changed_meshes) = instances.sync_parts();
@@ -1003,12 +1037,31 @@ impl MeshRenderer {
             let mut sent = 0u64;
             if resync {
                 // A new store, a new renderer (after a lost GPU, D83) or
-                // new buffers: everything.
+                // new buffers: everything, with nothing to blend from.
                 write(upload, belt, &self.instances.buffer, 0, records);
+                write(upload, belt, &self.previous.buffer, 0, records);
                 write(upload, belt, &self.mesh_of.buffer, 0, meshes);
-                sent = records.len() as u64;
+                sent = 2 * records.len() as u64;
+                self.previous_same = true;
             } else {
+                if ticked && !self.previous_same && !records.is_empty() {
+                    // The latest tick on the GPU becomes the previous one,
+                    // before this tick's changes land (recorded first in
+                    // the upload encoder; ≤3 µs for 4.8 MB, D112).
+                    upload.copy_buffer_to_buffer(
+                        &self.instances.buffer,
+                        0,
+                        &self.previous.buffer,
+                        0,
+                        records.len() as u64,
+                    );
+                }
+                if ticked {
+                    self.previous_same = true;
+                }
+                let previous_same = &mut self.previous_same;
                 changed_records.runs_since(seen, slots, |run| {
+                    *previous_same = false;
                     let bytes = &records[run.start * 48..run.end * 48];
                     write(
                         upload,
@@ -1029,6 +1082,24 @@ impl MeshRenderer {
                         bytes,
                     );
                 });
+                // Snapped instances (new, teleported) have no previous
+                // place: their current one goes there too.
+                match instances.snaps_since(seen) {
+                    Some(runs) => {
+                        for (first, n) in runs {
+                            let (a, b) = (first as usize * 48, (first + n) as usize * 48);
+                            let Some(bytes) = records.get(a..b.min(records.len())) else {
+                                continue;
+                            };
+                            write(upload, belt, &self.previous.buffer, a as u64, bytes);
+                            sent += bytes.len() as u64;
+                        }
+                    }
+                    None => {
+                        write(upload, belt, &self.previous.buffer, 0, records);
+                        sent += records.len() as u64;
+                    }
+                }
             }
             counter!("mesh upload KB", sent / 1024);
         }
@@ -1039,7 +1110,8 @@ impl MeshRenderer {
         let cull = CullRaw {
             planes: frustum.planes.map(|p| [p.x, p.y, p.z, p.w]),
             count: slot_count,
-            pad: [0; 3],
+            alpha: blend.alpha.clamp(0.0, 1.0),
+            pad: [0; 2],
         };
         let c = &view_proj.cols;
         let to_sun = -self.light.direction.normalize();
@@ -1221,6 +1293,8 @@ impl MeshRenderer {
                 entry(3, &self.batches.buffer),
                 entry(4, &self.args.buffer),
                 entry(5, &self.visible.buffer),
+                entry(6, &self.previous.buffer),
+                entry(7, &self.drawn.buffer),
             ],
         });
         let draw = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1228,7 +1302,7 @@ impl MeshRenderer {
             layout: &self.draw_layout,
             entries: &[
                 entry(0, &self.view_uniform),
-                entry(1, &self.instances.buffer),
+                entry(1, &self.drawn.buffer),
                 entry(2, &self.visible.buffer),
                 wgpu::BindGroupEntry {
                     binding: 3,

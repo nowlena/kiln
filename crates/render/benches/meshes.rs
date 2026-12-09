@@ -19,8 +19,8 @@
 use kiln_alloc::{CountingAlloc, Scope};
 use kiln_math::{Color, LinearRgba, Mat4, Quat, Rng, Vec3};
 use kiln_render::{
-    FrameEncoder, Gpu, GpuTimer, Instance, InstanceRun, Instances, Materials, MeshData, MeshHandle,
-    MeshRenderer, Meshes, Offscreen, SceneTargets, Textures,
+    Blend, FrameEncoder, Gpu, GpuTimer, Instance, InstanceRun, Instances, Materials, MeshData,
+    MeshHandle, MeshRenderer, Meshes, Offscreen, SceneTargets, Textures,
 };
 use std::time::Instant;
 
@@ -43,6 +43,12 @@ enum Change {
     Scattered,
     /// Every instance, written through `run_mut`.
     All,
+    /// D112's hand-off: frames at 144 Hz, a 60 Hz tick every 2.4 frames
+    /// writes every instance; every frame blends the last two by alpha.
+    Ticks144,
+    /// Nothing written, every frame blended at alpha 0.5: the blend's own
+    /// cost in the cull.
+    BlendOnly,
 }
 
 struct World {
@@ -159,12 +165,34 @@ fn measure(
                     v.set_position(v.position() + Vec3::new(0.0, 0.001, 0.0));
                 }
             }
+            Change::Ticks144 => {
+                let ticked = i == 0 || (i * 60) / 144 != ((i - 1) * 60) / 144;
+                if ticked {
+                    for v in instances.run_mut(*run) {
+                        v.set_position(v.position() + Vec3::new(0.0, 0.01, 0.0));
+                    }
+                }
+            }
+            Change::BlendOnly => {}
         }
+        #[allow(clippy::cast_precision_loss, reason = "small counts")]
+        let blend = match change {
+            Change::Ticks144 => Blend {
+                alpha: ((i * 60) % 144) as f32 / 144.0,
+                tick: (i * 60 / 144) as u64,
+            },
+            Change::BlendOnly => Blend {
+                alpha: 0.5,
+                tick: 0,
+            },
+            _ => Blend::default(),
+        };
         let wrote = t.elapsed().as_secs_f64() * 1e6;
         let a = kiln_alloc::scoped_stats();
         #[allow(clippy::disallowed_methods, reason = "a benchmark times itself")]
         let t = Instant::now();
         let mut frame = FrameEncoder::new(gpu, Some(timer));
+        frame.set_blend(blend);
         meshes.prepare(&mut frame, store, materials, textures, instances, view_proj);
         if draw {
             {
@@ -258,6 +286,25 @@ fn main() {
         Change::All,
         false,
     );
+    println!("\nthe hand-off (D112): previous + current on the GPU, blended in the cull:");
+    let blend = Change::BlendOnly;
+    row("overview, alpha 0.5", &mut w, &overview, blend, true);
+    row(
+        "overview, alpha 0.5, cull only",
+        &mut w,
+        &overview,
+        blend,
+        false,
+    );
+    let ticks = Change::Ticks144;
+    row(
+        "144 Hz, all written each tick",
+        &mut w,
+        &forward,
+        ticks,
+        true,
+    );
+    row("144 Hz, ... cull only", &mut w, &forward, ticks, false);
     drop(w);
 
     println!("\nwithout MSAA:");

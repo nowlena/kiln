@@ -1,0 +1,22 @@
+# The sandbox's arena (Phase 12, D113): baked by kiln-bake into
+# levels/arena.scene and spawned by the sandbox's spawners at each reset.
+# Edit it while `kiln-bake --watch` runs, then press R in the sandbox.
+#
+# kind   x    y   z    key=value ...      (rules: tools/kiln-bake/src/scene.rs)
+# tower: effect=poison|slow|drain, radius (m), power (per second, or the
+#        fraction of speed for slow), every (ticks between shots).
+# prop:  drawn only; under a tower (parent=) it moves with it.
+
+tower  -30  0   0   name=west  effect=poison radius=9  power=6   every=30 model=models/crate.gltf scale=2
+prop     0  1   0   parent=west model=models/plant.gltf scale=0.6
+
+tower   30  0   0   name=east  effect=slow   radius=12 power=0.7 every=20 model=models/crate.gltf scale=2 yaw=30
+prop     0  1   0   parent=east model=models/plant.gltf scale=0.6
+
+tower    0  0 -30   name=north effect=drain  radius=7  power=15  every=45 model=models/crate.gltf scale=2 yaw=-20
+prop     0  1   0   parent=north model=models/plant.gltf scale=0.6
+
+# A gate of crates by the start, and a plant beside it.
+prop    -8  0  14   model=models/crate.gltf scale=1.5
+prop     8  0  14   model=models/crate.gltf scale=1.5 yaw=45
+prop     8  1.5 14  model=models/plant.gltf

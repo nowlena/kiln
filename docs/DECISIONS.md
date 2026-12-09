@@ -6346,3 +6346,240 @@ store's index, 7.6 MB):
   equal ones differ. A store of non-`Pod` things hashes through a
   per-thing function the game gives. Chunked on the jobs, as the
   sandbox does (D69, D92).
+
+---
+
+## D114. Phase 12 as built: stores, effects, the hand-off, scenes, snapshots, saves, and where the build left the research
+
+*2026-12-09, Phase 12 build.* What was built (ROADMAP's Phase 12), and
+each place the build departed from D109–D113, with the reason.
+
+**How a game uses it:**
+
+```rust
+// The simulation: a struct of stores, cloned whole into snapshots.
+#[derive(Clone)]
+struct World {
+    monsters: Store<Monster>,                 // T: Copy (D109)
+    poison: Effects<Monster, f32>,            // a flat list per kind (D110)
+    tree: Hierarchy,                          // attached things only (D111)
+}
+// Game::reset: `store.reset()` (not `clear`) so handles start over.
+// Game::update, each tick:
+w.poison.tick_sum(ctx.tick, &w.monsters, &mut damage);   // accumulators by place
+ctx.jobs.for_each_chunk(w.monsters.as_mut_slice(), 2048, |job, chunk| ...);
+w.poison.add(Effect::new(handle, ctx.tick, 240, 5.0));
+instances.run_mut(run)...;                    // written on the tick (D112)
+instances.snap_in_run(run, i);                // a respawn jumps, never slides
+// Game::save_snapshot / load_snapshot: s.save(&self.world) / s.load(&mut self.world)
+// A level: assets.load_scene(name!("levels/1.scene")); assets.wait();
+spawners.add(name!("tower"), spawn_tower);    // fn(&mut World, &Spawn) -> Option<NodeHandle>
+spawners.spawn(&mut world, &assets.scene(h).unwrap(), 0..=0, &mut problems);
+// A save game: numbered fields (kiln_world::save)
+let mut w = SaveWriter::new(name!("my game"), 1);
+w.vec3(1, player.position).u32(2, player.hp);
+kiln_world::save::write_file(&path, &w.finish())?;
+```
+
+**Built** (crate docs give the details):
+- **`kiln-world`** (new): `Store<T>` (dense `Vec<T>` + handles +
+  its own slot index; `add`, `remove` (swap-remove), `retain`, slices,
+  `hash_into`, `clone_from` reusing memory, `reset`), `Effects<T, V>`
+  (`Separate` or `OnePerTarget`; `tick`, `tick_sum`, `tick_max`,
+  `add_or_merge`, `hash_into`), `Hierarchy` (level order, dirty and
+  moved flags, `set_parent` re-sorts with a counting sort), `Spawners`
+  (D113's table), `save` (writer, reader, `write_file`). Property tests
+  against simple models for all of them; random save files and damaged
+  ones (3,000) never panic.
+- **`kiln-math::Transform`** (TRS, `*` composes, `lerp`, `to_mat4`).
+- **`kiln-render`**: `Blend { alpha, tick }` on the `FrameEncoder` (the
+  runtime sets it); `MeshRenderer` keeps `previous` and a `drawn`
+  buffer beside the instances; `cull.wgsl` blends, culls the blended
+  instance and writes it to `drawn`, which the vertex shader reads;
+  `Instances::{snap, snap_in_run, snap_run}`; `Instance::from_transform`.
+- **`kiln-format::scene`** + **`kiln-bake`**: `.scene` text files and
+  glTF `extras` baked into scene records; **`kiln-assets`**:
+  `load_scene`, `scene`, `scene_version` (its models are asked for when
+  it arrives, so `wait` covers them).
+- **`kiln-runtime`**: `Snapshot`, `Game::save_snapshot` /
+  `load_snapshot`, a ring of them, `Runner::seek`, **F7 rewinds 5 s**,
+  `Config::{snapshot_every, snapshots}`; **`kiln-replay`**:
+  `Recording::{end, cursor_at, truncate}`.
+- **The sandbox** (`games/sandbox/src/world.rs`): the crowd in a
+  `Store<Monster>` with poison, slow and drain lists; monsters die and
+  are replaced (the store's churn, and snaps); an arena of towers and
+  props from `levels/arena.scene`; **G** carries a tower, **R**
+  restarts, **F3** saves, **F4** loads.
+
+**Where the build departed from the research:**
+
+1. **`Transform` lives in `kiln-math`**, not `kiln-world`: the
+   renderer's `Instance::from_transform` needs it, and `kiln-render`
+   doesn't depend on `kiln-world`. `kiln-math` stays dependency-free.
+2. **A store's handle index is its own**, not `kiln-core`'s `Pool<u32>`:
+   a slot is (generation, place), a free list threaded through `place`,
+   one compare per lookup. The effects tick went 1.23 → 0.98 ns an
+   effect with it (the pool's enum states cost a branch per lookup).
+3. **An effect's end tick is `u32`** (the low 32 bits of the tick): an
+   effect is 16 bytes, not 24, 10% faster; it wraps after 2.3 years at
+   60 ticks a second (documented). The `Separate` stacking has its own
+   loop without the one-per-target bookkeeping (1.99 → 1.23 ns).
+4. **Effects name their target by handle, not by place** (D110's
+   scratch used the place): stores swap-remove, so a place changes
+   hands. The handle check is a random read of the store's index, so
+   the tick costs 0.97 ns an effect at 1,000 monsters (research 0.71),
+   1.64 at 10,000 (0.76) and 2.54 at 100,000 (0.85). 1,000 monsters × 10
+   effects: 9.8 µs a tick against the research's 7. Accepted for now; a
+   list kept in target order (or places fixed up on removal) would win
+   it back if a game needs a million effects.
+5. **The hand-off** is as D112 says, with three details: the alpha and
+   the tick number ride on the `FrameEncoder` (`Blend`), so
+   `MeshRenderer::prepare` keeps its signature; current → previous is
+   copied on the GPU **only on the first frame after a tick, and only
+   if they differ** (a static scene copies nothing); snaps are kept per
+   change epoch for 16 epochs, so a renderer that missed a few frames
+   still snaps, and one further behind resends everything. Instances
+   added to a store snap by themselves (no slide in from the slot's
+   last owner).
+6. **A snapshot is a list of typed parts** (`Snapshot::save(&value)` /
+   `load(&mut value)`, each a `Box<dyn Any>` kept and overwritten with
+   `clone_from`), not raw bytes: any `Clone` value works, and for stores
+   of `Copy` things it is the same `memcpy`. After the first few, saving
+   allocates nothing. The ring is **24 snapshots, one every 300 ticks**
+   (2 minutes back), set by `Config`, not by a memory budget: the
+   runtime can't see a part's size, so the docs give the sum (the
+   sandbox: ~6 MB each, ~140 MB for the ring, in `Scope::Dev`).
+   A snapshot also keeps the action state (presses are edges) and a
+   cursor into the recording. **Seeking runs the ticks from the
+   snapshot to the exact tick at once** (≤300 at 60 a second) and
+   replays on from there, checking hashes; F6 still replays from tick 0.
+7. **Save games keep a version number, not a migration list**: one game
+   owns its format, and `if file.version() < 3 { … }` in its loading
+   code is the migration. A list (Factorio's) waits for mods. Wire
+   format: protobuf's keys and varints; floats as 4 bytes; lists of
+   floats packed; messages nested with a 5-byte length filled in at
+   `end()`; names as 8 bytes. Header: `KILNSAVE`, layout version, the
+   game's `Name` (another game's save is refused), the game's version;
+   XXH3-64 at the end.
+8. **Scenes:** the text form is a line per record, `kind x y z
+   key=value…` (`name`, `parent` by an earlier name, `model`,
+   `yaw/pitch/roll` in degrees, `scale`, `tick`; any other key is a
+   parameter, a number or a name). glTF nodes with a `kind` property
+   become records; plain nodes between them pass on their transform.
+   Records are parents first (checked: a parent comes before its child),
+   which is all `Hierarchy` needs. Name values keep their text in the
+   file, for messages. A record whose kind has no spawner is skipped and
+   named in the problems text; its children still spawn under its
+   parent. `Spawners::spawn` takes a tick range, for waves.
+9. **`Store::reset`, `Hierarchy::reset` and `Pool::reset`** (new, not
+   in the research): `clear` bumps every handle's generation, so stale
+   handles never match, but then a second `Game::reset` hands out other
+   handle bits than the first, the effect lists hash their targets'
+   handles, and every replay diverged at tick 0. `reset` starts the
+   generations over; the docs say to use it only when no handle is
+   kept (a game's reset). Found by the sandbox's end-to-end test.
+10. **`Effects::hash_into` stages words and hashes them in bulk** (three
+    hasher calls an effect before): the sandbox's `hash_state` 218 → 98
+    µs, its tick 1.06 → 0.83 ms. Like `hash_pod`, words that read as
+    `-0.0` or NaN are made canonical: two states may rarely hash alike,
+    never two equal ones differently.
+11. **Loading a save mid-recording**: a replay records input, not files,
+    so F4 in a replay reads the save file again; the replay matches
+    while the file is unchanged. An edited scene takes effect at a
+    restart (R) or reset, as D106 says for simulation data. A shipped
+    game would start a new recording at a load.
+
+**Checked by hand** (Windows, 2026-12-09): the arena loads and a tower
+can be carried (G). Not yet confirmed one by one: R, F3, F4, F7, and
+editing `arena.scene` under `kiln-bake --watch`.
+
+**CI:** the research push's Linux job died of a segfault in
+`kiln-render`'s unit tests (llvmpipe), as `tests/gpu.rs` once did (D65).
+Not reproduced here in 240 runs on 1, 2, 4 and 8 cores. The unit tests
+that open a GPU now run one at a time and write their names to stderr
+past the test framework's capture (`gpu_test`), so another crash would
+say which test it was in.
+
+---
+
+## D115. Phase 12 measurements
+
+*2026-12-09, Phase 12 build.* WSL2 on the 8-core machine, the RTX 5070
+Ti on Windows for the GPU; idle first (30 s over 92%).
+
+**Stores** (`cargo bench -p kiln-world`, 64-byte things):
+
+| 100,000 things | `x86-64-v3` | `native` | D109's research (v3) |
+|---|---|---|---|
+| spawn (room reserved) | 2.28 ns | 2.06 ns | 14 ns ¹ |
+| move (`pos += vel * dt`) | 49.7 µs | 156.6 µs ² | 51 µs |
+| extract to 48-byte instances | 87.6 µs | 85.5 µs | 89 µs |
+| look up by handle | 0.98 ns | 0.84 ns | 1.2 ns |
+| despawn + spawn | 12.6 ns | 13.2 ns | 23 ns |
+| snapshot (`clone_from`) / restore | 99 / 99 µs | 116 / 99 µs | 104 / 87 µs |
+| `hash_into` (things + handles) | 218 µs | 177 µs | ~190 µs |
+
+All with 0 allocations (despawn + spawn in steady state too). At
+10,000: move 4.8 µs, snapshot 10 µs.
+¹ The research timed spawning with the index's growth. ² The
+array-of-structs loop under AVX-512 again (D86); v3 decides.
+
+**Effects** (3 kinds, ~10 live per monster): 1,000 monsters 9.8 µs a
+tick (0.97 ns an effect), 10,000 164 µs (1.64), 100,000 2.54 ms (2.54);
+0 allocations; `native` the same. See D114 point 4.
+
+**Hierarchy** (100,000 nodes, 3 levels): every node moved 624 µs
+(6.2 ns; research 4.3 ns without the moved flags), 1% of the ships moved
+43 µs (0.43 ns; research 0.53), nothing moved 38 µs.
+
+**The hand-off** (`cargo bench -p kiln-render --bench meshes`, 1080p,
+MSAA 4×, 100,000 cubes; new rows):
+
+| | Vulkan GPU | Vulkan CPU p50 / p99 | DX12 GPU | DX12 CPU p50 / p99 |
+|---|---|---|---|---|
+| overview (all in view), alpha 1 | 596 µs | 61 / 223 µs | — | — |
+| overview, alpha 0.5 (blending) | 598 µs | 58 / 255 µs | 571 µs | 100 / 297 µs |
+| the cull alone, alpha 0.5, all in view | 1.5 µs | 21 µs | 19.7 µs | 33 µs |
+| 144 Hz, all 100,000 written on each tick | 226 µs | 110 / 285 µs | 200 µs | 176 / 464 µs |
+
+The research's scratch build (D112) measured 595–597 µs for the
+overview with blending, against 579 µs without, on its day; this build
+matches it (D88's 544 µs was another day's driver and clocks). DX12's
+cull grows with what is in view (19.7 µs at 100,000, 7.6 µs at 23,000):
+it writes each visible blended instance (4.8 MB at 100,000).
+
+**The sandbox** (100,000 monsters, ~105,000 live effects, two towers;
+after 2,700 ticks; a frame of one tick with no GPU, so the crowd, the
+effects, the fake work and the runtime):
+
+| | `native` | `x86-64-v3` |
+|---|---|---|
+| a one-tick frame, p50 | 0.83 ms (1.06 before D114 point 10) | 1.01 ms ³ |
+| `hash_state` | 98 µs (218 before) | 244 µs ³ |
+| snapshot save / load (after the first) | 100 / 100 µs | 102 / 102 µs |
+| the first snapshot (allocates, `Scope::Dev`) | 1.7 ms | 1.8 ms |
+| save game: 2.0 MB, write / load | 10–17 ms / 0.6–0.7 ms | |
+
+³ Measured before point 10's change.
+In the window (Windows, RTX, `--profile fast`, 144 Hz vsync, the baked
+arena): 137 fps, GPU 0.42 ms p50, CPU 0.64 ms p50, **0 kiln
+allocations a frame**.
+
+**Checks:** `cargo test --workspace --all-features` (Linux, GPU tests
+on llvmpipe) and `cargo wtest --workspace --all-features` (Windows, the
+RTX) pass; the blend test also on DX12; `zero_alloc` 0 kiln
+allocations on both. `flight.replay` was re-recorded on Windows (the
+crowd changed, and the script now presses R) and replays bit-identically
+on Linux and Windows, on 1, 2, 4 and 8 threads.
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.43 s | 0.43 s | 0.45 s | 0.45 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.50 s | 0.49 s | 0.53 s | 0.51 s | 5 s |
+| Engine (`crates/render/src/meshes.rs`) | 0.66 s | 0.70 s | 0.68 s | 0.69 s | 5 s |
+| Engine (`crates/core/src/pool.rs`) | 0.77 s | 0.76 s | 0.77 s | 0.78 s | 5 s |
+| Engine (`crates/world/src/store.rs`) | 0.50 s | 0.49 s | 0.51 s | 0.51 s | 5 s |
+| Engine (`crates/assets/src/lib.rs`) | 0.50 s | 0.51 s | 0.53 s | 0.53 s | 5 s |
+| Engine (`crates/format/src/file.rs`) | 0.75 s | 0.76 s | 0.73 s | 0.76 s | 5 s |

@@ -2,7 +2,7 @@
 
 use crate::mesh::MeshHandle;
 use kiln_core::{Handle, Pool};
-use kiln_math::{Color, Quat, Vec3};
+use kiln_math::{Color, Quat, Transform, Vec3};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// One thing to draw: where it is, how it is turned and sized, and how it
@@ -51,6 +51,23 @@ impl Instance {
             scale: [1.0; 3],
             values: [0; 4],
         }
+    }
+
+    /// An instance placed, turned and sized by `t`: white, effect values
+    /// 0. How a thing's transform reaches the renderer (D111).
+    #[must_use]
+    #[inline]
+    pub fn from_transform(t: &Transform) -> Instance {
+        Instance::new(t.position)
+            .with_rotation(t.rotation)
+            .with_scale(t.scale)
+    }
+
+    /// Where it is, how it is turned and how big it is.
+    #[must_use]
+    #[inline]
+    pub fn transform(&self) -> Transform {
+        Transform::new(self.position(), self.rotation(), self.scale())
     }
 
     /// Turned by `rotation` (unit length).
@@ -333,7 +350,19 @@ pub struct Instances {
     per_mesh: Vec<u32>,
     /// The epoch `per_mesh` last changed in.
     counts_epoch: u64,
+    /// Runs of slots to draw unblended until the next tick (D112), with
+    /// the epoch they were snapped in: `(epoch, first slot, count)`, in
+    /// epoch order. Kept for [`SNAP_EPOCHS`] syncs, so every renderer of
+    /// the store sees each one.
+    snaps: Vec<(u64, u32, u32)>,
+    /// Snaps stamped with an epoch below this were dropped: a renderer
+    /// that last synced before it sends the store's previous copy whole.
+    snaps_floor: u64,
 }
+
+/// Syncs a snap is kept for: enough for this many renderers drawing one
+/// store each frame.
+const SNAP_EPOCHS: u64 = 16;
 
 impl Default for Instances {
     fn default() -> Instances {
@@ -356,6 +385,8 @@ impl Clone for Instances {
             changed_meshes: self.changed_meshes.clone(),
             per_mesh: self.per_mesh.clone(),
             counts_epoch: self.counts_epoch,
+            snaps: self.snaps.clone(),
+            snaps_floor: self.snaps_floor,
         }
     }
 }
@@ -382,6 +413,8 @@ impl Instances {
             changed_meshes: BlockEpochs::default(),
             per_mesh: Vec::with_capacity(64),
             counts_epoch: 0,
+            snaps: Vec::with_capacity(256),
+            snaps_floor: 0,
         };
         s.changed_records.reserve(n);
         s.changed_meshes.reserve(n);
@@ -443,6 +476,22 @@ impl Instances {
         }
         self.changed_records.mark(slot, self.epoch);
         self.changed_meshes.mark(slot, self.epoch);
+        // Nothing to blend from: a new instance appears where it is.
+        #[allow(clippy::cast_possible_truncation, reason = "slots are u32")]
+        self.snap_slots(slot as u32, 1);
+    }
+
+    /// Marks `n` slots from `first` to be drawn unblended until the next
+    /// tick. Runs that follow each other in one epoch merge.
+    fn snap_slots(&mut self, first: u32, n: u32) {
+        if let Some(last) = self.snaps.last_mut()
+            && last.0 == self.epoch
+            && last.1 + last.2 == first
+        {
+            last.2 += n;
+            return;
+        }
+        self.snaps.push((self.epoch, first, n));
     }
 
     /// Adds an instance of `mesh`. Reuses a removed instance's slot if
@@ -576,6 +625,36 @@ impl Instances {
         true
     }
 
+    /// Draws the instance where it is now, unblended, until the next tick
+    /// (D112): for a teleport, a respawn, anything that shouldn't slide
+    /// from where it was. (New instances need nothing: they are snapped.)
+    /// `false` if the handle was stale.
+    ///
+    /// Each frame the renderer blends every instance between its last two
+    /// ticks; one changed in the game's `render` rather than
+    /// on a tick would blend from its last tick's place until the next
+    /// tick, so snap it too.
+    pub fn snap(&mut self, handle: InstanceHandle) -> bool {
+        if !self.pool.contains(handle.cast()) {
+            return false;
+        }
+        self.snap_slots(handle.index(), 1);
+        true
+    }
+
+    /// [`snap`](Instances::snap)s instance `i` of a run. `false` if `i` is
+    /// past the end or the run was removed.
+    pub fn snap_in_run(&mut self, run: InstanceRun, i: usize) -> bool {
+        self.handle_in_run(run, i).is_some_and(|h| self.snap(h))
+    }
+
+    /// [`snap`](Instances::snap)s every instance of a run.
+    pub fn snap_run(&mut self, run: InstanceRun) {
+        if run.len > 0 && self.pool.contains(run.first.cast()) {
+            self.snap_slots(run.first.index(), run.len);
+        }
+    }
+
     /// A run's instances as one slice, to rewrite: all of it is sent to
     /// the GPU with the next frame. Built for
     /// `ctx.jobs.map_into(&monsters, scene.run_mut(crowd), |m| ..)`.
@@ -640,7 +719,25 @@ impl Instances {
     pub(crate) fn begin_sync(&mut self) -> u64 {
         let now = self.epoch;
         self.epoch += 1;
+        // Old snaps go; a renderer that last synced before them sends the
+        // whole previous copy instead.
+        let floor = now.saturating_sub(SNAP_EPOCHS);
+        if floor > self.snaps_floor {
+            let keep = self.snaps.partition_point(|s| s.0 < floor);
+            self.snaps.drain(..keep);
+            self.snaps_floor = floor;
+        }
         now
+    }
+
+    /// The runs of slots snapped after epoch `seen`, or `None` if some
+    /// were dropped since (snap everything then).
+    pub(crate) fn snaps_since(&self, seen: u64) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
+        if seen < self.snaps_floor {
+            return None;
+        }
+        let from = self.snaps.partition_point(|s| s.0 <= seen);
+        Some(self.snaps[from..].iter().map(|s| (s.1, s.2)))
     }
 
     /// Whether the per-mesh counts changed after epoch `seen`.
@@ -712,6 +809,39 @@ mod tests {
         s.add(new, Instance::default());
         assert_eq!(s.mesh_slots(), [[1, 1], [1, 2]]);
         assert_eq!(s.per_mesh(), [0, 2]);
+    }
+
+    fn snaps(s: &Instances, seen: u64) -> Option<Vec<(u32, u32)>> {
+        s.snaps_since(seen).map(Iterator::collect)
+    }
+
+    /// D112: new instances are snapped (merged into runs), snaps are seen
+    /// by every renderer that syncs within `SNAP_EPOCHS`, and one that
+    /// fell behind is told to resend everything.
+    #[test]
+    fn snaps_are_kept_per_epoch() {
+        let mut s = Instances::new();
+        let a = s.add(mesh(0), Instance::default());
+        s.add(mesh(0), Instance::default());
+        let run = s.add_run(mesh(0), 10);
+        assert_eq!(snaps(&s, 0), Some(vec![(0, 12)]), "one merged run");
+        let first = s.begin_sync();
+        assert_eq!(snaps(&s, first), Some(vec![]));
+        assert!(s.snap(a));
+        s.snap_run(run);
+        assert!(s.snap_in_run(run, 3));
+        assert!(!s.snap_in_run(run, 10));
+        assert_eq!(snaps(&s, first), Some(vec![(0, 1), (2, 10), (5, 1)]));
+        // A second renderer that synced at `first` too still sees them
+        // after this sync.
+        let second = s.begin_sync();
+        assert_eq!(snaps(&s, first).map(|v| v.len()), Some(3));
+        assert_eq!(snaps(&s, second), Some(vec![]));
+        for _ in 0..SNAP_EPOCHS + 1 {
+            s.begin_sync();
+        }
+        assert_eq!(snaps(&s, first), None, "dropped: resend everything");
+        assert!(s.snaps.is_empty());
     }
 
     #[test]

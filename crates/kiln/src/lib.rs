@@ -75,14 +75,15 @@ pub use kiln_render as render;
 pub use kiln_replay as replay;
 pub use kiln_runtime as runtime;
 pub use kiln_trace as trace;
+pub use kiln_world as world;
 
 /// Generational handles and the pool behind them (`kiln-core`, D79), for a
 /// game's own stores.
 pub use kiln_core::{Handle, Name, Pool, name};
 pub use kiln_platform::PlatformError;
 pub use kiln_runtime::{
-    Arena, Config, DebugKeys, Formats, Game, Jobs, RenderCtx, RunInfo, ScenePass, StateHasher,
-    UpdateCtx,
+    Arena, Config, DebugKeys, Formats, Game, Jobs, RenderCtx, RunInfo, ScenePass, Snapshot,
+    StateHasher, UpdateCtx,
 };
 
 /// Opens the window and runs `game` until it quits, the window closes or

@@ -47,6 +47,7 @@ pub use kiln_core::Name;
 use kiln_core::{Handle, Pool};
 pub use kiln_format::AssetKind;
 use kiln_format::material::MaterialInfo;
+pub use kiln_format::scene::SceneView;
 use kiln_math::{LinearRgba, Quat, Vec3};
 use kiln_render::{
     FrameEncoder, Gpu, Instance, Material, MaterialHandle, Materials, MeshData, MeshHandle, Meshes,
@@ -87,6 +88,17 @@ pub struct DataTag {
 
 /// Refers to a data file: bytes the game reads itself (levels, tables).
 pub type DataHandle = Handle<DataTag>;
+
+/// A scene in an [`Assets`] store. The type itself is only a label for
+/// [`SceneHandle`].
+#[derive(Debug)]
+pub struct SceneTag {
+    _private: (),
+}
+
+/// Refers to a scene: things to spawn (D113), handed to the game's
+/// spawners (`kiln_world::Spawners`).
+pub type SceneHandle = Handle<SceneTag>;
 
 /// A set of assets unloaded together: a level's, say. Assets asked for
 /// join the store's current group ([`Assets::set_group`]).
@@ -210,6 +222,12 @@ struct Data {
     version: u64,
 }
 
+#[derive(Debug, Clone)]
+struct SceneEntry {
+    scene: kiln_format::scene::Scene,
+    version: u64,
+}
+
 /// The asset store: see the [crate docs](crate).
 ///
 /// Owns the game's [`Meshes`] and [`Materials`] (plain memory, kept
@@ -222,6 +240,7 @@ pub struct Assets {
     texture_ids: Pool<Name>,
     models: Pool<Model>,
     data: Pool<Data>,
+    scenes: Pool<SceneEntry>,
     /// Sorted by (name, kind).
     entries: Vec<Entry>,
     to_loader: Option<Sender<ToLoader>>,
@@ -345,6 +364,7 @@ impl Assets {
             texture_ids: Pool::new(),
             models: Pool::new(),
             data: Pool::new(),
+            scenes: Pool::new(),
             entries: Vec::new(),
             to_loader,
             from_loader,
@@ -505,6 +525,27 @@ impl Assets {
             })
             .cast();
         self.request(name, AssetKind::Data, h.to_bits());
+        h
+    }
+
+    /// Asks for a scene: things to spawn (D113). The models its records
+    /// name are asked for when it arrives. Scenes are simulation data:
+    /// [`wait`] before the first tick that spawns from one (D106).
+    ///
+    /// [`wait`]: Assets::wait
+    pub fn load_scene(&mut self, name: Name) -> SceneHandle {
+        if let Some(i) = self.index(name, AssetKind::Scene) {
+            return SceneHandle::from_bits(self.entries[i].handle).expect("a stored handle");
+        }
+        let _scope = kiln_alloc::enter(Scope::Assets);
+        let h: SceneHandle = self
+            .scenes
+            .insert(SceneEntry {
+                scene: kiln_format::scene::Scene::default(),
+                version: 0,
+            })
+            .cast();
+        self.request(name, AssetKind::Scene, h.to_bits());
         h
     }
 
@@ -722,6 +763,22 @@ impl Assets {
                 }
                 bytes
             }
+            Payload::Scene(new) => {
+                let h = SceneHandle::from_bits(entry.handle).expect("a stored handle");
+                // Its models start loading now (D106).
+                let v = new.view();
+                let bytes = (size_of_val(v.nodes) + size_of_val(v.params)) as u64;
+                for n in v.nodes {
+                    if !n.model().is_none() {
+                        self.load_model(n.model());
+                    }
+                }
+                if let Some(s) = self.scenes.get_mut(h.cast()) {
+                    s.scene = new;
+                    s.version += 1;
+                }
+                bytes
+            }
         };
         // Dependencies asked for above may have moved it.
         let i = self.index(name, kind).expect("still there");
@@ -817,7 +874,7 @@ impl Assets {
                     m.version += 1;
                 }
             }
-            AssetKind::Data => {}
+            AssetKind::Data | AssetKind::Scene => {}
         }
     }
 
@@ -878,6 +935,13 @@ impl Assets {
                         .cast(),
                 );
             }
+            AssetKind::Scene => {
+                self.scenes.remove(
+                    SceneHandle::from_bits(e.handle)
+                        .expect("a stored handle")
+                        .cast(),
+                );
+            }
         }
         // Other kinds of the same name may still be loaded: the loader
         // forgets the name only when none is.
@@ -927,6 +991,22 @@ impl Assets {
     #[must_use]
     pub fn data_version(&self, data: DataHandle) -> u64 {
         self.data.get(data.cast()).map_or(0, |d| d.version)
+    }
+
+    /// A scene's records, once arrived: give them to the game's spawners.
+    /// `None` while loading, if it failed, or for a stale handle.
+    #[must_use]
+    pub fn scene(&self, scene: SceneHandle) -> Option<kiln_format::scene::SceneView<'_>> {
+        let s = self.scenes.get(scene.cast())?;
+        (s.version > 0).then(|| s.scene.view())
+    }
+
+    /// Counts up each time the scene arrives again (its file changed). A
+    /// game applies a new version to the simulation at a reset, so
+    /// replays stay exact (D106).
+    #[must_use]
+    pub fn scene_version(&self, scene: SceneHandle) -> u64 {
+        self.scenes.get(scene.cast()).map_or(0, |s| s.version)
     }
 
     /// Counts up whenever any asset arrives, fails or leaves.

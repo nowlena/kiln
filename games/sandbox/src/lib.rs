@@ -13,19 +13,30 @@
 //! - F1 hides the engine's debug overlay (Phase 7), F2 freezes its flame
 //!   chart, F12 writes a Perfetto trace;
 //! - F5 saves a replay of everything since the start, F6 plays it back
-//!   (and checks every tick), F9 pauses, F10 steps one tick (Phase 8).
+//!   (and checks every tick), F7 goes back 5 seconds and replays from
+//!   there, F9 pauses, F10 steps one tick (Phase 8, Phase 12);
+//! - G picks up the nearest tower (within 12 m) and carries it; G again
+//!   puts it down. F3 saves the game, F4 loads it, R restarts the run
+//!   (Phase 12).
 //!
 //! With `KILN_ASSETS=<baked folder>` (bake `games/sandbox/assets/` with
 //! `kiln-bake`), textured crates and potted plants stand where
 //! `data/showcase.txt` says (Phase 11); with `kiln-bake --watch`
 //! running, saving any of those files changes them in the running game,
-//! and a broken one shows in red at the bottom left.
+//! and a broken one shows in red at the bottom left. The arena's towers
+//! and props come from `levels/arena.scene` (Phase 12, D113): a tower
+//! poisons, slows or drains the monsters in its reach. An edited scene
+//! takes effect at the next restart (R), so replays stay exact (D106).
 //!
 //! Each tick (60 a second, whatever the frame rate) moves the camera and,
 //! on every core through the job pool (Phase 9, D66–D71):
-//! - ticks a **crowd of 100,000 monsters** with the target game's effects
-//!   (poison, slow, drain), then hashes them and totals their health by
-//!   chunk, so the result is the same on any number of threads (D69);
+//! - ticks a **crowd of 100,000 monsters** in a `Store` with the target
+//!   game's effects (poison, slow, drain) as effect lists (D109, D110),
+//!   then hashes them and totals their health by chunk, so the result is
+//!   the same on any number of threads (D69); a monster that dies is
+//!   replaced by a new one somewhere else;
+//! - writes the crowd's instances (when shown): the GPU blends each one
+//!   between its last two ticks (D112);
 //! - does Phase 3's fake work: sums 100,000 numbers, sorts them in chunks,
 //!   transforms 20,000 points and counts the visible ones.
 //!
@@ -37,10 +48,11 @@
 //! the frame graph, the numbers and the flame chart, with a row per job
 //! worker.
 //!
-//! The simulation (the camera, the clock, the swarm's settings, the crowd)
-//! starts over in [`Game::reset`] and is hashed every tick in
-//! [`Game::hash_state`], so a replay can check it (D57, D59). The sum, the
-//! sorted numbers and the points are fake work that changes nothing.
+//! The simulation (the camera, the clock, the swarm's settings, the crowd,
+//! the arena) starts over in [`Game::reset`] and is hashed every tick in
+//! [`Game::hash_state`], so a replay can check it (D57, D59); every 5 s
+//! the runtime keeps a [`Snapshot`] of it (D113). The sum, the sorted
+//! numbers and the points are fake work that changes nothing.
 //!
 //! Everything is allocated in [`Sandbox::new`] and
 //! [`Game::setup_gpu`]; ticks and frames only reuse it, so once warmed up a
@@ -49,19 +61,25 @@
 
 use kiln::Name;
 use kiln::alloc::{Scope, ScopedStats};
-use kiln::assets::{Assets, DataHandle, ModelHandle};
+use kiln::assets::{Assets, DataHandle, ModelHandle, SceneHandle};
 use kiln::debug;
 use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
 use kiln::jobs::JobName;
-use kiln::math::{Color, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3, Vec4, hash64, sin_cos};
+use kiln::math::{Color, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3, Vec4, sin_cos};
 use kiln::render::{
-    Camera, Canvas, CanvasRenderer, Effects, Gpu, Instance, InstanceHandle, InstanceRun, Instances,
+    Camera, Canvas, CanvasRenderer, Gpu, Instance, InstanceHandle, InstanceRun, Instances,
     LineRenderer, Lines3d, MeshData, MeshRenderer, Meshes, Triangle, TriangleRenderer,
 };
 use kiln::trace::{counter, zone};
-use kiln::{Config, Formats, Game, Jobs, RenderCtx, StateHasher, UpdateCtx};
+use kiln::world::{NodeHandle, Spawners, Transform};
+use kiln::{Config, Formats, Game, Jobs, RenderCtx, Snapshot, StateHasher, UpdateCtx};
 use std::fmt::Write as _;
 use std::hint::black_box;
+use std::path::PathBuf;
+
+mod world;
+use world::{Arena, ArenaScratch, Crowd, CrowdScratch, Saved};
+pub use world::{MONSTERS, Monster};
 
 /// Triangles in the swarm at the start.
 pub const START_TRIANGLES: usize = 4_096;
@@ -75,23 +93,10 @@ pub const GRID: usize = 10;
 const SPACING: f32 = 4.0;
 /// The most 3D line segments a frame draws: the cubes, the floor, the axes.
 const MAX_LINES: usize = GRID * GRID * 12 + 64;
-/// Monsters in the crowd.
-pub const MONSTERS: usize = 100_000;
-/// Monsters per chunk: light work runs best in chunks of 1,024–4,096
-/// (D66). Fixed, so the chunks (and the totals) are the same on every
-/// machine (D69).
-const MONSTER_CHUNK: usize = 2048;
-/// The crowd wanders inside a square this far from the middle, in metres.
-const CROWD_HALF: f32 = 60.0;
-/// Monsters marked with debug crosses: the first ones of chunk 0.
-const MARKED: usize = 32;
 
 // The jobs' names in the trace (one zone per job on every thread).
-static EFFECTS: JobName = JobName::new("crowd (effects)");
-static DIGEST: JobName = JobName::new("crowd (hash + health)");
 static SUM: JobName = JobName::new("physics (sum)");
 static SORT: JobName = JobName::new("ai (sort chunks)");
-static CROWD_INSTANCES: JobName = JobName::new("crowd (instances)");
 static TRANSFORM: JobName = JobName::new("transform points");
 static VISIBLE: JobName = JobName::new("count visible");
 
@@ -103,8 +108,6 @@ const FIELD_HEIGHT: f32 = 40.0;
 /// Half the side of the square kept clear in the middle, for the grid and
 /// the crowd.
 const CLEARING: f32 = 66.0;
-/// A tick's length, to draw the crowd between ticks.
-const TICK: f32 = 1.0 / 60.0;
 
 /// What the mesh renderer draws: plain memory, so it outlives a lost GPU
 /// (D83, D90). Made at the first frame's GPU setup, once the field's size
@@ -175,34 +178,6 @@ impl Scene {
     }
 }
 
-/// A monster as the renderer draws it, `back` seconds before its latest
-/// tick (so it moves smoothly between ticks, D84). Its effects show: the
-/// built-in material reads them from the instance (D75).
-fn monster_instance(m: &Monster, back: f32) -> Instance {
-    let speed = 1.0 - m.slow;
-    let position = Vec3::new(m.x - m.vx * speed * back, 0.45, m.z - m.vz * speed * back);
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to 0..=255"
-    )]
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
-    // Slowed: bluer. Poisoned: decayed. Being drained: glowing.
-    let tint = Color::rgb(
-        byte(0.9 - m.slow),
-        byte(0.75 - 0.5 * m.slow),
-        byte(0.55 + m.slow),
-    );
-    Instance::new(position)
-        .with_scale(Vec3::splat(0.5 + 0.004 * m.hp))
-        .with_tint(tint)
-        .with_effects(Effects {
-            decay: byte(m.poison * 0.15),
-            glow: if m.drain > 0.0 { 90 } else { 0 },
-            flash: 0,
-        })
-}
-
 /// The sandbox's actions (D47).
 pub mod actions {
     use super::{Action, Axis};
@@ -228,6 +203,14 @@ pub mod actions {
     pub const TURN: Axis = Axis(3);
     /// Look down / up with the arrow keys.
     pub const PITCH: Axis = Axis(4);
+    /// Pick up the nearest tower, or put it down.
+    pub const GRAB: Action = Action(6);
+    /// Start the run again (with the scene as it is now).
+    pub const RESTART: Action = Action(7);
+    /// Write the save game.
+    pub const SAVE: Action = Action(8);
+    /// Read the save game back.
+    pub const LOAD: Action = Action(9);
 }
 use actions::*;
 
@@ -244,6 +227,10 @@ pub fn bindings() -> ActionMap {
         .bind(FEWER, Key::NumpadSubtract)
         .bind(BACK, Key::Escape)
         .bind(LOOK, MouseButton::Left)
+        .bind(GRAB, Key::G)
+        .bind(RESTART, Key::R)
+        .bind(SAVE, Key::F3)
+        .bind(LOAD, Key::F4)
         .bind_axis(MOVE_X, Key::A, Key::D)
         .bind_axis(MOVE_Y, Key::Q, Key::E)
         .bind_axis(MOVE_Y, Key::ControlLeft, Key::Space)
@@ -287,99 +274,6 @@ struct Orbit {
     spin: f32,
     size: f32,
     color: [f32; 4],
-}
-
-/// One monster of the crowd, with the target game's effects (ROADMAP:
-/// decay, slow, drain).
-#[derive(Clone, Copy, Debug)]
-pub struct Monster {
-    x: f32,
-    z: f32,
-    vx: f32,
-    vz: f32,
-    hp: f32,
-    /// Health lost per second; wears off.
-    poison: f32,
-    /// 0 to 0.9: the fraction of speed taken away; wears off.
-    slow: f32,
-    /// Health drained per second while it lasts (seconds left in `drain_left`).
-    drain: f32,
-    drain_left: f32,
-}
-
-impl Monster {
-    /// A fresh monster at a random place, walking a random way.
-    fn spawn(rng: &mut Rng) -> Monster {
-        let (s, c) = sin_cos(rng.range_f32(0.0, std::f32::consts::TAU));
-        let speed = rng.range_f32(0.5, 3.0);
-        Monster {
-            x: rng.range_f32(-CROWD_HALF, CROWD_HALF),
-            z: rng.range_f32(-CROWD_HALF, CROWD_HALF),
-            vx: c * speed,
-            vz: s * speed,
-            hp: 100.0,
-            poison: 0.0,
-            slow: 0.0,
-            drain: 0.0,
-            drain_left: 0.0,
-        }
-    }
-
-    /// One tick of monster `id`: effects wear on, it walks (slowed), and
-    /// now and then a new effect lands. The randomness comes from hashing
-    /// the seed, the tick and the id, so it doesn't depend on which thread
-    /// runs it or in what order (D69).
-    fn tick(&mut self, dt: f32, seed: u64, tick: u64, id: usize) {
-        self.hp -= (self.poison + self.drain) * dt;
-        self.poison = (self.poison - 0.5 * dt).max(0.0);
-        self.drain_left -= dt;
-        if self.drain_left <= 0.0 {
-            self.drain = 0.0;
-        }
-        self.slow = (self.slow - 0.25 * dt).max(0.0);
-        let speed = 1.0 - self.slow;
-        self.x += self.vx * speed * dt;
-        self.z += self.vz * speed * dt;
-        if self.x.abs() > CROWD_HALF {
-            self.vx = -self.vx;
-        }
-        if self.z.abs() > CROWD_HALF {
-            self.vz = -self.vz;
-        }
-        let r = hash64(seed ^ hash64(tick ^ ((id as u64) << 24)));
-        #[allow(clippy::cast_precision_loss, reason = "24 bits: exact")]
-        let amount = ((r >> 40) as f32) * (1.0 / 16_777_216.0);
-        match r & 1023 {
-            0..=2 => self.poison += 2.0 + 6.0 * amount,
-            3..=4 => self.slow = (self.slow + 0.5 * amount + 0.2).min(0.9),
-            5 => {
-                self.drain = 5.0 + 10.0 * amount;
-                self.drain_left = 2.0;
-            }
-            _ => {}
-        }
-        if self.hp <= 0.0 {
-            self.hp = 100.0;
-            self.poison = 0.0;
-            self.slow = 0.0;
-            self.drain = 0.0;
-        }
-    }
-
-    /// Everything that changes, for the state hash.
-    fn fields(&self) -> [f32; 9] {
-        [
-            self.x,
-            self.z,
-            self.vx,
-            self.vz,
-            self.hp,
-            self.poison,
-            self.slow,
-            self.drain,
-            self.drain_left,
-        ]
-    }
 }
 
 /// The demo models (Phase 11): `data/showcase.txt` says which and where,
@@ -465,11 +359,26 @@ pub struct Sandbox {
     clip: Vec<Vec4>,
     /// The seed of the last reset: the crowd's randomness comes from it.
     seed: u64,
-    crowd: Vec<Monster>,
-    /// Each chunk of the crowd's hash and total health, by chunk number.
-    chunk_results: Vec<(u64, f32)>,
-    /// The crowd's health, added up chunk by chunk in order.
-    crowd_hp: f32,
+    /// The monsters and their effects (D109, D110).
+    crowd: Crowd,
+    crowd_scratch: CrowdScratch,
+    /// The towers and props from the scene (D111, D113).
+    arena: Arena,
+    arena_scratch: ArenaScratch,
+    spawners: Spawners<Arena>,
+    /// `levels/arena.scene`, if there is an asset folder.
+    level: Option<SceneHandle>,
+    /// Scene records no spawner knew, for the help panel.
+    arena_problems: String,
+    /// The arena's things as drawn.
+    placed: Placements,
+    /// The crowd's instances jump (no blending) at their next write: after
+    /// a reset, a snapshot or a loaded game.
+    snap_crowd: bool,
+    /// Where F3 saves and F4 loads.
+    save_path: PathBuf,
+    /// What the last save or load did, for the help panel.
+    note: String,
     /// Threads in the job pool, for the help panel.
     threads: usize,
     orbits: Vec<Orbit>,
@@ -547,9 +456,17 @@ impl Sandbox {
             data,
             points,
             seed: 0,
-            crowd: Vec::with_capacity(MONSTERS),
-            chunk_results: vec![(0, 0.0); MONSTERS.div_ceil(MONSTER_CHUNK)],
-            crowd_hp: 0.0,
+            crowd: Crowd::new(),
+            crowd_scratch: CrowdScratch::new(),
+            arena: Arena::default(),
+            arena_scratch: ArenaScratch::default(),
+            spawners: world::spawners(),
+            level: None,
+            arena_problems: String::with_capacity(256),
+            placed: Placements::default(),
+            snap_crowd: true,
+            save_path: std::env::temp_dir().join("kiln-sandbox.save"),
+            note: String::with_capacity(256),
             threads: 1,
             orbits,
             triangles: Vec::with_capacity(MAX_TRIANGLES),
@@ -571,33 +488,46 @@ impl Sandbox {
             lose_gpu_at: None,
             gpu_setups: 0,
         };
-        sandbox.spawn_crowd(0);
+        sandbox.crowd.reset(0);
         sandbox
-    }
-
-    /// The crowd as it starts after a reset with `seed`. Refills the
-    /// reserved `Vec`: no allocation.
-    fn spawn_crowd(&mut self, seed: u64) {
-        self.seed = seed;
-        let mut rng = Rng::stream(seed, 1);
-        self.crowd.clear();
-        self.crowd
-            .extend((0..MONSTERS).map(|_| Monster::spawn(&mut rng)));
-        self.chunk_results.fill((0, 0.0));
-        self.crowd_hp = 0.0;
     }
 
     /// The crowd's total health after the latest tick, added up chunk by
     /// chunk in order: the same on any number of threads (D69).
     #[must_use]
     pub fn crowd_hp(&self) -> f32 {
-        self.crowd_hp
+        self.crowd.hp
     }
 
-    /// The crowd, after the latest tick.
+    /// The crowd, after the latest tick, in store order.
     #[must_use]
     pub fn crowd(&self) -> &[Monster] {
-        &self.crowd
+        self.crowd.monsters.as_slice()
+    }
+
+    /// Monsters that died (and were replaced) since the reset.
+    #[must_use]
+    pub fn deaths(&self) -> u64 {
+        self.crowd.deaths
+    }
+
+    /// The towers from the scene: (record, position).
+    pub fn towers(&self) -> impl Iterator<Item = (u32, Vec3)> + '_ {
+        self.arena
+            .towers
+            .iter()
+            .map(|(_, t)| (t.record, world::world_of(&self.arena, t.node).position))
+    }
+
+    /// Where F3 saves and F4 loads (the system's temp folder by default).
+    pub fn set_save_path(&mut self, path: PathBuf) {
+        self.save_path = path;
+    }
+
+    /// What the last save or load said.
+    #[must_use]
+    pub fn note(&self) -> &str {
+        &self.note
     }
 
     /// How many triangles the swarm has.
@@ -638,6 +568,9 @@ impl Sandbox {
         assert!(self.scene.is_none(), "the scene is already built");
         let mut assets = Assets::open(path)?;
         let file = assets.load_data(kiln::name!("data/showcase.txt"));
+        // The arena is simulation: it must be here before tick 0 (D106).
+        self.level = Some(assets.load_scene(kiln::name!("levels/arena.scene")));
+        assets.wait();
         self.assets = assets;
         self.showcase = Some(Showcase {
             file,
@@ -690,43 +623,94 @@ impl Sandbox {
         c.position += step * (speed * ctx.dt);
     }
 
-    /// One tick of the crowd on every core (D66–D69): the effects, then
-    /// each chunk's hash and health, kept by chunk number and added up in
-    /// order.
-    fn tick_crowd(&mut self, jobs: &Jobs, dt: f32, tick: u64) {
-        zone!("sandbox::crowd");
-        let seed = self.seed;
-        jobs.named(&EFFECTS)
-            .for_each_chunk(&mut self.crowd, MONSTER_CHUNK, |job, chunk| {
-                for (i, m) in chunk.iter_mut().enumerate() {
-                    m.tick(dt, seed, tick, job.start + i);
-                }
-                if job.index == 0 {
-                    mark_monsters(&chunk[..MARKED]);
-                }
-            });
-        jobs.named(&DIGEST).map_chunks_into(
-            &self.crowd,
-            MONSTER_CHUNK,
-            &mut self.chunk_results,
-            |_, chunk| {
-                // Staged 56 monsters at a time: the same bytes in the same
-                // order as one `write_f32s` per monster, 1.4× faster (D90,
-                // P1).
-                let mut h = StateHasher::new();
-                let mut hp = 0.0;
-                let mut stage = [0.0f32; 9 * 56];
-                for group in chunk.chunks(56) {
-                    for (d, m) in stage.as_chunks_mut::<9>().0.iter_mut().zip(group) {
-                        *d = m.fields();
-                        hp += m.hp;
-                    }
-                    h.write_f32s(&stage[..9 * group.len()]);
-                }
-                (h.finish(), hp)
-            },
-        );
-        self.crowd_hp = self.chunk_results.iter().map(|r| r.1).sum();
+    /// The arena from the scene as loaded now, and the crowd, as at a
+    /// reset with `seed`.
+    fn restart(&mut self, seed: u64) {
+        self.seed = seed;
+        self.crowd.reset(seed);
+        let scene = self.level.and_then(|h| {
+            let v = self.assets.scene_version(h);
+            self.assets.scene(h).map(|s| (s, v))
+        });
+        self.arena
+            .spawn(&mut self.spawners, scene, &mut self.arena_problems);
+        self.snap_crowd = true;
+    }
+
+    /// F3: writes the save game (not while replaying: the file is the
+    /// player's) to [`set_save_path`](Sandbox::set_save_path)'s file.
+    pub fn save(&mut self, tick: u64) {
+        let saved = Saved {
+            camera: self.camera,
+            time: self.time,
+            seed: self.seed,
+        };
+        let bytes = world::save_game(&saved, tick, &self.arena, &self.crowd);
+        self.note.clear();
+        let _ = match kiln::world::save::write_file(&self.save_path, &bytes) {
+            Ok(()) => write!(
+                self.note,
+                "saved {} KB to {}",
+                bytes.len() / 1024,
+                self.save_path.display()
+            ),
+            Err(e) => write!(self.note, "can't save: {e}"),
+        };
+    }
+
+    /// F4: reads the save game back. A replay reads the file again at the
+    /// same tick, so it matches only while the file is unchanged.
+    pub fn load(&mut self) {
+        self.note.clear();
+        let bytes = match std::fs::read(&self.save_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = write!(self.note, "can't load {}: {e}", self.save_path.display());
+                return;
+            }
+        };
+        let mut saved = Saved {
+            camera: self.camera,
+            time: self.time,
+            seed: self.seed,
+        };
+        match world::load_game(&bytes, &mut saved, &mut self.arena, &mut self.crowd) {
+            Ok(()) => {
+                self.camera = saved.camera;
+                self.prev_camera = saved.camera;
+                self.time = saved.time;
+                self.prev_time = saved.time;
+                self.seed = saved.seed;
+                self.snap_crowd = true;
+                let _ = write!(self.note, "loaded {}", self.save_path.display());
+            }
+            Err(e) => {
+                let _ = write!(self.note, "can't load: {e}");
+            }
+        }
+    }
+
+    /// The crowd's instances, written once a tick when it is shown: the
+    /// GPU blends between the last two (D112). Places whose monster
+    /// changed jump instead of sliding.
+    fn write_crowd(&mut self, jobs: &Jobs) {
+        let moved = &mut self.crowd_scratch.moved;
+        let Some(scene) = self.scene.as_mut().filter(|_| self.show_crowd) else {
+            moved.clear();
+            return;
+        };
+        let run = scene.crowd;
+        self.crowd
+            .write_instances(jobs, &self.crowd_scratch, scene.instances.run_mut(run));
+        scene.crowd_hidden = false;
+        if std::mem::take(&mut self.snap_crowd) {
+            scene.instances.snap_run(run);
+        } else {
+            for &at in &self.crowd_scratch.moved {
+                scene.instances.snap_in_run(run, at as usize);
+            }
+        }
+        self.crowd_scratch.moved.clear();
     }
 
     /// Phase 3's fake work, now on every core: a sum, a sort in chunks,
@@ -877,7 +861,7 @@ impl Sandbox {
         let stats = self.mesh_stats();
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 11: assets)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 12: world)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -904,12 +888,35 @@ impl Sandbox {
             clippy::cast_sign_loss,
             reason = "a health total"
         )]
-        let hp = self.crowd_hp as u64;
+        let hp = self.crowd.hp as u64;
+        let (poison, slow, drain) = self.crowd.effect_counts();
         let _ = writeln!(
             t,
-            "crowd  {MONSTERS} monsters on {} threads, health {hp}",
-            self.threads
+            "crowd  {} monsters on {} threads, health {hp}, {} died\n       \
+             effects: {poison} poison, {slow} slow, {drain} drain",
+            self.crowd.monsters.len(),
+            self.threads,
+            self.crowd.deaths
         );
+        let _ = writeln!(
+            t,
+            "arena  {} towers, {} props{}",
+            self.arena.towers.len(),
+            self.arena.props.len(),
+            match self.level {
+                None => "  (no KILN_ASSETS: no scene)",
+                Some(h) if self.assets.scene_version(h) != self.arena.scene_version => {
+                    "  (arena.scene changed: R restarts with it)"
+                }
+                Some(_) => "",
+            }
+        );
+        if !self.arena_problems.is_empty() {
+            t.push_str(&self.arena_problems);
+        }
+        if !self.note.is_empty() {
+            let _ = writeln!(t, "{}", self.note);
+        }
         let _ = writeln!(
             t,
             "meshes {} instances, {} visible, {} triangles{}",
@@ -921,8 +928,9 @@ impl Sandbox {
         let _ = write!(
             t,
             "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles  C crowd\n\
+             G carry a tower  R restart  F3 save game  F4 load it\n\
              F1 overlay  F2 freeze flame chart  F12 write trace\n\
-             F5 save replay  F6 replay it  F9 pause  F10 step\n{}",
+             F5 save replay  F6 replay it  F7 rewind 5 s  F9 pause  F10 step\n{}",
             if ctx.window.mouse_captured {
                 "mouse looks around   Esc: free the mouse"
             } else {
@@ -977,18 +985,9 @@ impl Sandbox {
             canvas,
         } = self.renderers.as_mut().expect("setup_gpu wasn't called");
         let scene = self.scene.as_mut().expect("setup_gpu wasn't called");
-        // The crowd, when shown: every monster's instance rewritten on
-        // every core, between its last two ticks (D84). When hidden:
-        // hidden once, and then nothing is sent for it.
-        if self.show_crowd {
-            let back = TICK * (1.0 - ctx.alpha);
-            ctx.jobs.named(&CROWD_INSTANCES).map_into(
-                &self.crowd,
-                scene.instances.run_mut(scene.crowd),
-                |m| monster_instance(m, back),
-            );
-            scene.crowd_hidden = false;
-        } else if !scene.crowd_hidden {
+        // The crowd is written by the ticks while shown (D112). When
+        // hidden: hidden once, and then nothing is sent for it.
+        if !self.show_crowd && !scene.crowd_hidden {
             let hidden = Instance::default().with_scale(Vec3::ZERO);
             scene.instances.run_mut(scene.crowd).fill(hidden);
             scene.crowd_hidden = true;
@@ -999,6 +998,8 @@ impl Sandbox {
         if let Some(show) = &mut self.showcase {
             show.update(&mut self.assets, &mut scene.instances);
         }
+        self.placed
+            .update(&self.arena, &mut self.assets, &mut scene.instances);
         ctx.set_problems(self.assets.problems());
         let st = self.assets.stats();
         counter!("assets loading", st.loading);
@@ -1054,7 +1055,7 @@ impl Game for Sandbox {
 
     /// Back to the start; the crowd is spawned from `seed`.
     fn reset(&mut self, seed: u64) {
-        self.spawn_crowd(seed);
+        self.restart(seed);
         self.camera = start_camera();
         self.prev_camera = self.camera;
         self.time = 0.0;
@@ -1087,9 +1088,31 @@ impl Game for Sandbox {
         if a.was_pressed(FEWER) {
             self.count = (self.count / 2).max(1);
         }
+        if a.was_pressed(RESTART) {
+            self.restart(self.seed);
+        }
+        if a.was_pressed(SAVE) && !ctx.replaying {
+            self.save(ctx.tick);
+        }
+        if a.was_pressed(LOAD) {
+            self.load();
+        }
         self.fly(ctx);
         self.time += ctx.dt;
-        self.tick_crowd(ctx.jobs, ctx.dt, ctx.tick);
+        {
+            zone!("sandbox::crowd");
+            world::tick(
+                &mut self.arena,
+                &mut self.crowd,
+                ctx.jobs,
+                &self.camera,
+                a.was_pressed(GRAB),
+                (ctx.dt, self.seed, ctx.tick),
+                &mut self.arena_scratch,
+                &mut self.crowd_scratch,
+            );
+        }
+        self.write_crowd(ctx.jobs);
         self.fake_work(ctx.jobs, ctx.tick);
         self.debug_shapes();
     }
@@ -1103,11 +1126,51 @@ impl Game for Sandbox {
         h.write_f32s(&[self.time, self.prev_time]);
         h.write_usize(self.count);
         h.write_bool(self.show_triangles);
-        // The crowd: each chunk's hash, in chunk order, and the total.
-        for &(digest, _) in &self.chunk_results {
-            h.write_u64(digest);
-        }
-        h.write_f32(self.crowd_hp);
+        h.write_u64(self.seed);
+        self.crowd.hash_into(h);
+        self.arena.hash_into(h);
+    }
+
+    /// Everything the ticks change, copied (D113): ~6 MB, most of it the
+    /// crowd.
+    fn save_snapshot(&self, s: &mut Snapshot) -> bool {
+        s.save(&(
+            self.camera,
+            self.prev_camera,
+            self.time,
+            self.prev_time,
+            self.count,
+            self.show_triangles,
+            self.seed,
+        ));
+        s.save(&self.crowd);
+        s.save(&self.arena);
+        true
+    }
+
+    fn load_snapshot(&mut self, s: &Snapshot) {
+        let mut v = (
+            self.camera,
+            self.prev_camera,
+            self.time,
+            self.prev_time,
+            self.count,
+            self.show_triangles,
+            self.seed,
+        );
+        s.load(&mut v);
+        (
+            self.camera,
+            self.prev_camera,
+            self.time,
+            self.prev_time,
+            self.count,
+            self.show_triangles,
+            self.seed,
+        ) = v;
+        s.load(&mut self.crowd);
+        s.load(&mut self.arena);
+        self.snap_crowd = true;
     }
 
     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
@@ -1126,6 +1189,11 @@ impl Game for Sandbox {
         // (which replays record).
         if ctx.input.was_pressed(Key::C) {
             self.show_crowd = !self.show_crowd;
+            if self.show_crowd {
+                // Shown between ticks: written now, from the last tick.
+                self.snap_crowd = true;
+                self.write_crowd(ctx.jobs);
+            }
         }
 
         // D45: draw between the last two ticks.
@@ -1201,21 +1269,70 @@ impl Default for Sandbox {
     }
 }
 
-/// Debug draw from inside a job (D53, D71): crosses on the first monsters
-/// of chunk 0 and a label saying which thread ran it. A worker's shapes
-/// reach the screen when it goes idle.
-fn mark_monsters(ms: &[Monster]) {
-    let orange = Color::rgb(255, 160, 40);
-    for m in ms {
-        debug::cross(Vec3::new(m.x, 0.5, m.z), 0.6, orange);
-    }
-    if let Some(m) = ms.first() {
-        let who = if kiln::jobs::is_worker() {
-            "chunk 0: a job worker"
-        } else {
-            "chunk 0: the main thread"
-        };
-        debug::text(Vec3::new(m.x, 2.0, m.z), orange, who);
+/// One arena thing as drawn: its model's parts as instances, placed at
+/// its node's world transform.
+struct Placed {
+    node: NodeHandle,
+    model: ModelHandle,
+    /// The model's version and the transform when last placed.
+    version: u64,
+    at: Transform,
+    instances: Vec<InstanceHandle>,
+}
+
+/// The arena's towers and props as drawn: placed again when the arena is
+/// spawned again (its epoch), when a model changes, or when a thing moves.
+#[derive(Default)]
+struct Placements {
+    epoch: u64,
+    items: Vec<Placed>,
+}
+
+impl Placements {
+    fn update(&mut self, arena: &Arena, assets: &mut Assets, instances: &mut Instances) {
+        if self.epoch != arena.epoch {
+            let _scope = kiln::alloc::enter(Scope::Assets);
+            for p in self.items.drain(..) {
+                for h in p.instances {
+                    instances.remove(h);
+                }
+            }
+            let things = arena.towers.iter().map(|(_, t)| (t.node, t.model));
+            let props = arena.props.iter().map(|(_, p)| (p.node, p.model));
+            for (node, model) in things.chain(props) {
+                if model.is_none() {
+                    continue;
+                }
+                self.items.push(Placed {
+                    node,
+                    model: assets.load_model(model),
+                    version: u64::MAX,
+                    at: Transform::IDENTITY,
+                    instances: Vec::new(),
+                });
+            }
+            self.epoch = arena.epoch;
+        }
+        for p in &mut self.items {
+            let at = world::world_of(arena, p.node);
+            let version = assets.model_version(p.model);
+            if version != p.version {
+                let _scope = kiln::alloc::enter(Scope::Assets);
+                for h in p.instances.drain(..) {
+                    instances.remove(h);
+                }
+                for part in assets.parts(p.model) {
+                    let i = part.place(at.position, at.rotation, at.scale);
+                    p.instances.push(instances.add(part.mesh, i));
+                }
+                (p.version, p.at) = (version, at);
+            } else if at != p.at {
+                for (&h, part) in p.instances.iter().zip(assets.parts(p.model)) {
+                    instances.set(h, part.place(at.position, at.rotation, at.scale));
+                }
+                p.at = at;
+            }
+        }
     }
 }
 

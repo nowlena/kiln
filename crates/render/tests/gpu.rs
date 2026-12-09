@@ -23,10 +23,10 @@ use kiln_format::texture::TexelFormat;
 use kiln_format::{AlignedBytes, BakedFile};
 use kiln_math::{Color, Frustum, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3};
 use kiln_render::{
-    AlphaMode, Canvas, CanvasRenderer, Effects, FrameEncoder, Gpu, GpuTimer, Instance, Instances,
-    Light, LineRenderer, Lines3d, Material, Materials, MeshData, MeshRenderer, MeshStats, Meshes,
-    Offscreen, Pass, RenderError, SceneTargets, TextureHandle, Textures, Tonemap, Triangle,
-    TriangleRenderer,
+    AlphaMode, Blend, Canvas, CanvasRenderer, Effects, FrameEncoder, Gpu, GpuTimer, Instance,
+    Instances, Light, LineRenderer, Lines3d, Material, Materials, MeshData, MeshRenderer,
+    MeshStats, Meshes, Offscreen, Pass, RenderError, SceneTargets, TextureHandle, Textures,
+    Tonemap, Triangle, TriangleRenderer,
 };
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -99,6 +99,10 @@ const TESTS: &[(&str, GpuTest)] = &[
         a_lit_cube_hides_what_is_behind_it,
     ),
     ("instances_follow_their_store", instances_follow_their_store),
+    (
+        "instances_blend_between_ticks",
+        instances_blend_between_ticks,
+    ),
     (
         "meshes_are_added_replaced_and_removed",
         meshes_are_added_replaced_and_removed,
@@ -861,6 +865,9 @@ struct Rig {
     renderer: MeshRenderer,
     materials: Materials,
     textures: Textures,
+    /// Where the frames fall between ticks (D112): the latest tick,
+    /// unblended, unless a test says otherwise.
+    blend: Blend,
 }
 
 impl std::ops::Deref for Rig {
@@ -887,6 +894,7 @@ fn mesh_setup(gpu: &Gpu, target: &Offscreen, msaa: bool) -> (SceneTargets, Rig) 
         renderer,
         materials: Materials::new(),
         textures: Textures::new(gpu),
+        blend: Blend::default(),
     };
     (scene, rig)
 }
@@ -905,10 +913,12 @@ fn mesh_frame(
     let (w, h) = target.size();
     scene.resize(gpu, w, h);
     let mut f = FrameEncoder::new(gpu, None);
+    f.set_blend(meshes.blend);
     let Rig {
         renderer,
         materials,
         textures,
+        ..
     } = meshes;
     renderer.prepare(&mut f, store, materials, textures, instances, view_proj);
     {
@@ -1104,6 +1114,102 @@ fn instances_follow_their_store(gpu: &Gpu) {
 /// D76: meshes share buffers; adding, replacing and removing them works
 /// while instances exist, and a mesh too big for 16-bit indices draws
 /// beside the small ones.
+/// D112: each frame draws instances between their last two ticks; a new
+/// or snapped instance appears where it is; a tick with no change leaves
+/// things still.
+fn instances_blend_between_ticks(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let mut store = Meshes::new();
+    let cube = store.add(MeshData::cube());
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+    let at = |x: f32| Instance::new(Vec3::new(x, 0.0, 0.0)).with_scale(Vec3::splat(2.0));
+    // Left (x = -2.5), middle, right (x = 2.5), as pixel columns.
+    let mut frame = |meshes: &mut Rig, instances: &mut Instances, tick: u64, alpha: f32| {
+        meshes.blend = Blend { alpha, tick };
+        let (p, _) = mesh_frame(gpu, &target, &mut scene, meshes, &store, instances, &vp);
+        [16, 32, 48].map(|x| px(&p, 64, x, 32) == WHITE_PX)
+    };
+
+    // Tick 1: a new instance on the left: snapped, so there at any alpha.
+    let a = instances.add(cube, at(-2.5));
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 1, 0.0),
+        [true, false, false]
+    );
+    // Tick 2: moved right. Halfway through the frame's tick: the middle.
+    instances.set(a, at(2.5));
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 2, 0.5),
+        [false, true, false]
+    );
+    // Later frames of the same tick slide on, nothing re-sent.
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 2, 1.0),
+        [false, false, true]
+    );
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 2, 0.0),
+        [true, false, false]
+    );
+    // Tick 3, nothing changed: it stays on the right.
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 3, 0.0),
+        [false, false, true]
+    );
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 3, 0.5),
+        [false, false, true]
+    );
+    // Tick 4: teleported back left and snapped: no slide.
+    instances.set(a, at(-2.5));
+    assert!(instances.snap(a));
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 4, 0.5),
+        [true, false, false]
+    );
+    // Tick 5: moved right without a snap: it slides again.
+    instances.set(a, at(2.5));
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 5, 0.5),
+        [false, true, false]
+    );
+
+    // A run written each tick, snapped whole once.
+    instances.remove(a);
+    let run = instances.add_run(cube, 300);
+    let place = |instances: &mut Instances, x: f32| {
+        let slots = instances.run_mut(run);
+        slots.fill(Instance::new(Vec3::new(-1000.0, 0.0, 0.0)));
+        slots[299] = at(x);
+    };
+    place(&mut instances, -2.5);
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 6, 0.5),
+        [true, false, false]
+    );
+    place(&mut instances, 2.5);
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 7, 0.5),
+        [false, true, false]
+    );
+    place(&mut instances, -2.5);
+    instances.snap_run(run);
+    assert_eq!(
+        frame(&mut meshes, &mut instances, 8, 0.5),
+        [true, false, false]
+    );
+
+    // A new renderer (after a lost GPU) has nothing to blend from.
+    let (_, mut again) = mesh_setup(gpu, &target, false);
+    place(&mut instances, 2.5);
+    assert_eq!(
+        frame(&mut again, &mut instances, 9, 0.5),
+        [false, false, true]
+    );
+}
+
 fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
     let target = Offscreen::new(gpu, 64, 64);
     let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);

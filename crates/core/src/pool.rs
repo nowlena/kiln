@@ -36,12 +36,30 @@ struct Slot<T> {
 /// of wrapping round, so a stale handle can never match again (D79).
 ///
 /// See the [crate docs](crate) for an example.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Pool<T> {
     slots: Vec<Slot<T>>,
     /// The most recently freed slot, or [`NONE`].
     free: u32,
     len: u32,
+}
+
+impl<T: Clone> Clone for Pool<T> {
+    fn clone(&self) -> Pool<T> {
+        Pool {
+            slots: self.slots.clone(),
+            free: self.free,
+            len: self.len,
+        }
+    }
+
+    /// Copies `source` into this pool's memory: no allocation when it
+    /// already has as many slots. Snapshots rely on it (D113).
+    fn clone_from(&mut self, source: &Pool<T>) {
+        self.slots.clone_from(&source.slots);
+        self.free = source.free;
+        self.len = source.len;
+    }
 }
 
 impl<T> Default for Pool<T> {
@@ -98,6 +116,13 @@ impl<T> Pool<T> {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.slots.capacity()
+    }
+
+    /// Makes room for `n` more values: the free slots are reused first,
+    /// so only the rest need new ones.
+    pub fn reserve(&mut self, n: usize) {
+        let free = self.slots.len() - self.len as usize;
+        self.slots.reserve(n.saturating_sub(free));
     }
 
     /// Stores `value` and returns its handle. Reuses the most recently
@@ -214,6 +239,17 @@ impl<T> Pool<T> {
             }) => Some(Handle::new(index, *generation)),
             _ => None,
         }
+    }
+
+    /// Back to as new, handle generations included: the same adds after
+    /// a reset give the same handles as after the first, which a game's
+    /// `Game::reset`-style restart needs for replays (D57). Old handles
+    /// may then name new things, so call it only when nothing keeps one.
+    /// Use [`clear`](Pool::clear) otherwise. Keeps the room.
+    pub fn reset(&mut self) {
+        self.slots.clear();
+        self.free = NONE;
+        self.len = 0;
     }
 
     /// Removes every value. Every handle is stale afterwards; the slots

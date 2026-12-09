@@ -37,6 +37,7 @@ kiln-platform = { path = "crates/platform" }
 kiln-debug = { path = "crates/debug" }
 kiln-replay = { path = "crates/replay" }
 kiln-jobs = { path = "crates/jobs" }
+kiln-world = { path = "crates/world" }
 kiln-runtime = { path = "crates/runtime" }
 kiln = { path = "crates/kiln" }
 

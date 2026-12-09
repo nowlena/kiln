@@ -18,6 +18,7 @@ kiln-debug.workspace = true
 kiln-replay.workspace = true
 kiln-jobs.workspace = true
 kiln-runtime.workspace = true
+kiln-world.workspace = true
 
 [features]
 default = ["trace", "mimalloc", "debug-draw"]

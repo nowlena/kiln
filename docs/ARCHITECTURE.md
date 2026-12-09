@@ -8,11 +8,11 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 
 | Layer | Crate | Job | Depends on | Outside crates |
 |---|---|---|---|---|
-| 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
+| 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Transform (position, rotation, scale: D111, D114), Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 0 | `kiln-core` | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes, materials and instances (D79); `Name`, an asset path hashed at compile time (D101) | nothing | `xxhash-rust` (D59) |
-| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data (D100) | core, math | `bytemuck`, `xxhash-rust` |
+| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data, scenes (D100, D113) | core, math | `bytemuck`, `xxhash-rust` |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, the HDR scene targets and tonemap, meshes and GPU-resident instances culled by a compute pass (D74–D88), materials and the bindless texture array (D103, D107), `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). | math, core, format, trace, alloc | `wgpu`, `bytemuck` |
@@ -22,7 +22,8 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
 | 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
-| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step; the job pool and the frame arena, lent as `ctx.jobs` and `ctx.arena` (D44, D45, D51, D57, D62, D72) | everything above | none |
+| 3 | `kiln-world` | A game's things: `Store<T>` per kind (D109), effect lists (D110), `Hierarchy` (D111), `Spawners` for baked scenes and save games with numbered fields (D113, D114) | core, math, format, replay | `bytemuck`, `xxhash-rust` |
+| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step, snapshots and seeking (D113, D114); the job pool and the frame arena, lent as `ctx.jobs` and `ctx.arena` (D44, D45, D51, D57, D62, D72) | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 

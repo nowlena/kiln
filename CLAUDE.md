@@ -68,6 +68,8 @@ cargo bench -p kiln-input                       # action bindings, input state
 cargo bench -p kiln-runtime                     # the loop's own cost per frame
 cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a GPU), number writer, debug draw
 cargo bench -p kiln-replay                      # recording a tick, reading back, StateHasher, replay files
+cargo bench -p kiln-world                       # stores, effects, hierarchy (run under x86-64-v3 too, D80)
+cargo test -p sandbox --release --test world -- --ignored --nocapture   # the sandbox's world: tick, hash, snapshot, save (D115)
 cargo bench -p kiln-jobs                        # per-job cost, scaling 1-8 threads, wakes, frame-like test
 cargo bench -p kiln-bake                        # encode per texture kind, whole bakes (KILN_BENCH_SOURCES=<dir> adds one)
 cargo bench --target x86_64-pc-windows-gnullvm -p kiln-assets   # loading under budgets, paced at 144 Hz
@@ -132,7 +134,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D113)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D115)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -153,7 +155,10 @@ D72–D73), **Phase 10 meshes: `kiln-core`, scene targets, GPU-driven
 instances** (research D74–D80, review D81–D85, build D86–D88, pre-commit
 review D89), **the 2026-12-09 review's fixes** (D90–D98), **Phase 11
 assets: `kiln-format`, `kiln-bake`, `kiln-assets`, materials and
-bindless textures, hot reload** (research D99–D106, build D107–D108).
+bindless textures, hot reload** (research D99–D106, build D107–D108),
+**Phase 12 `kiln-world`: stores, effects, the GPU hand-off, scenes,
+snapshots and seeking, save games** (research D109–D113, build
+D114–D115).
 ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
@@ -635,9 +640,8 @@ keeps the findings). Things to know from it:
   window with `kiln-bake --watch` running (save a texture or
   `data/showcase.txt`; the change should appear in ~¼ s).
 
-CI passed for the `zero_alloc` fix and the Phase 11 research push
-(37d615d; confirmed 2026-12-09). Ask the user for the Phase 11 build
-push's result.
+CI passed for the `zero_alloc` fix, the Phase 11 research push
+(37d615d) and the Phase 11 build push (44a227e); confirmed 2026-12-09.
 
 **Phase 12 research decided** (D109–D113; numbers in DECISIONS; scratch
 programs `world` (models, hierarchy, effects, hand-off) and `compile`
@@ -665,10 +669,41 @@ cull pass blended previous/current instances):
   scenes baked from glTF `extras` (or text) into spawn records with a
   game-registered spawner per kind; `store.hash_into` for `Pod` stores.
 
-**Next: Phase 12 build** (ROADMAP's steps 1–5). Moving the sandbox's
-crowd onto stores and D110's effects changes its simulation: re-record
-`tests/data/flight.replay` on Windows. Not yet answered: the Phase 10
-and 11 hand checks, and CI for the Phase 11 build push (ask the user).
+**Phase 12, as built** (D114–D115; details in DECISIONS):
+- **A game's world is a struct of `kiln_world::Store<T>`s** (`T: Copy`),
+  plus `Effects<T, V>` lists and a `Hierarchy` for attached things.
+  In `Game::reset` call **`store.reset()`, not `clear()`**: `clear`
+  bumps generations, so a second reset gives other handle bits and
+  replays diverge at tick 0 (effects hash their targets' handles).
+- Instances are written **on the tick**; the cull pass blends previous
+  and current by alpha (`Blend` on the `FrameEncoder`, set by the
+  runtime). `instances.snap*` for respawns and teleports.
+- `Game::save_snapshot` / `load_snapshot` with `Snapshot::save(&x)` /
+  `load(&mut x)` in the same order. Ring of 24, one every 300 ticks;
+  `Runner::seek(tick)`, **F7 rewinds 5 s**.
+- Scenes: `.scene` text or glTF `kind` extras → `assets.load_scene`
+  → `Spawners::spawn`. Save games: `kiln_world::save` (numbered fields,
+  a version number, `write_file` atomic).
+- **The sandbox's world is in `games/sandbox/src/world.rs`**: the crowd
+  (`Store<Monster>`, poison/slow/drain), the arena from
+  `assets/levels/arena.scene`; G carries a tower, R restarts, F3 saves
+  (temp folder), F4 loads. **Any change to its simulation or to what
+  `hash_state` writes (including `Effects::hash_into`) means
+  re-recording `tests/data/flight.replay` on Windows.**
+- Under zsh a loop running `$cmd` doesn't split it into words (it ran
+  nothing in 90 ms): time such loops under `bash -c`.
+- Checked by hand on Windows (2026-12-09): the arena's towers show and
+  move. Not yet confirmed one by one: R, F3, F4, F7, and editing
+  `arena.scene` with `kiln-bake --watch` running, then R.
+- **CI segfaulted `kiln-render --lib` on Linux** (the Phase 12 research
+  push; never reproduced here in 240 runs on 1–8 cores). Its GPU unit
+  tests now take `crate::gpu_test(name)`: one GPU at a time, the name
+  written to stderr past libtest's capture. If it crashes again, the
+  last `kiln-render gpu unit test:` line names the test.
+
+**Next: Phase 13 research** (`kiln-physics`: broad phase, shapes, ray
+casts, a character controller; ROADMAP's Phase 13). Not yet answered:
+the Phase 10, 11 and 12 hand checks (ask the user).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

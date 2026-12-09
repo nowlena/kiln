@@ -136,6 +136,24 @@ mod camera;
 #[cfg(test)]
 #[global_allocator]
 static COUNTING: kiln_alloc::CountingAlloc = kiln_alloc::CountingAlloc;
+
+/// Unit tests that open a GPU take this first: one GPU at a time, and
+/// the test's name written to stderr before it starts, past the test
+/// framework's capture, so a crash in the driver names its test. CI saw
+/// these tests die of a segfault on llvmpipe (never reproduced in 240
+/// runs here, on 1–8 cores); several devices open at once on parallel
+/// threads is the shape `tests/gpu.rs` stopped using for that reason.
+#[cfg(test)]
+pub(crate) fn gpu_test(name: &str) -> std::sync::MutexGuard<'static, ()> {
+    use std::io::Write as _;
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A failed test poisons the lock; the next one may still run.
+    let guard = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = writeln!(std::io::stderr(), "kiln-render gpu unit test: {name}");
+    guard
+}
 mod canvas;
 mod frame;
 mod gpu;
@@ -157,7 +175,7 @@ mod upload;
 
 pub use camera::Camera;
 pub use canvas::{Canvas, CanvasRenderer, GLYPH_ADVANCE, GLYPH_HEIGHT, LINE_HEIGHT};
-pub use frame::{DrawCounts, FrameEncoder, Pass};
+pub use frame::{Blend, DrawCounts, FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};
 pub use instances::{Effects, Instance, InstanceHandle, InstanceRun, Instances};
 pub use lines3d::{LineRenderer, Lines3d};

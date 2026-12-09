@@ -116,7 +116,7 @@ edit-to-run time checked against its budget (D28).
 | 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing. **Done** |
 | 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances culled and drawn by the GPU. **Done** |
 | 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded. **Done** |
-| 12 | `kiln-world` | Entities, scenes, save and load |
+| 12 | `kiln-world` | Entities, scenes, save and load; rewinding replays. **Done** |
 | 13 | `kiln-physics` | Collision, ray casts, a character controller |
 | 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move (after Phase 15: the shoot-'em-up doesn't need it, the tower defense does) |
 | 14 | `kiln-audio` | Mixed, positional sound |
@@ -807,11 +807,12 @@ three games).
 
 ---
 
-## Phase 12: `kiln-world`: entities and scenes (research done, build next)
+## Phase 12: `kiln-world`: entities and scenes (done)
 
 How game objects are stored decides how every game on kiln is written, so
-it is decided once, by measurement, before the first game. Research and
-evidence: `docs/DECISIONS.md`, D109–D113.
+it was decided once, by measurement, before the first game. Research and
+evidence: `docs/DECISIONS.md`, D109–D113 (research) and D114–D115 (the
+build and its measurements).
 
 **Engine ideas:**
 - **A store per kind of thing.** A game's world is a plain struct of
@@ -824,58 +825,59 @@ evidence: `docs/DECISIONS.md`, D109–D113.
   every monster carries (D110).
 - **The tick hands the renderer a finished state;** the GPU blends the
   last two ticks for each frame (D112).
+- **Two kinds of saved state.** A snapshot is a quick copy of
+  everything, read back only by the same running program (to rewind a
+  replay). A save game is a file of numbered fields that a later
+  version of the game still reads, like a JSON API that only ever adds
+  fields (D113).
 
-**Research decided** (numbers in DECISIONS):
-- **D109: typed stores, no ECS.** Against bevy_ecs 0.20, hecs 0.11 and
-  shipyard 0.11 at 100,000 things (`x86-64-v3`): spawn 14 ns (62–182),
-  move 51 µs (68–520), extract 89 µs (171–434), lookup 1.2 ns (5.7–32),
-  despawn + spawn 23 ns (83–183), 0 allocations. The one loss: a loop
-  over a minority holding an optional component (ECS visits only them),
-  so optional state lives in its own store. Edit-to-build 0.15 s
-  against bevy's 0.37 s; clean build 0.18 s against 19 s. `Store<T>`:
-  dense `Vec<T>` + handle index, swap-remove, `as_mut_slice` for the
-  jobs, deterministic order, `T: Copy`.
-- **D110: effects** as one flat list per kind of effect, each entry
-  naming its target by handle and holding an end tick: 0.7–0.85 ns per
-  effect per tick, 4× faster than per-monster arrays, `Vec`s or effects
-  as ECS entities. 1,000 monsters × 10 effects: 7 µs a tick. Stacking
-  rules per kind (separate, refresh, merge).
-- **D111: transforms** are position + rotation + scale (what instances
-  hold). Roots (bullets, monsters) never propagate. Attached things
-  live in a `Hierarchy` in level order with dirty flags: 0.5 ns a node
-  when little moved, 4.3 ns all (a tree walk: 12.2 ns).
-- **D112: the hand-off.** The game writes instances on the tick; the
-  renderer keeps previous + current on the GPU and the cull pass blends
-  them by alpha: +4–17 µs GPU at 100,000 instances, against ~470 µs CPU
-  a frame to blend and re-upload on the CPU. Frames without a tick send
-  nothing. `snap` for teleports.
-- **D113: snapshots** are raw copies of the stores (0.1 ms for 100,000
-  monsters), same build only, kept in a bounded ring so replays seek
-  from the nearest one. **Save games** use tagged fields (protobuf's
-  rule) for the state worth keeping. **Scenes** are baked from glTF
-  node properties (or a text list) into spawn records; the game
-  registers a spawner per kind. `store.hash_into` hashes a `Pod` store
-  as one slice.
+**Built:**
+- **`kiln-world`** (new): `Store<T>` (add, swap-remove, handles that go
+  stale, slices for the jobs, `hash_into`, snapshots by `clone_from`),
+  `Effects<T, V>` (a list per kind of effect, separate or one per
+  target, summed or strongest), `Hierarchy` (parents before children,
+  only what moved recomputed), `Spawners` (the game's table of spawn
+  functions by kind), `save` (save games: writer, reader, atomic
+  `write_file`). `Transform` (position, rotation, scale) is in
+  `kiln-math`.
+- **`kiln-render`**: instances are written on the tick; `MeshRenderer`
+  keeps the previous tick's copy on the GPU and the cull pass blends the
+  two by the frame's alpha; `snap` makes a respawned or teleported thing
+  jump instead of sliding.
+- **Scenes:** `.scene` text files (`tower -30 0 0 effect=poison
+  radius=9 model=models/crate.gltf`) and glTF nodes with a `kind`
+  custom property (from Blender) bake into scene records
+  (`kiln-format`, `kiln-bake`); `assets.load_scene` loads one; the
+  game's `Spawners` turn records into things. A kind the game doesn't
+  know is listed as a problem.
+- **`kiln-runtime`**: every 5 s the game's state is copied into a
+  `Snapshot` (the last 24 kept); `Runner::seek(tick)` and **F7** (back
+  5 s) replay from the nearest one, checking every tick.
+- **Sandbox:** the crowd of 100,000 monsters is a `Store` with poison,
+  slow and drain lists; monsters die and are replaced; an arena of
+  towers (each poisons, slows or drains the monsters in reach) and
+  props comes from `levels/arena.scene`. **G** carries a tower, **R**
+  restarts (with the scene as edited), **F3** saves the game, **F4**
+  loads it.
 
-**Steps:**
-1. `kiln-world`: `Store<T>` (with property tests against a model),
-   `Transform`, `Hierarchy`, `Effects<E>`.
-2. The renderer's previous/current instances, the cull pass's blend,
-   `snap`; the sandbox's crowd written per tick.
-3. Scene records in `kiln-format`, the baker reading glTF extras, the
-   loader and the game's spawner table.
-4. Snapshots in the replay (seek from the nearest), and save games.
-5. The sandbox moved onto stores: the crowd as `Store<Monster>` with
-   D110's effects (**re-record `flight.replay` on Windows**), a scene
-   file you can edit while it runs, save and load keys.
+**Measured (D115):**
+- 100,000 things: spawn 2.3 ns, move 50 µs, extract to instances 88 µs,
+  lookup 1 ns, despawn + spawn 12.6 ns with **0 allocations**, snapshot
+  and restore 0.1 ms each.
+- 1,000 monsters × 10 effects: 9.8 µs a tick (research 7 µs: effects
+  name their target by handle, which survives swap-removes; D114).
+- The hand-off: blending 100,000 instances on the GPU costs what the
+  research measured (+~17 µs a frame); at 144 Hz, 58% of frames send
+  nothing.
+- The sandbox's tick (100,000 monsters, ~105,000 effects, fake work):
+  0.83 ms; its state hash 98 µs; a snapshot 0.1 ms; a save game 2 MB.
+  In the window: 137 fps at 144 Hz vsync, 0 kiln allocations a frame.
+- Edit-to-run 0.43–0.78 s (budgets 2 s and 5 s).
 
-**Measure it:** update and extract time at 10,000 and 100,000 things;
-spawn/despawn churn with 0 allocations in steady state; 1,000 monsters
-with 10 effects each, ticked per tick; frame cost of the hand-off at
-144 Hz; snapshot and restore time; edit-to-run.
-
-**Done when:** a scene file loads into things you can move, save and
-reload, and replays still match (and seek from a snapshot).
+**For later:** effects in target order if a game needs a million of
+them (D114 point 4); a recording restarted at a save game's load;
+scene records for timed waves are in the format (`tick=`), waiting for
+the shoot-'em-up (Phase 15).
 
 ---
 

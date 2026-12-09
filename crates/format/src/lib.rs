@@ -29,8 +29,8 @@
 //! ## What is here
 //! - [`BakedFile`]: a checked view of one file. [`Writer`]: builds one.
 //! - The asset kinds' records: [`texture`], [`mesh`] (with [`Vertex`]),
-//!   [`material`], [`model`], and plain [`AssetKind::Data`] for the
-//!   simulation's own files.
+//!   [`material`], [`model`], [`scene`] (things to spawn, D113), and plain
+//!   [`AssetKind::Data`] for the simulation's own files.
 //! - [`pack`]: many baked files in one, with a sorted table of contents,
 //!   for shipping (D99).
 //! - [`journal`]: the file `kiln-bake --watch` appends to, so a running
@@ -50,6 +50,7 @@ pub mod material;
 pub mod mesh;
 pub mod model;
 pub mod pack;
+pub mod scene;
 pub mod texture;
 
 pub use file::{

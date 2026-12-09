@@ -369,3 +369,81 @@ fn a_part_places_its_instance_inside_the_model() {
     assert!((at - Vec3::new(10.0, 0.0, -2.0)).length() < 1e-5, "{at:?}");
     assert_eq!(i.scale(), Vec3::ONE);
 }
+
+/// D113: a scene loads as simulation data (`wait`), asks for the models
+/// its records name, and arrives again (version 2) when its file changes.
+#[test]
+fn a_scene_loads_with_its_models() {
+    use kiln_format::scene::{NodeSource, ParamSource};
+    let dir = folder("scene");
+    let s = scene();
+    for f in &s.files {
+        put(&dir, name_of(f), f);
+    }
+    let level = Name::new("levels/one.scene");
+    let records = |hp: f32| {
+        vec![
+            NodeSource {
+                kind: "crate".into(),
+                name: "first".into(),
+                model: "models/a.gltf".into(),
+                parent: None,
+                local: kiln_math::Transform::from_translation(Vec3::X),
+                tick: 0,
+                params: vec![("hp".into(), ParamSource::Number(hp))],
+            },
+            NodeSource {
+                kind: "lid".into(),
+                name: String::new(),
+                model: String::new(),
+                parent: Some(0),
+                local: kiln_math::Transform::IDENTITY,
+                tick: 0,
+                params: Vec::new(),
+            },
+        ]
+    };
+    put(
+        &dir,
+        level,
+        &kiln_format::scene::write(level, 1, 0, &records(10.0)),
+    );
+    let mut journal_bytes = journal::header(1).to_vec();
+    journal_bytes.extend_from_slice(&journal::entry(1, level));
+    std::fs::write(dir.join(journal::JOURNAL_FILE), &journal_bytes).unwrap();
+
+    let mut a = Assets::open(&dir).unwrap();
+    let h = a.load_scene(level);
+    assert!(a.scene(h).is_none(), "loading");
+    a.wait();
+    assert_eq!(a.scene_version(h), 1);
+    let v = a.scene(h).expect("arrived");
+    assert_eq!(v.nodes.len(), 2);
+    assert_eq!(v.nodes[1].parent(), Some(0));
+    assert_eq!(v.params_of(&v.nodes[0])[0].number, 10.0);
+    // Its model was asked for, and `wait` waited for it too.
+    assert_eq!(a.state(s.model, AssetKind::Model), Some(State::Ready));
+    assert_eq!(a.load_scene(level), h, "asked again: the same handle");
+
+    // Edited: the new records arrive behind the same handle.
+    put(
+        &dir,
+        level,
+        &kiln_format::scene::write(level, 1, 0, &records(99.0)),
+    );
+    journal_bytes.extend_from_slice(&journal::entry(2, level));
+    journal_bytes.extend_from_slice(&journal::entry(3, Name::NONE));
+    std::fs::write(dir.join(journal::JOURNAL_FILE), &journal_bytes).unwrap();
+    for _ in 0..200 {
+        a.poll();
+        if a.scene_version(h) == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(a.scene_version(h), 2);
+    let v = a.scene(h).unwrap();
+    assert_eq!(v.params_of(&v.nodes[0])[0].number, 99.0);
+    assert!(a.unload(level));
+    assert!(a.scene(h).is_none());
+}

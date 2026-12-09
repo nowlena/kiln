@@ -171,6 +171,74 @@ impl Recording {
         self.input_bytes
     }
 
+    /// A cursor at the end: the next tick it would read is the next one
+    /// recorded. Kept with a snapshot of the state at this tick, it says
+    /// where a replay from that snapshot starts reading (D113).
+    #[must_use]
+    pub fn end(&self) -> ReplayCursor {
+        let block = self.inputs.len().saturating_sub(1);
+        ReplayCursor {
+            pos: self.input_bytes,
+            block,
+            in_block: self.inputs.get(block).map_or(0, Vec::len),
+            tick: self.ticks,
+            prev: self.last,
+        }
+    }
+
+    /// `cursor`, taken from a recording whose first ticks are the same as
+    /// this one's (a copy of it, or the same ticks read from a file),
+    /// placed in this one's blocks. `None` if this one has fewer ticks.
+    #[must_use]
+    pub fn cursor_at(&self, cursor: &ReplayCursor) -> Option<ReplayCursor> {
+        if cursor.tick > self.ticks || cursor.pos > self.input_bytes {
+            return None;
+        }
+        let mut left = cursor.pos;
+        for (block, b) in self.inputs.iter().enumerate() {
+            if left <= b.len() {
+                return Some(ReplayCursor {
+                    block,
+                    in_block: left,
+                    ..*cursor
+                });
+            }
+            left -= b.len();
+        }
+        None
+    }
+
+    /// Forgets every tick from `at` on: it records on from there, as if
+    /// the ticks after had never run (a rewind, D113). `at` must be a
+    /// cursor into this recording ([`cursor_at`](Recording::cursor_at)).
+    /// Keeps the freed blocks for reuse.
+    ///
+    /// # Panics
+    /// If `at` is past the end.
+    pub fn truncate(&mut self, at: &ReplayCursor) {
+        assert!(
+            at.tick <= self.ticks && at.block < self.inputs.len(),
+            "truncate past the end of the recording"
+        );
+        while self.inputs.len() > at.block + 1 {
+            let mut b = self.inputs.pop().expect("more than one");
+            b.clear();
+            self.spare_inputs.push(b);
+        }
+        self.inputs[at.block].truncate(at.in_block);
+        let tick = usize::try_from(at.tick).expect("ticks fit memory");
+        let keep = tick.div_ceil(HASH_BLOCK).max(1);
+        while self.hashes.len() > keep {
+            let mut b = self.hashes.pop().expect("more than one");
+            b.clear();
+            self.spare_hashes.push(b);
+        }
+        self.hashes[keep - 1].truncate(tick - (keep - 1) * HASH_BLOCK);
+        self.ticks = at.tick;
+        self.input_bytes = at.pos;
+        self.last = at.prev;
+    }
+
     /// Writes the replay file into `out` (D60): the magic, the layout
     /// version, the header, the inputs, the hashes, and an XXH3-64
     /// checksum of everything before it. Little-endian throughout.
@@ -506,6 +574,42 @@ mod tests {
             all.push(t);
         }
         (rec, all)
+    }
+
+    /// D113's rewind: a cursor kept at tick k, placed in a copy read
+    /// from a file (one block) and back in the recording (several), cuts
+    /// the recording to k; recording on gives the same bytes as a
+    /// recording that only ever had those ticks. Past both block sizes.
+    #[test]
+    fn truncating_at_a_kept_cursor_records_on_from_there() {
+        let n = if cfg!(miri) { 300 } else { 300_000 };
+        let (rec, ticks) = sample(n);
+        assert!(rec.inputs.len() > 1 && rec.hashes.len() > 2 || cfg!(miri));
+        let mut bytes = Vec::new();
+        rec.write(&mut bytes);
+        let file = Recording::read(&bytes).unwrap();
+        for k in [0, 1, n / 3, (n / 3) * 2 + 7, n - 1, n] {
+            let (mut kept, _) = sample(k);
+            let at = kept.end();
+            assert_eq!(at.tick(), k as u64);
+            // The same place in the file's copy: reading on gives tick k.
+            let mut c = file.cursor_at(&at).unwrap();
+            assert_eq!(c.next(&file).as_ref(), ticks.get(k));
+            let mut cut = rec.clone();
+            let at = cut.cursor_at(&at).unwrap();
+            cut.truncate(&at);
+            assert_eq!(cut.ticks(), k as u64);
+            assert!(cut.hashes().eq(rec.hashes().take(k)));
+            if let Some(t) = ticks.get(k) {
+                cut.push(t, 5);
+                kept.push(t, 5);
+            }
+            assert_eq!(cut.inputs.concat(), kept.inputs.concat(), "tick {k}");
+            assert_eq!(cut.input_bytes(), kept.input_bytes());
+            assert!(cut.hashes().eq(kept.hashes()));
+        }
+        let (longer, _) = sample(n + 1);
+        assert!(rec.cursor_at(&longer.end()).is_none());
     }
 
     #[test]

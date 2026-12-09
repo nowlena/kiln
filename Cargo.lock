@@ -988,6 +988,7 @@ dependencies = [
  "kiln-replay",
  "kiln-runtime",
  "kiln-trace",
+ "kiln-world",
 ]
 
 [[package]]
@@ -1027,6 +1028,7 @@ dependencies = [
  "meshopt",
  "notify",
  "png",
+ "serde_json",
  "xxhash-rust",
  "zune-core",
  "zune-jpeg",
@@ -1136,6 +1138,19 @@ name = "kiln-trace"
 version = "0.1.0"
 dependencies = [
  "kiln-alloc",
+]
+
+[[package]]
+name = "kiln-world"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "kiln-alloc",
+ "kiln-core",
+ "kiln-format",
+ "kiln-math",
+ "kiln-replay",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2097,6 +2112,7 @@ name = "sandbox"
 version = "0.1.0"
 dependencies = [
  "kiln",
+ "kiln-format",
 ]
 
 [[package]]

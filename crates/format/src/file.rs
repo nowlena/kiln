@@ -49,6 +49,9 @@ pub enum AssetKind {
     /// The game's own bytes, copied as they are (levels, tuning tables).
     /// One [`SectionKind::DATA`] section.
     Data = 5,
+    /// Things to spawn: kinds, places and parameters, parents first
+    /// ([`crate::scene`], D113).
+    Scene = 6,
 }
 
 impl AssetKind {
@@ -61,6 +64,7 @@ impl AssetKind {
             3 => Some(AssetKind::Material),
             4 => Some(AssetKind::Model),
             5 => Some(AssetKind::Data),
+            6 => Some(AssetKind::Scene),
             _ => None,
         }
     }
@@ -74,6 +78,7 @@ impl AssetKind {
             AssetKind::Material => "material",
             AssetKind::Model => "model",
             AssetKind::Data => "data",
+            AssetKind::Scene => "scene",
         }
     }
 }
@@ -105,6 +110,15 @@ impl SectionKind {
     /// `u64` [`Name`]s of the assets this one needs (a model's meshes and
     /// materials; a material's textures): requested with it (D106).
     pub const DEPENDENCIES: SectionKind = SectionKind(10);
+    /// [`SceneNode`](crate::scene::SceneNode) records, parents first.
+    pub const SCENE_NODES: SectionKind = SectionKind(11);
+    /// [`SceneParam`](crate::scene::SceneParam) records.
+    pub const SCENE_PARAMS: SectionKind = SectionKind(12);
+    /// [`NameText`](crate::scene::NameText) records, sorted by name: the
+    /// text of every name a scene uses, for messages.
+    pub const NAME_TEXT: SectionKind = SectionKind(13);
+    /// The UTF-8 those records point into.
+    pub const TEXT: SectionKind = SectionKind(14);
 }
 
 /// The first 64 bytes of a baked file.

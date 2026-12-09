@@ -22,6 +22,10 @@
 //!   0 (its input and the game's state hash), and can play a recording
 //!   back, checking each tick's hash. F5 saves the recording, F6 replays
 //!   it, F9 pauses the ticks, F10 steps one.
+//! - Snapshots (Phase 12, D113): every few seconds the runtime asks the
+//!   game for a [`Snapshot`] of its state and keeps the last few, so F7
+//!   rewinds and [`Runner::seek`] replays from the nearest one instead of
+//!   from tick 0.
 //! - The job pool and the frame arena (Phase 9, D66–D71): the runtime
 //!   owns a `kiln_jobs::Jobs` (one worker per core but one) and the main
 //!   thread's frame [`Arena`], reset at the start of every frame, and lends
@@ -69,8 +73,10 @@
 //! simulation state. Replays check it every tick.
 
 mod clock;
+mod snapshot;
 
 pub use clock::FixedClock;
+pub use snapshot::Snapshot;
 
 pub use kiln_alloc::Arena;
 use kiln_alloc::ScopedStats;
@@ -81,8 +87,8 @@ pub use kiln_jobs::{Jobs, JobsConfig};
 use kiln_math::{LinearRgba, Mat4, Vec2};
 use kiln_platform::{Frame, FrameHandler, PlatformError, WindowConfig, WindowState};
 use kiln_render::{
-    DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, SceneTargets, Target, TargetFormat,
-    Tonemap,
+    Blend, DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, SceneTargets, Target,
+    TargetFormat, Tonemap,
 };
 pub use kiln_replay::StateHasher;
 use kiln_replay::{Header, Recording, ReplayCursor, TickInput, TickWindow};
@@ -158,6 +164,24 @@ pub trait Game {
         let _ = h;
     }
 
+    /// Copies everything the ticks change into `s` (see [`Snapshot`]),
+    /// so a replay can start here instead of from tick 0 (D113). Called
+    /// every [`Config::snapshot_every`] ticks, after the tick and its
+    /// hash. The default saves nothing and returns `false`: the runtime
+    /// then stops asking, and rewinding replays from tick 0.
+    fn save_snapshot(&self, s: &mut Snapshot) -> bool {
+        let _ = s;
+        false
+    }
+
+    /// Puts back the state [`save_snapshot`](Game::save_snapshot) saved,
+    /// reading the parts in the order they were saved. Like
+    /// [`reset`](Game::reset), it must leave nothing behind that the
+    /// ticks change, or the replay from here plays out differently.
+    fn load_snapshot(&mut self, s: &Snapshot) {
+        let _ = s;
+    }
+
     /// Draws one frame, blending the last two ticks by
     /// [`RenderCtx::alpha`]: the 3D scene in [`RenderCtx::scene_pass`],
     /// then 2D on top in passes opened with [`RenderCtx::pass`]. Not
@@ -224,6 +248,12 @@ pub struct Config {
     /// frame that needs more takes another block from the heap, once
     /// (D70).
     pub frame_arena: usize,
+    /// Ticks between [`Snapshot`]s (D113): 300 (5 s). 0 takes none.
+    pub snapshot_every: u32,
+    /// Snapshots kept: 24, so rewinding reaches 2 minutes back before it
+    /// has to start from tick 0. Each holds a copy of the game's state:
+    /// a world of 10 MB keeps 240 MB.
+    pub snapshots: usize,
 }
 
 impl Default for Config {
@@ -244,6 +274,8 @@ impl Default for Config {
             replay: None,
             jobs: JobsConfig::default(),
             frame_arena: 4 << 20,
+            snapshot_every: 300,
+            snapshots: 24,
         }
     }
 }
@@ -267,6 +299,9 @@ pub struct DebugKeys {
     pub pause: Option<Key>,
     /// Runs one tick while paused. F10.
     pub step: Option<Key>,
+    /// Goes back 5 seconds and replays from there (from the nearest
+    /// snapshot, D113). F7.
+    pub rewind: Option<Key>,
 }
 
 impl Default for DebugKeys {
@@ -279,6 +314,7 @@ impl Default for DebugKeys {
             replay: Some(Key::F6),
             pause: Some(Key::F9),
             step: Some(Key::F10),
+            rewind: Some(Key::F7),
         }
     }
 }
@@ -293,6 +329,7 @@ struct Pressed {
     replay: bool,
     pause: bool,
     step: bool,
+    rewind: bool,
 }
 
 impl DebugKeys {
@@ -305,6 +342,7 @@ impl DebugKeys {
             (self.export, "trace"),
             (self.save_replay, "save replay"),
             (self.replay, "replay"),
+            (self.rewind, "rewind"),
             (self.pause, "pause"),
             (self.step, "step"),
         ] {
@@ -337,6 +375,7 @@ impl DebugKeys {
             replay: take(self.replay),
             pause: take(self.pause),
             step: take(self.step),
+            rewind: take(self.rewind),
         }
     }
 }
@@ -686,6 +725,27 @@ pub struct Runner<'g> {
     last_jobs: JobStats,
     /// The main thread's scratch for each frame (D70).
     arena: Arena,
+    /// The snapshots kept, oldest first (D113). Each is the state after
+    /// the first `tick` ticks of `recording`.
+    kept: Vec<Kept>,
+    /// Snapshots no longer kept, for reuse.
+    spare: Vec<Snapshot>,
+    snapshot_every: u64,
+    snapshot_count: usize,
+    /// The game saves no snapshots.
+    snapshots_off: bool,
+}
+
+/// A snapshot and what the runtime needs to carry on from it.
+#[derive(Debug)]
+struct Kept {
+    /// Ticks run before it was taken.
+    tick: u64,
+    /// Where in the recording the next tick's input is.
+    at: ReplayCursor,
+    /// The actions as that tick left them (presses are edges).
+    actions: ActionState,
+    snap: Snapshot,
 }
 
 /// A replay in progress.
@@ -812,6 +872,11 @@ impl<'g> Runner<'g> {
             }),
             last_jobs: JobStats::default(),
             arena: Arena::new(config.frame_arena),
+            kept: Vec::with_capacity(config.snapshots),
+            spare: Vec::with_capacity(config.snapshots),
+            snapshot_every: u64::from(config.snapshot_every),
+            snapshot_count: config.snapshots,
+            snapshots_off: config.snapshot_every == 0 || config.snapshots == 0,
         });
         if let Some(path) = &config.replay {
             let played = std::fs::read(path)
@@ -858,6 +923,7 @@ impl<'g> Runner<'g> {
         self.actions = ActionState::default();
         self.sim_tick = 0;
         self.hashed_any = false;
+        self.drop_snapshots_after(0);
         self.game.reset(self.seed);
         self.replay = Some(Replay {
             source: rec,
@@ -865,6 +931,133 @@ impl<'g> Runner<'g> {
             diverged: None,
         });
         Ok(())
+    }
+
+    /// Replays from tick `tick`: the game's state is put back to the
+    /// nearest [`Snapshot`] at or before it (or reset, for tick 0 or a game
+    /// without snapshots), the ticks from there to `tick` run at once
+    /// from the recording, and the replay goes on from `tick` in real time
+    /// until the recording's end, where the player takes over (D113).
+    /// Seeks within the replay running now, or else within everything
+    /// recorded; a tick past the end means the end. Every tick replayed
+    /// is checked against the recording's hashes, as [`play`] does.
+    ///
+    /// Returns the tick it restored from (the snapshot's, or 0). The
+    /// ticks from there to `tick` run in this call: up to
+    /// [`Config::snapshot_every`] of them, or all of them from tick 0 if
+    /// `tick` is older than the oldest snapshot kept.
+    ///
+    /// [`play`]: Runner::play
+    pub fn seek(&mut self, tick: u64) -> u64 {
+        zone!("runtime::seek");
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        let (source, diverged) = match self.replay.take() {
+            Some(r) => (r.source, r.diverged),
+            None => (self.recording.clone(), None),
+        };
+        let target = tick.min(source.ticks());
+        let from = self.kept.iter().rposition(|k| k.tick <= target);
+        let cursor = match from {
+            Some(i) => {
+                let k = &self.kept[i];
+                k.snap.rewind();
+                self.game.load_snapshot(&k.snap);
+                self.actions = k.actions;
+                self.sim_tick = k.tick;
+                let here = self
+                    .recording
+                    .cursor_at(&k.at)
+                    .expect("a kept snapshot is inside the recording");
+                self.recording.truncate(&here);
+                source
+                    .cursor_at(&k.at)
+                    .expect("the replay holds every tick recorded")
+            }
+            None => {
+                self.seed = source.header.seed;
+                self.recording.restart(self.seed);
+                self.actions = ActionState::default();
+                self.sim_tick = 0;
+                self.game.reset(self.seed);
+                ReplayCursor::new()
+            }
+        };
+        let from = self.sim_tick;
+        self.drop_snapshots_after(from);
+        self.replay = Some(Replay {
+            source,
+            cursor,
+            diverged: diverged.filter(|&d| d < from),
+        });
+        // The ticks between run now, from the recording.
+        let window = window_state(&TickWindow::default());
+        let mut ignored = Requests::default();
+        while self.sim_tick < target && self.replay.is_some() {
+            self.tick(window, &mut ignored);
+        }
+        from
+    }
+
+    /// F7: back 5 seconds.
+    fn rewind(&mut self) {
+        let back = 5 * u64::from(self.clock.ticks_per_second());
+        let to = self.sim_tick.saturating_sub(back);
+        let from = self.seek(to);
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        let how = if from == 0 && to > 0 {
+            "from tick 0: the game saves no snapshots".to_owned()
+        } else {
+            format!("from the snapshot at tick {from}")
+        };
+        self.overlay
+            .show_message(&format!("rewound to tick {to} ({how})"));
+    }
+
+    /// Keeps a snapshot of the state after `sim_tick` ticks, in place of
+    /// the oldest if the ring is full (D113). Its memory is `Scope::Dev`.
+    fn take_snapshot(&mut self) {
+        zone!("snapshot");
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        let snap = if self.kept.len() >= self.snapshot_count {
+            self.kept.remove(0).snap
+        } else {
+            self.spare.pop().unwrap_or_default()
+        };
+        snap.rewind();
+        let mut snap = snap;
+        if !self.game.save_snapshot(&mut snap) {
+            self.snapshots_off = true;
+            self.spare.push(snap);
+            return;
+        }
+        snap.trim();
+        self.kept.push(Kept {
+            tick: self.sim_tick,
+            at: self.recording.end(),
+            actions: self.actions,
+            snap,
+        });
+    }
+
+    /// Forgets the snapshots after tick `tick` (they are of ticks about
+    /// to run differently, or again), keeping their memory.
+    fn drop_snapshots_after(&mut self, tick: u64) {
+        while self.kept.last().is_some_and(|k| k.tick > tick) {
+            let k = self.kept.pop().expect("just checked");
+            self.spare.push(k.snap);
+        }
+    }
+
+    /// The ticks of the snapshots kept now, oldest first.
+    pub fn snapshot_ticks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.kept.iter().map(|k| k.tick)
+    }
+
+    /// Ticks run since the last reset (or the tick a seek landed on): the
+    /// next tick's [`UpdateCtx::tick`].
+    #[must_use]
+    pub fn sim_tick(&self) -> u64 {
+        self.sim_tick
     }
 
     /// Ends the replay now (or when it ran out); the player takes over.
@@ -1019,6 +1212,9 @@ impl<'g> Runner<'g> {
         }
         self.sim_tick += 1;
         self.input.end_tick();
+        if !self.snapshots_off && self.sim_tick.is_multiple_of(self.snapshot_every) {
+            self.take_snapshot();
+        }
     }
 
     /// The overlay's status line: paused, replaying, diverged.
@@ -1184,6 +1380,9 @@ impl FrameHandler for Runner<'_> {
                 let _ = self.play(rec);
             }
         }
+        if keys.rewind {
+            self.rewind();
+        }
         if keys.pause {
             self.paused = !self.paused;
         }
@@ -1234,7 +1433,12 @@ impl FrameHandler for Runner<'_> {
             }
             // One encoder for the game and the overlay, submitted once
             // (D51).
-            let encoder = FrameEncoder::new(gpu, self.timer.as_mut());
+            let mut encoder = FrameEncoder::new(gpu, self.timer.as_mut());
+            // Renderers that interpolate on the GPU read it (D112).
+            encoder.set_blend(Blend {
+                alpha: self.clock.alpha(),
+                tick: self.clock.ticks(),
+            });
             let id = encoder.id();
             let mut ctx = RenderCtx {
                 gpu,
@@ -1355,6 +1559,7 @@ mod tests {
             Key::F12,
             Key::F5,
             Key::F6,
+            Key::F7,
             Key::F9,
             Key::F10,
         ]
@@ -1528,11 +1733,12 @@ mod tests {
             replay: None,
             pause: None,
             step: None,
+            rewind: None,
         };
         assert_eq!(c.debug_keys.help(), "F3 hide");
         assert_eq!(
             DebugKeys::default().help(),
-            "F1 hide  F2 freeze  F12 trace  F5 save replay  F6 replay  F9 pause  F10 step"
+            "F1 hide  F2 freeze  F12 trace  F5 save replay  F6 replay  F7 rewind  F9 pause  F10 step"
         );
         let mut game = Mover::default();
         let mut runner = Runner::new(&c, &mut game);
@@ -1567,6 +1773,10 @@ mod tests {
         /// Adds a glitch at this tick, as a nondeterministic bug would.
         glitch_at: Option<u64>,
         quits: u32,
+        /// Saves snapshots (D113).
+        snapshots: bool,
+        /// Snapshots loaded.
+        loads: u32,
     }
 
     impl Walker {
@@ -1578,6 +1788,8 @@ mod tests {
                 jumps: 0,
                 glitch_at: None,
                 quits: 0,
+                snapshots: false,
+                loads: 0,
             }
         }
     }
@@ -1611,6 +1823,20 @@ mod tests {
             h.write_f32s(&[self.pos, self.heading]);
             h.write_u32(self.jumps);
             h.write_u64(self.rng.clone().next_u64());
+        }
+        fn save_snapshot(&self, s: &mut Snapshot) -> bool {
+            if self.snapshots {
+                s.save(&(self.pos, self.heading, self.jumps));
+                s.save(&self.rng);
+            }
+            self.snapshots
+        }
+        fn load_snapshot(&mut self, s: &Snapshot) {
+            let mut v = (0.0, 0.0, 0);
+            s.load(&mut v);
+            (self.pos, self.heading, self.jumps) = v;
+            s.load(&mut self.rng);
+            self.loads += 1;
         }
         fn render(&mut self, _ctx: &mut RenderCtx<'_>) {}
     }
@@ -2041,5 +2267,133 @@ mod tests {
         drive(&mut runner, 1, dt, &mut input);
         assert!(runner.replay_progress().is_none());
         assert!(!runner.last_replay().expect("a report").finished);
+    }
+
+    /// D113: seeking restores the nearest snapshot at or before the tick,
+    /// runs the ticks between, and replays on from there: every tick's
+    /// hash matches the first run's, and the new recording repeats it.
+    /// Without snapshots it starts from tick 0, with the same result.
+    #[test]
+    fn seeking_replays_from_the_nearest_snapshot() {
+        for snapshots in [true, false] {
+            let mut game = Walker::new();
+            game.snapshots = snapshots;
+            let mut c = config();
+            c.seed = Some(3);
+            c.snapshot_every = 30;
+            c.snapshots = 4;
+            let mut runner = Runner::new(&c, &mut game);
+            random_frames(&mut runner, 1_000, 5);
+            let first = runner.recording().clone();
+            let end = first.ticks();
+            assert!(end > 300, "{end} ticks");
+            let kept: Vec<u64> = runner.snapshot_ticks().collect();
+            let last = end / 30 * 30;
+            if snapshots {
+                assert_eq!(kept, [last - 90, last - 60, last - 30, last]);
+            } else {
+                assert!(kept.is_empty());
+            }
+
+            // Between two snapshots: from the earlier one.
+            let to = last - 45;
+            let from = runner.seek(to);
+            assert_eq!(from, if snapshots { last - 60 } else { 0 });
+            assert_eq!(runner.sim_tick(), to);
+            assert_eq!(runner.recording().ticks(), to);
+            assert!(
+                runner
+                    .recording()
+                    .hashes()
+                    .eq(first.hashes().take(to as usize))
+            );
+            assert_eq!(runner.replay_progress(), Some((to, end)));
+            let later: Vec<u64> = runner.snapshot_ticks().collect();
+            if snapshots {
+                assert_eq!(later, [last - 90, last - 60], "the rest were after");
+            }
+            // Forward, within the replay.
+            assert_eq!(runner.seek(to + 20), if snapshots { last - 60 } else { 0 });
+            assert_eq!(runner.sim_tick(), to + 20);
+            // Older than the oldest kept: from tick 0.
+            assert_eq!(runner.seek(10), 0);
+            assert_eq!(runner.sim_tick(), 10);
+            // Plays to the end, every tick checked; the player takes over.
+            random_frames(&mut runner, 3_000, 77);
+            let report = runner.last_replay().expect("a report");
+            assert_eq!((report.diverged, report.finished), (None, true));
+            assert!(
+                runner
+                    .recording()
+                    .hashes()
+                    .take(end as usize)
+                    .eq(first.hashes())
+            );
+            assert!(runner.recording().ticks() > end);
+            drop(runner);
+            assert_eq!(game.loads, if snapshots { 2 } else { 0 });
+        }
+    }
+
+    /// F7 goes back 5 seconds and replays; a snapshot loaded that forgets
+    /// part of the state shows as a divergence.
+    #[test]
+    fn f7_rewinds_and_bad_snapshots_diverge() {
+        let mut game = Walker::new();
+        game.snapshots = true;
+        let mut c = config();
+        c.snapshot_every = 60;
+        let mut runner = Runner::new(&c, &mut game);
+        random_frames(&mut runner, 1_200, 8);
+        let now = runner.sim_tick();
+        let mut input = InputState::default();
+        input.key_event(Key::F7, true);
+        // A frame too short to run a tick.
+        drive(&mut runner, 1, Duration::from_micros(10), &mut input);
+        assert_eq!(runner.sim_tick(), now - 300);
+        assert!(runner.overlay().status().starts_with("REPLAY tick "));
+        input.key_event(Key::F7, false);
+        random_frames(&mut runner, 1_000, 9);
+        let report = runner.last_replay().expect("a report");
+        assert_eq!((report.diverged, report.finished), (None, true));
+        drop(runner);
+
+        // A game that forgets its random sequence in snapshots.
+        struct Forgetful(Walker);
+        impl Game for Forgetful {
+            fn setup_gpu(&mut self, _: &Gpu, _: Formats) {}
+            fn reset(&mut self, seed: u64) {
+                self.0.reset(seed);
+            }
+            fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+                self.0.update(ctx);
+            }
+            fn hash_state(&self, h: &mut StateHasher) {
+                self.0.hash_state(h);
+            }
+            fn save_snapshot(&self, s: &mut Snapshot) -> bool {
+                s.save(&(self.0.pos, self.0.heading, self.0.jumps));
+                true
+            }
+            fn load_snapshot(&mut self, s: &Snapshot) {
+                let mut v = (0.0, 0.0, 0);
+                s.load(&mut v);
+                (self.0.pos, self.0.heading, self.0.jumps) = v;
+            }
+            fn render(&mut self, _: &mut RenderCtx<'_>) {}
+        }
+        let mut game = Forgetful(Walker::new());
+        let mut runner = Runner::new(&c, &mut game);
+        random_frames(&mut runner, 1_200, 8);
+        let to = runner.sim_tick() - 100;
+        let from = runner.seek(to);
+        assert!(from > 0);
+        random_frames(&mut runner, 1_000, 9);
+        let report = runner.last_replay().expect("a report");
+        assert_eq!(
+            report.diverged,
+            Some(from),
+            "the first tick after the snapshot"
+        );
     }
 }

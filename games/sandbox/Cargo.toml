@@ -8,6 +8,10 @@ publish.workspace = true
 [dependencies]
 kiln.workspace = true
 
+[dev-dependencies]
+# `tests/world.rs` writes a baked scene by hand (no baker needed).
+kiln-format.workspace = true
+
 [features]
 # `cargo run -p sandbox --release --features backtraces` also prints which
 # call stacks allocated during the frame loop.

@@ -149,6 +149,7 @@ fn run(gpu: &Gpu, dir: &Path, names: &[(Name, AssetKind)], budget: u64, paced: b
             AssetKind::Material => drop(assets.load_material(n)),
             AssetKind::Model => drop(assets.load_model(n)),
             AssetKind::Data => drop(assets.load_data(n)),
+            AssetKind::Scene => drop(assets.load_scene(n)),
         }
     }
     let (mut update, mut frame, mut submit) = (Vec::new(), Vec::new(), Vec::new());
