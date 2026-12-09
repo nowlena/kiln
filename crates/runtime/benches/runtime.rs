@@ -8,8 +8,8 @@
 
 use kiln_input::{Action, Axis, InputState, Key};
 use kiln_platform::{Frame, FrameHandler, WindowState};
-use kiln_render::{Gpu, TargetFormat};
-use kiln_runtime::{Config, FixedClock, Game, RenderCtx, Runner, UpdateCtx};
+use kiln_render::Gpu;
+use kiln_runtime::{Config, FixedClock, Formats, Game, RenderCtx, Runner, UpdateCtx};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ fn bench(name: &str, ops: usize, mut f: impl FnMut()) {
 struct Idle(u64);
 
 impl Game for Idle {
-    fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+    fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
     fn reset(&mut self, _seed: u64) {
         self.0 = 0;
     }

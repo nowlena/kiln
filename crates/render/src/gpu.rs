@@ -76,6 +76,8 @@ pub struct Gpu {
     pub(crate) frames: AtomicU64,
     /// The device has `TIMESTAMP_QUERY` (D41).
     pub(crate) timestamps: bool,
+    /// The device has `INDIRECT_FIRST_INSTANCE` (D74, D85).
+    pub(crate) first_instance: bool,
     /// Set by wgpu's device-lost callback, from whatever thread noticed.
     lost: Arc<AtomicBool>,
     info: GpuInfo,
@@ -158,9 +160,14 @@ impl Gpu {
     }
 
     fn open(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Gpu, RenderError> {
-        // GPU timing where the GPU supports it (D41); everything else is
-        // core WebGPU.
-        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        // GPU timing where the GPU supports it (D41), and indirect draws
+        // that start at any instance (D74), unless a test asked to go
+        // without (D85); everything else is core WebGPU.
+        let mut wanted = wgpu::Features::TIMESTAMP_QUERY;
+        if std::env::var_os("KILN_NO_FIRST_INSTANCE").is_none_or(|v| v == "0") {
+            wanted |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        }
+        let features = adapter.features() & wanted;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kiln"),
             required_features: features,
@@ -185,7 +192,8 @@ impl Gpu {
             queue,
             belts,
             frames: AtomicU64::new(0),
-            timestamps: !features.is_empty(),
+            timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            first_instance: features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             lost,
             info,
         })

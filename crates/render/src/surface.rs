@@ -124,7 +124,7 @@ impl Surface {
     /// window offers it, so linear colours are encoded for the screen).
     #[must_use]
     pub fn format(&self) -> TargetFormat {
-        TargetFormat(self.view_format)
+        TargetFormat::color_only(self.view_format)
     }
 
     /// Width and height in pixels.
@@ -242,7 +242,9 @@ impl Surface {
     pub fn target(&self) -> Option<Target<'_>> {
         self.current.as_ref().map(|(_, view)| Target {
             view,
-            format: TargetFormat(self.view_format),
+            resolve: None,
+            depth: None,
+            format: TargetFormat::color_only(self.view_format),
             width: self.config.width,
             height: self.config.height,
         })

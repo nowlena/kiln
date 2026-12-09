@@ -98,7 +98,9 @@ impl<'a> FrameEncoder<'a> {
     }
 
     /// Starts a render pass into `target`, first clearing it to `clear` (or
-    /// keeping what is there, with `None`). Renderers draw into the pass;
+    /// keeping what is there, with `None`). A target with a depth buffer
+    /// has it cleared too; one with MSAA is resolved when the pass ends,
+    /// so it takes one pass a frame, with a `clear`. Renderers draw into the pass;
     /// dropping it ends it. `name` labels it in GPU debuggers and on the
     /// trace's GPU track.
     ///
@@ -136,13 +138,31 @@ impl<'a> FrameEncoder<'a> {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target.view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: target.resolve,
                     ops: wgpu::Operations {
                         load,
-                        store: wgpu::StoreOp::Store,
+                        // With MSAA only the resolved picture is kept: the
+                        // samples themselves are 4x the memory to write
+                        // back for nothing (D78).
+                        store: if target.resolve.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 })],
-                depth_stencil_attachment: None,
+                // Reversed depth (D5): cleared to 0, the far end. Nothing
+                // reads it after the pass, so it isn't kept.
+                depth_stencil_attachment: target.depth.map(|view| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
                 timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -161,6 +181,38 @@ impl<'a> FrameEncoder<'a> {
             height: target.height,
             format: target.format,
         }
+    }
+
+    /// The GPU, the encoder uploads are recorded into (it runs before every
+    /// pass) and the frame's staging belt: for a renderer's work before
+    /// its pass opens (D81).
+    pub(crate) fn uploads(&mut self) -> (&'a Gpu, &mut wgpu::CommandEncoder, &mut StagingBelt) {
+        (self.gpu, &mut self.upload, &mut self.belt)
+    }
+
+    /// The encoder the passes are recorded into, for copies that must run
+    /// between them.
+    pub(crate) fn main(&mut self) -> &mut wgpu::CommandEncoder {
+        &mut self.main
+    }
+
+    /// Starts a compute pass, timed on the GPU like a render pass (D81).
+    /// It runs after the passes started before it and before those started
+    /// after.
+    pub(crate) fn compute_pass(&mut self, name: &'static str) -> wgpu::ComputePass<'_> {
+        let timestamp_writes = self
+            .timer
+            .as_deref_mut()
+            .and_then(|t| t.pass_writes(name))
+            .map(|w| wgpu::ComputePassTimestampWrites {
+                query_set: w.query_set,
+                beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                end_of_pass_write_index: w.end_of_pass_write_index,
+            });
+        self.main.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(name),
+            timestamp_writes,
+        })
     }
 
     /// Hands the frame's work to the GPU. Doesn't wait for it to run.
@@ -266,11 +318,12 @@ impl Pass<'_> {
             .expect("a pass is only emptied when dropped")
     }
 
-    /// Panics unless a pipeline built for `format` can draw here.
+    /// Panics unless a pipeline built for `format` can draw here: the
+    /// colour format, depth buffer and sample count must all match.
     pub(crate) fn check_format(&self, format: TargetFormat, renderer: &str) {
         assert_eq!(
             self.format, format,
-            "this {renderer} was made for another target format"
+            "this {renderer} was made for another kind of target (the scene and the screen need a renderer each)"
         );
     }
 }

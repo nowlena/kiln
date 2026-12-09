@@ -9,7 +9,7 @@ use kiln_alloc::{Scope, ScopedStats};
 use kiln_math::{Color, Mat4, Vec2, Vec3};
 use kiln_render::{
     Canvas, CanvasRenderer, DrawCounts, FrameEncoder, GLYPH_ADVANCE, GLYPH_HEIGHT, Gpu,
-    GpuFrameTime, LINE_HEIGHT, LineRenderer, Target, TargetFormat,
+    GpuFrameTime, LINE_HEIGHT, LineRenderer, Pass, Target, TargetFormat,
 };
 use kiln_trace::{CounterView, FrameStats, ZoneView, zone};
 use std::fmt::Write as _;
@@ -131,7 +131,11 @@ enum Budget {
 /// The GPU side, rebuilt after a lost GPU.
 struct Renderers {
     canvas: CanvasRenderer,
+    /// For shapes drawn onto the screen image, in a frame with no scene
+    /// pass.
     lines: LineRenderer,
+    /// For shapes drawn into the scene pass, depth-tested (D82).
+    scene_lines: Option<LineRenderer>,
 }
 
 /// The in-game overlay (D52) and the debug-draw shapes' renderer (D53).
@@ -193,6 +197,8 @@ pub struct Overlay {
     label: String,
     /// The target size and text scale the panel was laid out for.
     panel_layout: (u32, u32, u32),
+    /// This frame's debug lines were drawn into the scene pass already.
+    shapes_in_scene: bool,
 }
 
 impl std::fmt::Debug for Overlay {
@@ -251,15 +257,19 @@ impl Overlay {
             text: String::with_capacity(4096),
             label: String::with_capacity(256),
             panel_layout: (0, 0, 0),
+            shapes_in_scene: false,
         }
     }
 
     /// Makes the overlay's GPU objects. Called again after a lost GPU, like
-    /// a game's `setup_gpu` (D46).
-    pub fn setup_gpu(&mut self, gpu: &Gpu, format: TargetFormat) {
+    /// a game's `setup_gpu` (D46). `screen` is the format
+    /// [`draw`](Overlay::draw)'s target has; `scene`, if there is one, the
+    /// format of the pass [`draw_shapes`](Overlay::draw_shapes) is given.
+    pub fn setup_gpu(&mut self, gpu: &Gpu, screen: TargetFormat, scene: Option<TargetFormat>) {
         self.renderers = Some(Renderers {
-            canvas: CanvasRenderer::new(gpu, format, CANVAS_CAPACITY),
-            lines: LineRenderer::new(gpu, format, 2 * LINE_CAPACITY),
+            canvas: CanvasRenderer::new(gpu, screen, CANVAS_CAPACITY),
+            lines: LineRenderer::new(gpu, screen, 2 * LINE_CAPACITY),
+            scene_lines: scene.map(|f| LineRenderer::new(gpu, f, 2 * LINE_CAPACITY)),
         });
         // A new GPU numbers its frames from 0 again: forget the old ones.
         for s in &mut self.samples {
@@ -499,6 +509,24 @@ impl Overlay {
         }
     }
 
+    /// Draws the debug shapes' lines into the game's scene pass, where the
+    /// depth buffer hides the parts behind solid things (D53, D82). The
+    /// runtime calls it as the scene pass ends. [`draw`](Overlay::draw)
+    /// then leaves the lines out and adds only their text labels; in a
+    /// frame where this wasn't called, it draws the lines too, on top of
+    /// everything.
+    pub fn draw_shapes(&mut self, pass: &mut Pass<'_>, view_proj: &Mat4) {
+        let Some(lines) = self.renderers.as_mut().and_then(|r| r.scene_lines.as_mut()) else {
+            return;
+        };
+        zone!("debug shapes");
+        draw::with_main(|tick, frame| {
+            lines.draw(pass, &tick.lines, view_proj);
+            lines.draw(pass, &frame.lines, view_proj);
+        });
+        self.shapes_in_scene = true;
+    }
+
     /// Draws the debug shapes and (if shown) the panels into `target`, in a
     /// pass of its own after the game's (D51). Opens no pass when there is
     /// nothing to draw. `scale_factor` is the window's DPI scale.
@@ -562,7 +590,9 @@ impl Overlay {
         {
             let mut pass = encoder.pass(target, None, "debug overlay");
             draw::with_main(|tick, frame| {
-                if let Some(vp) = &view_proj {
+                if let Some(vp) = &view_proj
+                    && !self.shapes_in_scene
+                {
                     r.lines.draw(&mut pass, &tick.lines, vp);
                     r.lines.draw(&mut pass, &frame.lines, vp);
                 }
@@ -582,6 +612,7 @@ impl Overlay {
     pub fn end_frame(&mut self) {
         draw::end_frame();
         self.camera = None;
+        self.shapes_in_scene = false;
     }
 
     /// Takes in a finished export, and ages its message.

@@ -121,7 +121,7 @@ fn main() {
     let target = Offscreen::new(&gpu, 1920, 1080);
     let mut timer = GpuTimer::new(&gpu);
     let mut overlay = Overlay::new(true, "F1 hide  F2 freeze  F12 export trace");
-    overlay.setup_gpu(&gpu, target.format());
+    overlay.setup_gpu(&gpu, target.format(), None);
     let view = Mat4::look_at_rh(Vec3::new(0.0, 3.0, 12.0), Vec3::ZERO, Vec3::Y);
     let proj = Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1);
     let refresh = Some(Duration::from_micros(6_944));

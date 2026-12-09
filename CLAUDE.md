@@ -58,9 +58,12 @@ cargo test --workspace                          # everything
 cargo test --workspace --all-features           # + the backtraces test
 cargo clippy --workspace --all-targets          # also run with --all-features
 cargo bench -p kiln-math
+cargo bench -p kiln-core                         # handles and the pool
 cargo bench -p kiln-trace --features enabled
 cargo bench -p kiln-alloc                       # --features backtraces for capture cost
 cargo bench -p kiln-render                      # draws + Phase 5 loads (CPU, GPU, allocs); needs a GPU
+cargo bench -p kiln-render --bench meshes       # Phase 10: 100,000 cubes (D88); run it on Windows
+RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=<scratch>/v3 cargo bench -p kiln-math   # a player's CPU (D80)
 cargo bench -p kiln-input                       # action bindings, input state
 cargo bench -p kiln-runtime                     # the loop's own cost per frame
 cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a GPU), number writer, debug draw
@@ -82,11 +85,13 @@ Every game (`Config::with_env`) reads `KILN_FRAMES=n` (close after n
 frames; at 144 Hz, 900 frames is only 6 s), `KILN_UNCAPPED=1` (no vsync)
 `KILN_MAX_FPS=n`, `KILN_OVERLAY=0|1` (overlay hidden or shown at
 start), `KILN_SEED=n` (the seed `Game::reset` gets), `KILN_WORKERS=n`
-(job workers; 0 runs every job on the main thread) and
+(job workers; 0 runs every job on the main thread), `KILN_MSAA=0`
+(the scene without MSAA 4×) and
 `KILN_REPLAY=path` (play a `.replay` file from the start; on Windows give
 a Windows path: `$(wslpath -w file)`); the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
 the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
-watcher; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
+watcher; `KILN_NO_FIRST_INSTANCE=1` makes `Gpu` skip
+`INDIRECT_FIRST_INSTANCE`, so meshes draw batch by batch (D85); wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
 variable holding several `A=1 B=2` with `env ${=v}`, not `env $v`.
 **Running the sandbox opens a window on the user's desktop:** always set
 `KILN_FRAMES` when running it yourself, and don't run it repeatedly
@@ -121,7 +126,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D80)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D89)
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
 - Each crate's `src/lib.rs` doc comment describes that crate.
@@ -137,7 +142,10 @@ D44–D48, build D49–D50), **Phase 7 `kiln-debug`: the overlay, debug draw,
 F12 export** (research D51–D54, build D55–D56), **Phase 8 determinism:
 record, replay, pause, step** (research D57–D63, build D64–D65),
 **Phase 9 `kiln-jobs` and the frame arena** (research D66–D71, build
-D72–D73). ROADMAP.md is the source of truth.
+D72–D73), **Phase 10 meshes: `kiln-core`, scene targets, GPU-driven
+instances** (research D74–D80, review D81–D85, build D86–D88, pre-commit
+review D89).
+ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -409,8 +417,8 @@ research push (96263c4) was running: ask the user for its result.
   checks indirect draws in release (≤6 µs; keep it, DX12's
   `first_instance` relies on it). `kiln-math` gains `Frustum`.
 - D75: **instance = 48 bytes**: position `f32×3`, tint `Color`, quat
-  `f32×4`, scale `f32×3`, four `Unorm8x4` effect values; plus a 4-byte
-  batch number record. Storage buffer. Uploads are bandwidth-bound
+  `f32×4`, scale `f32×3`, four `Unorm8x4` effect values; plus an 8-byte
+  mesh (slot, generation) record (4 bytes until D89). Storage buffer. Uploads are bandwidth-bound
   (~23 GB/s, threads barely help; ~2.9 µs per 1,000 × 64 B): **build in normal memory, copy ≥16 KB
   blocks; never write instance by instance into mapped memory** (10–30×
   slower). Later: upload per tick, interpolate on the GPU (Phase 12).
@@ -440,55 +448,62 @@ research push (96263c4) was running: ask the user for its result.
   (100,000 cubes 623 vs 332 µs); 8 draws of 12,500 match within 4%.
   The build's benchmark checks it. Vulkan stays the Windows default.
 
-**Next session: the Phase 10 build** (steps in ROADMAP; D74–D80;
-decisions from D81). A suggested order, each step tested before the next:
-1. `kiln-core` (layer 0): `Handle<T>`, `Pool<T>` (free list, retire on
-   generation wrap), unit + property tests (insert/remove/reuse never
-   lets a stale handle match).
-2. `kiln-math`: `Frustum` (5 planes from a reversed infinite
-   view-projection, sphere test). Then **D80's to-do first**: `cargo bench
-   -p kiln-math` under `native` and `x86-64-v3`, and find out why AVX-512
-   builds matrices 2.5–3× slower (`from_scale_rotation_translation`);
-   record the finding as a decision.
-3. Render targets (D78): HDR `Rgba16Float` + `Depth32Float` (cleared to
-   0, `Greater`) + MSAA 4× with `resolve_target`, a PBR Neutral tonemap
-   pass into the surface's `*Srgb` format, overlay after it. 3D lines and
-   debug draw move into the depth-tested HDR pass (they need sample count
-   and depth format to match). `Config` gains an MSAA switch.
-4. Meshes (D76): 24-byte vertex, shared vertex + `u16` index buffers
-   (`base_vertex`), a `u32` pool for big meshes; `add`/`replace`/`remove`
-   behind handles; built-in cube, sphere, plane in strip order.
-5. Instances (D74, D75): 48-byte GPU-resident records + 4-byte batch
-   number, uploaded only when changed (built in normal memory, copied in
-   ≥16 KB blocks through the belt); the cull compute pass (workgroups of
-   64, atomic counts into per-batch regions); one
-   `multi_draw_indexed_indirect` per pipeline; the no-
-   `INDIRECT_FIRST_INSTANCE` fallback. One Lambert + ambient material
-   that reads the tint and the four effect values.
-6. Counters (submitted, culled, draws, triangles) into the overlay; the
-   `kiln-render` bench (CPU, GPU, allocs; Vulkan and DX12, which also
-   answers D74's open DX12 single-draw question); CPU benches both ways.
-7. The sandbox demo: fly through 100,000 lit cubes at 60 fps, 0 kiln
-   allocations (`zero_alloc` must still pass).
+**Phase 10, as built** (D81–D89; details in DECISIONS):
+- **A game draws 3D like this:** in `setup_gpu(gpu, formats)` make a
+  `MeshRenderer::new(gpu, formats.scene)` and `add_mesh` its meshes (the
+  same order gives the same handles, also after a lost GPU, D83); keep an
+  `Instances` (plain memory, survives the GPU) in the game. In `render`:
+  change instances, `meshes.prepare(ctx.encoder(), &mut instances,
+  &view_proj)` **before** opening the pass (D81), then
+  `ctx.scene_pass(clear, name)` and `meshes.draw(&mut pass)`. HUD passes
+  (`ctx.pass`) come after; the runtime tonemaps in between (D82).
+- Renderers are built for a `TargetFormat` (colour, depth or not,
+  samples): **scene renderers get `formats.scene`, 2D ones
+  `formats.screen`**; a mismatch panics with a message saying so.
+- Instances: `add`/`set`/`remove` by handle, or `add_run` + `run_mut`
+  for bulk writes (from `ctx.jobs.map_into`). Changes are sent per
+  256-slot block: **add things that move together**, or 1% scattered
+  changes cost a full upload (220 µs against 55, D88). Scale 0 hides.
+- The GPU culls (`cull.wgsl`) and draws with one
+  `multi_draw_indexed_indirect` per index width; `MeshRenderer::stats()`
+  is the GPU's own count, a few frames late. `draw_batch_by_batch()` /
+  `KILN_NO_FIRST_INSTANCE=1` run the fallback (D85).
+- Debug shapes and `Lines3d` in the scene pass are depth-tested.
+- Each instance's GPU mesh entry is (slot, generation): an instance of
+  a removed mesh never draws as the slot's next mesh (D89). Region
+  sizes count all generations (an upper bound, never an overflow).
+- A run's instances can't be removed one by one (panics): `remove_run`,
+  or scale 0 to hide one. A clone of a store is a new store.
+- The scene targets are made on the first `scene_pass`: a 2D game holds
+  none.
+- **wgpu facts met in the build:** a `MAP_READ` buffer may only add
+  `COPY_DST`; device features (not adapter features) say what was
+  enabled; llvmpipe renders 100,000 instances slowly, so GPU tests use
+  small scenes and `zero_alloc` uses a 4,000-cube field
+  (`Sandbox::set_field`) and shows the crowd for 12 frames only.
+- `zero_alloc`'s wgpu budget is 260 a frame (measured 176–183; the
+  window: 195–252). More passes mean more wgpu allocations.
+- Measured (D88, RTX, 1080p, MSAA 4×): 100,000 cubes all in view 0.54 ms
+  GPU / 52 µs CPU; cull 1.4 µs (Vulkan), 5.4 µs (DX12); all instances
+  changed +165 µs; DX12 = Vulkan on the GPU (D74's question closed);
+  the sandbox uncapped 2,920 fps.
+- D86: AVX-512's slow matrix loop is scatter stores when filling an
+  array of `Mat4`; also slows in-place edits of instance arrays (128 vs
+  58 µs). `native` stays; measure both ways (the meshes bench under
+  `x86-64-v3` on Windows needs `.toolchains` linked into the scratch
+  target's parent folder).
+- The sandbox: 100,000 lit cubes; **C** (read in `render`, not an
+  action, so replays don't change) shows the crowd as instances. The
+  simulation is untouched: `flight.replay` still matches.
+- The overlay's panel overlaps the sandbox's help panel in a window
+  narrower than ~1300 px (seen at 1280; it did before Phase 10 too).
+- Not yet checked by hand at the machine: flying the field in the
+  window, C, resizing, `KILN_MSAA=0`. CI for 96263c4 / c40e292 and for
+  the Phase 10 push: ask the user.
 
-Notes for the build:
-- **The research scratch programs are gone** with the old scratchpad.
-  Their setup is in D74–D78: offscreen 1920 × 1080, timestamp queries per
-  pass, p50 of 120 frames after 20 warm-up, waiting for the GPU each
-  frame; 100,000 cubes in a 400 × 40 × 400 m box, cameras *forward*
-  (eye (0, 2, 0), looking (0.3, −0.1, −1)), *overview* and *sky*. The
-  GPU's visible count must equal the CPU `Frustum`'s exactly: make that
-  a GPU test.
-- wgpu 31 API: `get_mapped_range()` returns a `Result`; mapped writes go
-  through `WriteOnly` (`slice`, `split_at`, `copy_from_slice`); indirect
-  validation is `WGPU_VALIDATION_INDIRECT_CALL` (on in release).
-- **Don't change the sandbox's simulation** (its crowd and flight) unless
-  you mean to: that means re-recording `tests/data/flight.replay` on
-  Windows. Rendering the crowd as instances changes no simulation state.
-- The GPU timing and anything readback-related must also run on the RTX
-  (`cargo wtest`); llvmpipe hides timing bugs.
-- Record the edit-to-run times (D28) and write "as built" and
-  "measurements" decisions at the end, as Phases 8 and 9 did.
+**Next: Phase 11 research** (assets: `kiln-bake`, the baked format,
+loading, hot reload; ROADMAP). Phase 10 left for it: `Name` (const
+XXH3-64, D79), meshoptimizer in the baker (D76), textures and materials.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

@@ -14,8 +14,9 @@ the GPU, Phase 5 added 2D drawing, text, 3D lines and live shader
 reloading, and Phase 6 the game loop: fixed ticks, keyboard and mouse,
 and recovery from a lost GPU; Phase 7 the in-game overlay and debug
 drawing; Phase 8 recording, replays checked tick by tick, pause and
-step; Phase 9 the job pool and the frame arena. The phases after it
-build the renderer and the tools on top.
+step; Phase 9 the job pool and the frame arena; Phase 10 lit 3D meshes,
+culled and drawn by the GPU. The phases after it build the assets, the
+world and the tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
@@ -112,8 +113,8 @@ edit-to-run time checked against its budget (D28).
 | 6 | `kiln-input` + `kiln-runtime` | The game loop, keyboard and mouse, a fly-through camera. **Done** |
 | 7 | `kiln-debug` | The in-game overlay, debug drawing, F12 trace export. **Done** |
 | 8 | Determinism | Record, replay, single-step, identical on every OS. **Done** |
-| 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing |
-| 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances |
+| 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing. **Done** |
+| 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances culled and drawn by the GPU. **Done** |
 | 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded |
 | 12 | `kiln-world` | Entities, scenes, save and load |
 | 13 | `kiln-physics` | Collision, ray casts, a character controller |
@@ -628,79 +629,70 @@ are written for `ctx.jobs` from the start.
 
 ---
 
-## Phase 10: 3D meshes: the core scene renderer
+## Phase 10: 3D meshes: the core scene renderer (done)
+
+Solid, lit 3D: 100,000 objects in half a millisecond of GPU time.
+Research and evidence: `docs/DECISIONS.md`, D74–D80 (research), D81–D85
+(the review before the build) and D86–D88 (the build and its
+measurements).
 
 **Engine ideas:**
-- **Mesh, material, instance.** A mesh is geometry on the GPU. A material
-  is a shader plus its settings. An instance is "this mesh, this material,
-  this transform". A frame is a list of instances.
+- **Mesh and instance.** A mesh is geometry on the GPU. An instance is
+  "this mesh, here, turned this way, this big, this colour". A frame is
+  a list of instances. (Materials, a shader plus its settings, come in
+  Phase 16; there is one built-in for now.)
 - **Handles with generations.** A handle is an index plus a version
-  number, so a handle to something since unloaded is detected instead of
-  silently pointing at whatever took its place.
-- **GPU-driven drawing.** Per-instance data lives in one big GPU buffer;
-  draws are grouped by mesh and material and issued as instanced or
-  indirect draws (D21's rule).
-- **Linear colour.** Lighting maths runs on linear `f32` colour in an HDR
-  target, and is converted for the screen once, at the end (D14).
+  number, so a handle to something since removed is detected instead of
+  silently pointing at whatever took its place. Like a database row id
+  that is never reused.
+- **GPU-driven drawing.** Instances live in one big GPU buffer and are
+  sent only when they change. The GPU itself decides which are in view
+  (a compute shader) and draws them, all from one draw call. The CPU's
+  work per frame doesn't grow with the number of objects.
+- **Linear colour.** Lighting maths runs on linear `f32` colour in an
+  HDR target, and is converted for the screen once, at the end (D14).
 
-**Research first:**
-- Handle layout (index bits against generation bits) and the store behind
-  it. A small `kiln-core` crate for handles and interned names, since
-  assets, the renderer and the world all need them.
-- Vertex layout and compression (for example normals in 4 bytes); 16-bit
-  against 32-bit indices.
-- Instance data: a 3×4 transform (48 bytes) against a `Mat4` (64).
-  `Affine3` and `Mat3` in `kiln-math`.
-- CPU frustum culling on the job system against GPU culling in a compute
-  shader, at 10,000 and 100,000 instances.
-- Sorting: front to back for opaque, by pipeline and material to cut state
-  changes. Sort keys as integers.
-- Anti-aliasing to start with (MSAA 4× is the simple baseline).
-- **Benchmark with `x86-64-v3` as well as `native`** from here on: that is
-  the CPU a player has (D2).
-- **Per-instance shader values** (a tint, a 0–1 "decay" amount and the
-  like) carried in the instance data, so one material shows a monster at
-  every stage of an effect (the target game's poison and decay looks).
-- **Meshes built at run time** as well as loaded: the tower defense
-  (the second game) generates its terrain from a seed (2026-12-09). Uploading and replacing
-  a mesh while the game runs must be as easy as a built-in one.
+**Built:**
+- **`kiln-core`** (new): `Handle<T>` (8 bytes) and `Pool<T>` (D79).
+- **`kiln-math`**: `Frustum` (the camera's view as 5 planes).
+- **Scene targets** (D78, D82): `Rgba16Float` + reversed `Depth32Float`
+  + MSAA 4× (`Config::msaa`, `KILN_MSAA=0`), owned by the runtime. The
+  game draws 3D in `ctx.scene_pass(..)`; a tonemap pass (PBR Neutral)
+  brings it to the screen, then HUD passes and the overlay. Debug shapes
+  and 3D lines are depth-tested: hidden behind meshes.
+- **Meshes** (D76): `MeshData` with a 24-byte vertex; built-in cube,
+  sphere and plane; `add_mesh` / `replace_mesh` / `remove_mesh` at any
+  time (the tower defense's generated terrain), 16-bit indices with a
+  32-bit pool for big meshes.
+- **Instances** (D75, D83, D84): `Instances`, the game's own store of
+  48-byte records behind handles: position, rotation, scale, tint and
+  four effect values (`Effects { decay, glow, flash }`). One by one, or
+  whole runs written from the job pool. It survives a lost GPU.
+- **`MeshRenderer`** (D74, D81, D85): `prepare` (send what changed, cull
+  on the GPU), then `draw` (one multi-draw-indirect); a per-batch
+  fallback for GPUs without `INDIRECT_FIRST_INSTANCE`. One Lambert +
+  ambient material. Counters: instances, batches, visible, triangles,
+  upload KB.
+- **Sandbox:** fly through 100,000 lit cubes; **C** shows the crowd as
+  100,000 lit balls, re-sent every frame, tinted by slow, poison and
+  drain.
 
-**Steps:**
-1. Depth buffer (`Depth32Float`, reversed, D5), an HDR colour target, and a
-   tonemap pass to the screen.
-2. Mesh and material stores behind generational handles.
-3. The instance list, culling, sorting and batched submission.
-4. One simple lit material: a directional light with a Lambert term and
-   ambient, so shapes read as solid.
-5. Built-in meshes (cube, sphere, plane) so no asset files are needed yet.
-6. Counters: instances submitted, culled, draw calls, triangles.
+**Measured (D88; RTX 5070 Ti, 1920 × 1080, MSAA 4×):**
+- 100,000 cubes all in view: **0.54 ms of GPU**, 52 µs of CPU; from
+  inside the field (23,000 in view) 0.21 ms; looking away 0.10 ms. The
+  cull is 1.4 µs (Vulkan) or 5.4 µs (DX12).
+- Changing all 100,000 every frame adds ~165 µs (4.8 MB sent);
+  changing nothing sends nothing.
+- DX12 matches Vulkan on the GPU (D74's open question, closed).
+- The sandbox's window, uncapped: **2,920 frames a second**, kiln 0
+  allocations per frame; edit-to-run 0.38–0.63 s (budgets 2 s and 5 s).
+- D80's slow matrix loop under AVX-512 was scatter stores (D86); the
+  renderer doesn't run that loop. `native` stays.
 
-**Measure it:** 100,000 cubes: CPU time for cull + sort + encode, GPU
-time, draw calls. Compare culling on and off while looking away.
-
-**Done when:** you can fly through 100,000 lit cubes at 60 fps with 0 kiln
-allocations per frame.
-
-**Research done** (D74–D80): GPU-driven drawing. Instances live on the
-GPU and are uploaded only when they change. A compute pass culls all
-100,000 in 2–5 µs (the best CPU version: 7–9 µs on 8 cores, plus
-re-uploading the visible list every frame). One multi-draw-indirect per
-pipeline (no feature flag since wgpu 27). The instance is 48 bytes
-(position, quaternion, scale, tint, four 0–1 effect values); layout made
-no GPU difference, but uploads cost ~2.9 µs per 1,000 × 64 B at any
-thread count, so bytes count. Never build in mapped memory (10–30×
-slower). The vertex is 24 bytes (octahedral normal); `u16` indices in
-shared mesh buffers (29% faster in one view); triangle order matters
-(+53–77% when shuffled: meshoptimizer in the baker). Opaque work is
-binned, not sorted (front to back gains 4–13%; a depth pre-pass loses).
-`Rgba16Float` + `Depth32Float` reversed + MSAA 4× (+16–32%) + a PBR
-Neutral tonemap into the sRGB screen (10–16 µs). Handles are 8 bytes
-(index + generation) in a new `kiln-core`; a slot whose generation would
-wrap is retired. AVX-512 (`native`) built matrices
-2.5–3× slower than `x86-64-v3`: CPU benchmarks run both ways from now
-on, and the build looks into kiln-math's constructors. One big
-instanced draw was ~2× slower on DX12 than Vulkan (8 smaller ones
-matched): checked again in the build. Build next.
+**For later:** materials and textures (Phases 11, 16); instances
+uploaded per tick and interpolated on the GPU (Phase 12, D75);
+transparent sorting (Phase 16, D77); meshoptimizer in the baker
+(Phase 11, D76).
 
 ---
 

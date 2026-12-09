@@ -331,7 +331,7 @@ fn pipeline(
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: format.0,
+                    format: format.color,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -340,8 +340,8 @@ fn pipeline(
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            depth_stencil: format.depth_state(crate::DepthUse::Test),
+            multisample: format.multisample(),
             multiview_mask: None,
             cache: None,
         })

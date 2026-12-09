@@ -1,0 +1,23 @@
+[package]
+name = "kiln-core"
+description = "Handles (an index plus a generation) and the slot pool behind them: how kiln refers to meshes, instances and, later, assets and entities."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+
+[dev-dependencies]
+# The property tests and the benchmark draw random operations from kiln's Rng.
+kiln-math.workspace = true
+
+# `cargo bench -p kiln-core`: a lookup, and insert/remove churn (D79).
+[[bench]]
+name = "core"
+harness = false
+
+[lints]
+workspace = true

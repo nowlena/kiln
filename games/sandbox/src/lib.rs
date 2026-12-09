@@ -1,9 +1,12 @@
 //! The sandbox game, as a library so that `tests/zero_alloc.rs` runs
 //! exactly what `main.rs` runs.
 //!
-//! A [`Game`] that the engine runs. You fly through a 10×10 grid of
-//! spinning wireframe cubes:
+//! A [`Game`] that the engine runs. You fly through a field of **100,000
+//! lit cubes** (Phase 10: meshes, culled on the GPU and drawn with one
+//! indirect draw, D74), round a 10×10 grid of spinning wireframe cubes:
 //! - WASD to move, Q/E (or Ctrl/Space) down/up, Shift to go faster;
+//! - C shows the crowd: 100,000 monsters as lit balls, every one re-sent
+//!   to the GPU each frame (D84), tinted by their effects (D75);
 //! - click to capture the mouse and look around; Escape frees it, and
 //!   Escape again quits; the arrow keys turn too;
 //! - T shows Phase 4's swarm of 2D triangles (`=`/`-`: twice as many, half);
@@ -42,13 +45,13 @@ use kiln::alloc::{Scope, ScopedStats};
 use kiln::debug;
 use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
 use kiln::jobs::JobName;
-use kiln::math::{Color, LinearRgba, Mat4, Rng, Vec2, Vec3, Vec4, hash64, sin_cos};
+use kiln::math::{Color, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3, Vec4, hash64, sin_cos};
 use kiln::render::{
-    Camera, Canvas, CanvasRenderer, Gpu, LineRenderer, Lines3d, TargetFormat, Triangle,
-    TriangleRenderer,
+    Camera, Canvas, CanvasRenderer, Effects, Gpu, Instance, InstanceRun, Instances, LineRenderer,
+    Lines3d, MeshData, MeshHandle, MeshRenderer, Triangle, TriangleRenderer,
 };
 use kiln::trace::{counter, zone};
-use kiln::{Config, Game, Jobs, RenderCtx, StateHasher, UpdateCtx};
+use kiln::{Config, Formats, Game, Jobs, RenderCtx, StateHasher, UpdateCtx};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
@@ -80,8 +83,115 @@ static EFFECTS: JobName = JobName::new("crowd (effects)");
 static DIGEST: JobName = JobName::new("crowd (hash + health)");
 static SUM: JobName = JobName::new("physics (sum)");
 static SORT: JobName = JobName::new("ai (sort chunks)");
+static CROWD_INSTANCES: JobName = JobName::new("crowd (instances)");
 static TRANSFORM: JobName = JobName::new("transform points");
 static VISIBLE: JobName = JobName::new("count visible");
+
+/// Cubes in the field (D74's scene: 100,000 in a 400 × 40 × 400 m box).
+pub const FIELD: usize = 100_000;
+/// Half the field's width and depth, and its height, in metres.
+const FIELD_HALF: f32 = 200.0;
+const FIELD_HEIGHT: f32 = 40.0;
+/// Half the side of the square kept clear in the middle, for the grid and
+/// the crowd.
+const CLEARING: f32 = 66.0;
+/// A tick's length, to draw the crowd between ticks.
+const TICK: f32 = 1.0 / 60.0;
+
+/// What the mesh renderer draws: plain memory, so it outlives a lost GPU
+/// (D83). Made at the first GPU setup, when the meshes get their handles.
+struct Scene {
+    instances: Instances,
+    /// The crowd's instances: one run, rewritten whole (D84).
+    crowd: InstanceRun,
+    /// Cube, ball, plane: the same handles at every setup.
+    meshes: [MeshHandle; 3],
+    /// Whether the crowd's instances are hidden on the GPU right now.
+    crowd_hidden: bool,
+}
+
+impl Scene {
+    /// The ground, `field` cubes scattered round the clearing, and room
+    /// for the crowd.
+    fn new(meshes: [MeshHandle; 3], field: usize) -> Scene {
+        let [cube, ball, plane] = meshes;
+        let mut instances = Instances::with_capacity(field + MONSTERS + 1);
+        instances.add(
+            plane,
+            Instance::new(Vec3::new(0.0, -0.05, 0.0))
+                .with_scale(Vec3::new(2.0 * FIELD_HALF, 1.0, 2.0 * FIELD_HALF))
+                .with_tint(Color::rgb(58, 62, 72)),
+        );
+        // Not simulation state: always the same field.
+        let mut rng = Rng::new(0xF1E1D);
+        for _ in 0..field {
+            let (x, z) = loop {
+                let x = rng.range_f32(-FIELD_HALF, FIELD_HALF);
+                let z = rng.range_f32(-FIELD_HALF, FIELD_HALF);
+                if x.abs() > CLEARING || z.abs() > CLEARING {
+                    break (x, z);
+                }
+            };
+            let y = rng.range_f32(0.5, FIELD_HEIGHT);
+            let axis = Vec3::new(
+                rng.range_f32(-1.0, 1.0),
+                rng.range_f32(-1.0, 1.0),
+                rng.range_f32(-1.0, 1.0),
+            ) + Vec3::new(0.0, 0.01, 0.0);
+            let rotation =
+                Quat::from_axis_angle(axis.normalize(), rng.range_f32(0.0, std::f32::consts::TAU));
+            // Bright colours: one channel high, one random, one low.
+            let mut c = [235, 40 + rng.below(200), 40];
+            c.swap(0, rng.below(3) as usize);
+            c.swap(1, rng.below(3) as usize);
+            #[allow(clippy::cast_possible_truncation, reason = "below 256")]
+            let tint = Color::rgb(c[0] as u8, c[1] as u8, c[2] as u8);
+            instances.add(
+                cube,
+                Instance::new(Vec3::new(x, y, z))
+                    .with_rotation(rotation)
+                    .with_scale(Vec3::splat(rng.range_f32(0.4, 1.6)))
+                    .with_tint(tint),
+            );
+        }
+        // Hidden until C is pressed.
+        let crowd = instances.add_run(ball, MONSTERS);
+        Scene {
+            instances,
+            crowd,
+            meshes,
+            crowd_hidden: true,
+        }
+    }
+}
+
+/// A monster as the renderer draws it, `back` seconds before its latest
+/// tick (so it moves smoothly between ticks, D84). Its effects show: the
+/// built-in material reads them from the instance (D75).
+fn monster_instance(m: &Monster, back: f32) -> Instance {
+    let speed = 1.0 - m.slow;
+    let position = Vec3::new(m.x - m.vx * speed * back, 0.45, m.z - m.vz * speed * back);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=255"
+    )]
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+    // Slowed: bluer. Poisoned: decayed. Being drained: glowing.
+    let tint = Color::rgb(
+        byte(0.9 - m.slow),
+        byte(0.75 - 0.5 * m.slow),
+        byte(0.55 + m.slow),
+    );
+    Instance::new(position)
+        .with_scale(Vec3::splat(0.5 + 0.004 * m.hp))
+        .with_tint(tint)
+        .with_effects(Effects {
+            decay: byte(m.poison * 0.15),
+            glow: if m.drain > 0.0 { 90 } else { 0 },
+            flash: 0,
+        })
+}
 
 /// The sandbox's actions (D47).
 pub mod actions {
@@ -302,6 +412,12 @@ pub struct Sandbox {
     /// Ticks per second over the last whole second, and its counting.
     tick_rate: (f32, f32, u64),
     renderers: Option<Renderers>,
+    /// The meshes' instances; `None` until the first GPU setup.
+    scene: Option<Scene>,
+    /// Cubes in the field ([`FIELD`], or fewer for a quick test).
+    field: usize,
+    /// Whether the crowd is drawn (C).
+    show_crowd: bool,
     /// Allocations per frame over the run.
     pub allocs: AllocSummary,
     /// Destroy the GPU device after this frame (`KILN_LOSE_GPU_AT`), to
@@ -313,6 +429,7 @@ pub struct Sandbox {
 
 /// The GPU side, made in [`Game::setup_gpu`].
 struct Renderers {
+    meshes: MeshRenderer,
     triangles: TriangleRenderer,
     lines: LineRenderer,
     canvas: CanvasRenderer,
@@ -361,6 +478,9 @@ impl Sandbox {
             label: String::with_capacity(64),
             tick_rate: (0.0, 0.0, 0),
             renderers: None,
+            scene: None,
+            field: FIELD,
+            show_crowd: false,
             allocs: AllocSummary::default(),
             lose_gpu_at: None,
             gpu_setups: 0,
@@ -404,6 +524,27 @@ impl Sandbox {
     pub fn show_triangles(&mut self, show: bool) {
         self.show_triangles = show;
         self.start_with_triangles = show;
+    }
+
+    /// Shows or hides the crowd's 100,000 instances (C).
+    pub fn show_crowd(&mut self, show: bool) {
+        self.show_crowd = show;
+    }
+
+    /// How many cubes the field has: [`FIELD`] unless changed before the
+    /// first frame (a software GPU in a test draws fewer, faster).
+    pub fn set_field(&mut self, cubes: usize) {
+        assert!(self.scene.is_none(), "the field is already built");
+        self.field = cubes;
+    }
+
+    /// What the mesh renderer last reported drawing.
+    #[must_use]
+    pub fn mesh_stats(&self) -> kiln::render::MeshStats {
+        self.renderers
+            .as_ref()
+            .map(|r| r.meshes.stats())
+            .unwrap_or_default()
     }
 
     /// The camera after the latest tick.
@@ -609,9 +750,10 @@ impl Sandbox {
         #[allow(clippy::cast_precision_loss, reason = "a small scale")]
         let s = scale as f32;
         let cam = self.camera;
+        let stats = self.mesh_stats();
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 9: jobs)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 10: meshes)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -644,9 +786,17 @@ impl Sandbox {
             "crowd  {MONSTERS} monsters on {} threads, health {hp}",
             self.threads
         );
+        let _ = writeln!(
+            t,
+            "meshes {} instances, {} visible, {} triangles{}",
+            stats.instances,
+            stats.visible,
+            stats.triangles,
+            if self.show_crowd { "  + crowd" } else { "" }
+        );
         let _ = write!(
             t,
-            "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles\n\
+            "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles  C crowd\n\
              F1 overlay  F2 freeze flame chart  F12 write trace\n\
              F5 save replay  F6 replay it  F9 pause  F10 step\n{}",
             if ctx.window.mouse_captured {
@@ -697,12 +847,34 @@ impl Sandbox {
     /// (D51); the engine adds its overlay and submits.
     fn draw(&mut self, ctx: &mut RenderCtx<'_>, view_proj: &Mat4, t: f32) {
         let Renderers {
+            meshes,
             triangles,
             lines,
             canvas,
         } = self.renderers.as_mut().expect("setup_gpu wasn't called");
+        let scene = self.scene.as_mut().expect("setup_gpu wasn't called");
+        // The crowd, when shown: every monster's instance rewritten on
+        // every core, between its last two ticks (D84). When hidden:
+        // hidden once, and then nothing is sent for it.
+        if self.show_crowd {
+            let back = TICK * (1.0 - ctx.alpha);
+            ctx.jobs.named(&CROWD_INSTANCES).map_into(
+                &self.crowd,
+                scene.instances.run_mut(scene.crowd),
+                |m| monster_instance(m, back),
+            );
+            scene.crowd_hidden = false;
+        } else if !scene.crowd_hidden {
+            let hidden = Instance::default().with_scale(Vec3::ZERO);
+            scene.instances.run_mut(scene.crowd).fill(hidden);
+            scene.crowd_hidden = true;
+        }
+        // Before the pass opens: what changed is sent, and the GPU culls
+        // (D81).
+        meshes.prepare(ctx.encoder(), &mut scene.instances, view_proj);
         {
-            let mut pass = ctx.pass(Some(clear_color(t)), "scene");
+            let mut pass = ctx.scene_pass(clear_color(t), "scene");
+            meshes.draw(&mut pass);
             triangles.draw(&mut pass, &self.triangles);
             lines.draw(&mut pass, &self.lines, view_proj);
         }
@@ -719,12 +891,25 @@ fn start_camera() -> Camera {
 }
 
 impl Game for Sandbox {
-    fn setup_gpu(&mut self, gpu: &Gpu, format: TargetFormat) {
+    fn setup_gpu(&mut self, gpu: &Gpu, formats: Formats) {
         self.gpu_setups += 1;
+        // The same meshes in the same order give the same handles, so
+        // the instances made the first time still fit (D83).
+        let mut meshes = MeshRenderer::new(gpu, formats.scene);
+        let handles = [
+            meshes.add_mesh(gpu, &MeshData::cube()),
+            meshes.add_mesh(gpu, &MeshData::sphere(10, 6)),
+            meshes.add_mesh(gpu, &MeshData::plane(1)),
+        ];
+        match &self.scene {
+            Some(scene) => assert_eq!(scene.meshes, handles),
+            None => self.scene = Some(Scene::new(handles, self.field)),
+        }
         self.renderers = Some(Renderers {
-            triangles: TriangleRenderer::new(gpu, format, MAX_TRIANGLES),
-            lines: LineRenderer::new(gpu, format, MAX_LINES),
-            canvas: CanvasRenderer::new(gpu, format, 4096),
+            meshes,
+            triangles: TriangleRenderer::new(gpu, formats.scene, MAX_TRIANGLES),
+            lines: LineRenderer::new(gpu, formats.scene, MAX_LINES),
+            canvas: CanvasRenderer::new(gpu, formats.screen, 4096),
         });
     }
 
@@ -796,6 +981,12 @@ impl Game for Sandbox {
             #[allow(clippy::cast_precision_loss, reason = "a tick count")]
             let ticks = (ctx.total_ticks.0 - self.tick_rate.2) as f32;
             self.tick_rate = (ticks / self.tick_rate.1, 0.0, ctx.total_ticks.0);
+        }
+
+        // View only, so read in `render`, not from the ticks' actions
+        // (which replays record).
+        if ctx.input.was_pressed(Key::C) {
+            self.show_crowd = !self.show_crowd;
         }
 
         // D45: draw between the last two ticks.

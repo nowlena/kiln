@@ -25,6 +25,7 @@ publish = false
 
 # Internal crates. A member depends on one with `kiln-math.workspace = true`.
 [workspace.dependencies]
+kiln-core = { path = "crates/core" }
 kiln-math = { path = "crates/math" }
 kiln-trace = { path = "crates/trace", default-features = false }
 kiln-alloc = { path = "crates/alloc", default-features = false }

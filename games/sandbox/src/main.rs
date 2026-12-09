@@ -29,6 +29,9 @@
 //! - `KILN_LOSE_GPU_AT=300`: destroy the GPU device after that frame, to
 //!   watch it be rebuilt (D46);
 //! - `KILN_OVERLAY=0`: start with the overlay hidden;
+//! - `KILN_MSAA=0`: draw the scene without MSAA 4× (D78);
+//! - `KILN_NO_FIRST_INSTANCE=1`: draw meshes batch by batch, as a GPU
+//!   without `INDIRECT_FIRST_INSTANCE` must (D85);
 //! - `KILN_SHADER_RELOAD=0`: don't watch the shader files;
 //! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!

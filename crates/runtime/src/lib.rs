@@ -81,7 +81,8 @@ pub use kiln_jobs::{Jobs, JobsConfig};
 use kiln_math::{LinearRgba, Mat4};
 use kiln_platform::{Frame, FrameHandler, PlatformError, WindowConfig, WindowState};
 use kiln_render::{
-    DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, Target, TargetFormat,
+    DrawCounts, FrameEncoder, Gpu, GpuTimer, Pass, PresentMode, SceneTargets, Target, TargetFormat,
+    Tonemap,
 };
 pub use kiln_replay::StateHasher;
 use kiln_replay::{Header, Recording, ReplayCursor, TickInput, TickWindow};
@@ -95,8 +96,8 @@ use std::time::Duration;
 /// are called by the browser).
 ///
 /// ```no_run
-/// use kiln_runtime::{Config, Game, RenderCtx, UpdateCtx};
-/// use kiln_render::{Gpu, TargetFormat};
+/// use kiln_runtime::{Config, Formats, Game, RenderCtx, UpdateCtx};
+/// use kiln_render::Gpu;
 /// use kiln_math::LinearRgba;
 ///
 /// struct Counter {
@@ -104,7 +105,7 @@ use std::time::Duration;
 /// }
 ///
 /// impl Game for Counter {
-///     fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+///     fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
 ///     fn reset(&mut self, _seed: u64) {
 ///         self.ticks = 0;
 ///     }
@@ -115,8 +116,9 @@ use std::time::Duration;
 ///         }
 ///     }
 ///     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
-///         // A pass that clears the window; renderers would draw into it.
-///         let _pass = ctx.pass(Some(LinearRgba::BLACK), "scene");
+///         // The 3D scene's pass, cleared to black; renderers would draw
+///         // into it.
+///         let _pass = ctx.scene_pass(LinearRgba::BLACK, "scene");
 ///     }
 /// }
 ///
@@ -127,7 +129,11 @@ pub trait Game {
     /// Creates the game's GPU objects (renderers, pipelines, buffers).
     /// Called once the GPU is ready, and **again** after the GPU was lost
     /// and rebuilt (D46): replace everything made from an older [`Gpu`].
-    fn setup_gpu(&mut self, gpu: &Gpu, format: TargetFormat);
+    ///
+    /// `formats` says what the renderers will draw into: build each for
+    /// `formats.scene` (drawn in [`RenderCtx::scene_pass`]) or
+    /// `formats.screen` (drawn in [`RenderCtx::pass`]).
+    fn setup_gpu(&mut self, gpu: &Gpu, formats: Formats);
 
     /// Puts the simulation back to its state before tick 0, deriving every
     /// random sequence from `seed` (e.g. `Rng::stream(seed, id)`). Called
@@ -152,13 +158,26 @@ pub trait Game {
         let _ = h;
     }
 
-    /// Draws one frame into [`RenderCtx::target`], blending the last two
-    /// ticks by [`RenderCtx::alpha`], in passes opened with
-    /// [`RenderCtx::pass`]. Not called while minimized.
+    /// Draws one frame, blending the last two ticks by
+    /// [`RenderCtx::alpha`]: the 3D scene in [`RenderCtx::scene_pass`],
+    /// then 2D on top in passes opened with [`RenderCtx::pass`]. Not
+    /// called while minimized.
     ///
     /// Runs a different number of times per tick on each machine, so it
     /// must not change simulation state: only what is drawn (D61).
     fn render(&mut self, ctx: &mut RenderCtx<'_>);
+}
+
+/// The two kinds of target a game draws into (D82). A renderer is built
+/// for one and can only draw into passes of that kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Formats {
+    /// The 3D scene: HDR colour with a depth buffer and (by default) 4×
+    /// MSAA. [`RenderCtx::scene_pass`] draws into it.
+    pub scene: TargetFormat,
+    /// The window's image: 2D, HUDs, the overlay. [`RenderCtx::pass`]
+    /// draws into it.
+    pub screen: TargetFormat,
 }
 
 /// How to run a game. Start from `Config::default()` and change what you
@@ -179,6 +198,9 @@ pub struct Config {
     /// Show the debug overlay's panels from the start (F1 toggles them).
     /// Off by default.
     pub overlay: bool,
+    /// Smooth the scene's edges with 4× MSAA (D78). On by default; off
+    /// saves 16–32% of the scene's GPU time.
+    pub msaa: bool,
     /// The keys the runtime keeps for itself (F1, F2, F12).
     pub debug_keys: DebugKeys,
     /// The frame time the overlay's graph colours against. `None` (the
@@ -213,6 +235,7 @@ impl Default for Config {
             actions: ActionMap::new(),
             max_frames: None,
             overlay: false,
+            msaa: true,
             debug_keys: DebugKeys::default(),
             frame_budget: None,
             name: "kiln game".into(),
@@ -346,6 +369,9 @@ impl Config {
         if let Some(v) = std::env::var_os("KILN_OVERLAY") {
             self.overlay = v != "0";
         }
+        if let Some(v) = std::env::var_os("KILN_MSAA") {
+            self.msaa = v != "0";
+        }
         if let Some(n) = number("KILN_SEED") {
             self.seed = Some(n);
         }
@@ -416,16 +442,26 @@ impl UpdateCtx<'_> {
 /// What one frame's drawing gets.
 ///
 /// The frame's GPU work goes into one encoder that the runtime made and
-/// submits after the overlay has drawn (D51): open passes with
-/// [`pass`](RenderCtx::pass) (into the window) or
-/// [`encoder`](RenderCtx::encoder) (into any target).
+/// submits after the overlay has drawn (D51). A frame is, in order:
+/// 1. [`set_camera`](RenderCtx::set_camera), and anything that must be
+///    recorded before the scene pass (a mesh renderer's `prepare`, through
+///    [`encoder`](RenderCtx::encoder));
+/// 2. one [`scene_pass`](RenderCtx::scene_pass): the 3D scene, in HDR with
+///    a depth buffer;
+/// 3. any number of [`pass`](RenderCtx::pass)es: 2D drawn on the finished
+///    picture.
+///
+/// A 2D game skips 1 and 2.
 #[derive(Debug)]
 pub struct RenderCtx<'a> {
     /// The GPU.
     pub gpu: &'a Gpu,
-    /// Where to draw: the window's buffer, in physical pixels.
+    /// The window's buffer, in physical pixels: what the frame ends up in.
     pub target: Target<'a>,
     encoder: FrameEncoder<'a>,
+    scene: &'a mut SceneTargets,
+    scene_state: SceneState,
+    overlay: &'a mut Overlay,
     camera: DebugCamera,
     /// How far real time has got into the next tick, 0 to 1: draw moving
     /// things at `previous.lerp(current, alpha)` (D45).
@@ -455,25 +491,126 @@ pub struct RenderCtx<'a> {
     requests: &'a mut Requests,
 }
 
+/// How far the frame's scene has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SceneState {
+    /// No scene pass yet.
+    None,
+    /// Drawn in HDR, not yet on the screen.
+    Drawn,
+    /// Tonemapped onto the screen.
+    OnScreen,
+}
+
+/// The frame's scene pass ([`RenderCtx::scene_pass`]): a [`Pass`] (give
+/// `&mut pass` to renderers' `draw`) that, as it ends, lets the engine add
+/// the debug shapes, so they are hidden behind whatever is in front of
+/// them (D82).
+#[derive(Debug)]
+pub struct ScenePass<'p> {
+    /// Always `Some` until dropped.
+    pass: Option<Pass<'p>>,
+    overlay: &'p mut Overlay,
+    view_proj: Option<Mat4>,
+}
+
+impl<'p> std::ops::Deref for ScenePass<'p> {
+    type Target = Pass<'p>;
+    fn deref(&self) -> &Pass<'p> {
+        self.pass.as_ref().expect("only emptied when dropped")
+    }
+}
+
+impl std::ops::DerefMut for ScenePass<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.pass.as_mut().expect("only emptied when dropped")
+    }
+}
+
+impl Drop for ScenePass<'_> {
+    fn drop(&mut self) {
+        if let (Some(pass), Some(vp)) = (self.pass.as_mut(), &self.view_proj) {
+            self.overlay.draw_shapes(pass, vp);
+        }
+        // The pass itself ends here.
+        self.pass = None;
+    }
+}
+
 impl<'a> RenderCtx<'a> {
-    /// Starts a render pass into the window ([`target`](RenderCtx::target)),
-    /// clearing it to `clear` first, or keeping what is there with `None`.
-    /// Renderers draw into the pass; dropping it ends it. `name` labels it
-    /// in GPU debuggers and on the trace's GPU track. Passes run in the
-    /// order they are started; the overlay's comes after them all.
+    /// Starts the frame's scene pass: the 3D world, drawn in HDR (linear
+    /// light, values above 1 allowed) with a depth buffer, so near things
+    /// hide far ones whatever order they are drawn in, and with smoothed
+    /// edges (MSAA, [`Config::msaa`]). It is cleared to `clear`. Renderers
+    /// built for [`Formats::scene`] draw into it; dropping it ends it.
+    ///
+    /// Call [`set_camera`](RenderCtx::set_camera) first: the debug shapes
+    /// are drawn at the end of this pass, through that camera. The
+    /// picture reaches the window (tonemapped, D78) before the first
+    /// [`pass`](RenderCtx::pass), or at the end of the frame.
+    ///
+    /// # Panics
+    /// If called twice in a frame.
+    pub fn scene_pass(&mut self, clear: LinearRgba, name: &'static str) -> ScenePass<'_> {
+        assert!(
+            self.scene_state == SceneState::None,
+            "a frame has one scene pass"
+        );
+        self.scene_state = SceneState::Drawn;
+        // Made (and remade) only here, so a game that never opens a scene
+        // pass holds none of its textures: ~116 MB at 1080p with MSAA.
+        // Does nothing while the window keeps its size (D82).
+        let (width, height) = self.target.size();
+        self.scene.resize(self.gpu, width, height);
+        ScenePass {
+            pass: Some(self.encoder.pass(self.scene.target(), Some(clear), name)),
+            overlay: self.overlay,
+            view_proj: self.camera.map(|(view, proj)| proj * view),
+        }
+    }
+
+    /// Starts a render pass into the window ([`target`](RenderCtx::target)):
+    /// 2D, drawn by renderers built for [`Formats::screen`]. `clear` clears
+    /// it first; `None` keeps what is there. After a scene pass the scene's
+    /// picture is there and is always kept. Dropping the pass ends it.
+    /// `name` labels it in GPU debuggers and on the trace's GPU track.
+    /// Passes run in the order they are started; the overlay's comes after
+    /// them all.
     pub fn pass(&mut self, clear: Option<LinearRgba>, name: &'static str) -> Pass<'_> {
+        self.scene_to_screen();
+        let clear = match self.scene_state {
+            SceneState::None => clear,
+            SceneState::Drawn | SceneState::OnScreen => None,
+        };
         self.encoder.pass(self.target, clear, name)
     }
 
-    /// The frame's encoder, to draw into other targets (an offscreen
-    /// picture) or to read the draw counts. The runtime submits it.
+    /// Tonemaps a drawn scene into the window, once (D78).
+    fn scene_to_screen(&mut self) {
+        if self.scene_state == SceneState::Drawn {
+            self.scene_state = SceneState::OnScreen;
+            let mut pass = self.encoder.pass(self.target, None, "tonemap");
+            self.scene.tonemap(&mut pass);
+        }
+    }
+
+    /// Picks the curve that maps the scene's HDR colours to the screen,
+    /// and the exposure they are multiplied by first (D78). It stays set.
+    pub fn set_tonemapping(&mut self, tonemap: Tonemap, exposure: f32) {
+        self.scene.set_tonemapping(self.gpu, tonemap, exposure);
+    }
+
+    /// The frame's encoder: for work that goes before a pass (a mesh
+    /// renderer's `prepare`), to draw into other targets (an offscreen
+    /// picture), or to read the draw counts. The runtime submits it.
     pub fn encoder(&mut self) -> &mut FrameEncoder<'a> {
         &mut self.encoder
     }
 
     /// The camera this frame is seen through, for debug draw: 3D shapes,
-    /// 3D text and the overlay's axis gizmo (D53). Call it each frame;
-    /// without it they are skipped.
+    /// 3D text and the overlay's axis gizmo (D53). Call it each frame,
+    /// before [`scene_pass`](RenderCtx::scene_pass); without it they are
+    /// skipped.
     pub fn set_camera(&mut self, view: &Mat4, proj: &Mat4) {
         self.camera = Some((*view, *proj));
     }
@@ -507,6 +644,10 @@ pub struct Runner<'g> {
     overlay: Overlay,
     /// Times every frame's passes on the GPU (D41, D51).
     timer: Option<GpuTimer>,
+    /// The scene's HDR, depth and MSAA targets and the tonemap (D82).
+    /// Rebuilt with the GPU.
+    scene: Option<SceneTargets>,
+    msaa: bool,
     /// The previous frame's encoder id and draws, for the overlay.
     last_encoder: Option<u64>,
     last_draws: DrawCounts,
@@ -633,6 +774,8 @@ impl<'g> Runner<'g> {
                 o
             },
             timer: None,
+            scene: None,
+            msaa: config.msaa,
             last_encoder: None,
             last_draws: DrawCounts::default(),
             seed,
@@ -985,8 +1128,15 @@ impl FrameHandler for Runner<'_> {
         // Everything made from an older GPU is replaced (D46).
         self.timer = Some(GpuTimer::new(gpu));
         self.last_encoder = None;
-        self.overlay.setup_gpu(gpu, format);
-        self.game.setup_gpu(gpu, format);
+        let scene = SceneTargets::new(gpu, format, self.msaa);
+        let formats = Formats {
+            scene: scene.format(),
+            screen: format,
+        };
+        self.scene = Some(scene);
+        self.overlay
+            .setup_gpu(gpu, formats.screen, Some(formats.scene));
+        self.game.setup_gpu(gpu, formats);
     }
 
     fn frame(&mut self, frame: &mut Frame<'_>) {
@@ -1054,7 +1204,9 @@ impl FrameHandler for Runner<'_> {
             encoder: self.last_encoder,
         });
         self.last_encoder = None;
-        if let (Some(gpu), Some(target)) = (frame.gpu, frame.target) {
+        if let (Some(gpu), Some(target), Some(scene)) =
+            (frame.gpu, frame.target, self.scene.as_mut())
+        {
             zone!("render");
             if let Some(t) = &mut self.timer {
                 t.poll();
@@ -1069,6 +1221,9 @@ impl FrameHandler for Runner<'_> {
                 gpu,
                 target,
                 encoder,
+                scene,
+                scene_state: SceneState::None,
+                overlay: &mut self.overlay,
                 camera: None,
                 alpha: self.clock.alpha(),
                 dt: frame.dt.as_secs_f32(),
@@ -1083,16 +1238,19 @@ impl FrameHandler for Runner<'_> {
                 requests: &mut requests,
             };
             self.game.render(&mut ctx);
+            // A scene no screen pass followed still has to reach the
+            // window.
+            ctx.scene_to_screen();
             let RenderCtx {
                 mut encoder,
                 camera,
+                overlay,
                 ..
             } = ctx;
             if let Some((view, proj)) = &camera {
-                self.overlay.set_camera(view, proj);
+                overlay.set_camera(view, proj);
             }
-            self.overlay
-                .draw(&mut encoder, target, frame.window.scale_factor);
+            overlay.draw(&mut encoder, target, frame.window.scale_factor);
             self.last_draws = encoder.submit();
             self.last_encoder = Some(id);
         } else {
@@ -1179,7 +1337,7 @@ mod tests {
     const JUMP: Action = Action(0);
 
     impl Game for Mover {
-        fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {
+        fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {
             self.setups += 1;
         }
         fn reset(&mut self, seed: u64) {
@@ -1397,7 +1555,7 @@ mod tests {
     }
 
     impl Game for Walker {
-        fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+        fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
         fn reset(&mut self, seed: u64) {
             self.pos = 0.0;
             self.heading = 0.0;
@@ -1520,7 +1678,7 @@ mod tests {
     fn a_divergence_names_its_tick() {
         struct Glitchy(Walker);
         impl Game for Glitchy {
-            fn setup_gpu(&mut self, g: &Gpu, f: TargetFormat) {
+            fn setup_gpu(&mut self, g: &Gpu, f: Formats) {
                 self.0.setup_gpu(g, f);
             }
             fn reset(&mut self, seed: u64) {
@@ -1649,7 +1807,7 @@ mod tests {
             seen: Vec<usize>,
         }
         impl Game for Crowd {
-            fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+            fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
             fn reset(&mut self, _seed: u64) {
                 self.hp.fill(100.0);
             }

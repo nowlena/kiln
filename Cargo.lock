@@ -703,6 +703,7 @@ name = "kiln"
 version = "0.1.0"
 dependencies = [
  "kiln-alloc",
+ "kiln-core",
  "kiln-debug",
  "kiln-input",
  "kiln-jobs",
@@ -721,6 +722,13 @@ dependencies = [
  "backtrace",
  "kiln-math",
  "mimalloc",
+]
+
+[[package]]
+name = "kiln-core"
+version = "0.1.0"
+dependencies = [
+ "kiln-math",
 ]
 
 [[package]]
@@ -771,6 +779,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "kiln-alloc",
+ "kiln-core",
  "kiln-math",
  "kiln-trace",
  "naga",

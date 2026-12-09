@@ -11,10 +11,10 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
-| 0 | `kiln-core` (Phase 10) | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes, materials and instances; later compile-time hashed `Name`s (D79) | nothing | none (`xxhash-rust` once names arrive, D59) |
+| 0 | `kiln-core` | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes and instances (materials later); later compile-time hashed `Name`s (D79) | nothing | none (`xxhash-rust` once names arrive, D59) |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
-| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). Phase 10: meshes, materials and GPU-resident instances, culled on the GPU and drawn with multi-draw-indirect into an HDR target, then tonemapped (D74–D78) | math, core, trace, alloc | `wgpu`, `bytemuck` |
+| 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, the HDR scene targets and tonemap, meshes and GPU-resident instances culled by a compute pass (D74–D88), `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). | math, core, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` | The job pool: worker threads (cores − 1) and the caller; ranges cut into chunks claimed with one atomic add, tree wake, results by chunk number, a scratch arena per thread; `unsafe` fenced in `pool.rs` (D66–D72) | trace, alloc, math | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
@@ -76,10 +76,18 @@ runtime    FrameEncoder: one per frame, made by the runtime    (D42, D51)
 runtime    game.render(&mut ctx), with alpha       zone "render" (skipped while minimized)
 game           fill Canvas / Lines3d / triangles   (plain data)
 game           camera = previous.lerp(current, alpha)   (draw between ticks)
-game           ctx.pass("scene"): renderers record "render::triangles", "render::lines3d", ...
-               (batched: one instanced draw each; D21, D37; each Pass counts its draws)
+game           change Instances (plain memory; whole runs from ctx.jobs)       (D84)
+game           meshes.prepare(ctx.encoder(), ..)   zone "render::meshes::prepare"  (D74, D81)
+                   upload the changed 256-slot blocks; compute pass "cull":
+                   the GPU tests every instance against the camera's 5 planes
+game           ctx.scene_pass("scene"): HDR + depth + MSAA 4x                  (D78, D82)
+                   meshes.draw: one multi-draw-indirect  zone "render::meshes"
+                   other renderers: "render::triangles", "render::lines3d", ...
+                   (batched: one instanced draw each; D21, D37; each Pass counts its draws)
+               on drop: the debug shapes, depth-tested    zone "debug shapes"  (D53)
+game           ctx.pass("hud"): the tonemap first ("render::tonemap"), then 2D on the screen
 debug      overlay.draw: pass "debug overlay"      zone "debug overlay"
-               debug shapes, graph, panel, flame chart, gizmo
+               (the tonemap, if no screen pass ran it); graph, panel, flame chart, gizmo
 render     submit uploads + passes at once         zone "render::submit"
 render         (GPU timestamps per pass, read back frames later: "GPU" track, D41)
 platform   present, then acquire the next buffer   zones "platform::present", "platform::acquire"
@@ -103,7 +111,10 @@ engine design more than anything else, so it is decided up front:
 |---|---|---|
 | Window and event loop | `platform` | nothing |
 | GPU device, surface, pipelines, GPU buffers | `render` (a `Gpu` value the platform creates at startup) | handles (`MeshHandle`, ...) and a command recorder during render |
-| Meshes and textures | an asset store (`Vec`s) | handles: an index plus a generation, so a stale handle is detected (Phase 10) |
+| Meshes | the game's `MeshRenderer` (shared GPU buffers; rebuilt in `setup_gpu` after a lost GPU, D83) | `MeshHandle`: an index plus a generation, so a stale handle is detected (D79) |
+| Instances | the game (an `Instances`: plain memory, so it outlives the GPU; D83) | `InstanceHandle`s; `&mut` to `MeshRenderer::prepare`, which sends what changed |
+| Scene targets (HDR colour, depth) | `runtime` (D82) | `ctx.scene_pass(..)` during render |
+| Textures | an asset store (Phase 11) | handles |
 | Camera | the game | `&` passed to the renderer each frame |
 | InputState | `platform` fills one per frame; `runtime` folds it into the ticks' | `&` during update (since the last tick) and render (since the last frame) |
 | Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread` (job workers when they go idle, D71); the overlay draws them |
@@ -140,8 +151,9 @@ index or handle, not a reference. `docs/RUST_PRIMER.md` explains why.
   and never by panicking.
 - **`unsafe` is fenced.** The workspace denies it. The exceptions, each
   reviewed and commented with `// SAFETY:`, are `kiln-alloc` (an allocator
-  is unsafe by nature) and one line in `kiln-trace` that reads the CPU's
-  cycle counter (docs/DECISIONS.md, D9).
+  is unsafe by nature), `kiln-jobs`' `src/pool.rs` (chunks of one slice
+  handed to several threads; checked under Miri, D68, D72) and one line
+  in `kiln-trace` that reads the CPU's cycle counter (D9).
 - **Size assertions on hot structs:**
   `const _: () = assert!(size_of::<ZoneEvent>() == 12);` makes the build fail
   if a struct grows by accident.

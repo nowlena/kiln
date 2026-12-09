@@ -7,16 +7,16 @@
 //! A game implements [`Game`] and makes one call:
 //!
 //! ```no_run
-//! use kiln::{Config, Game, RenderCtx, StateHasher, UpdateCtx};
+//! use kiln::{Config, Formats, Game, RenderCtx, StateHasher, UpdateCtx};
 //! use kiln::input::Key;
-//! use kiln::render::{Gpu, TargetFormat};
+//! use kiln::render::Gpu;
 //!
 //! struct MyGame {
 //!     x: f32,
 //! }
 //!
 //! impl Game for MyGame {
-//!     fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+//!     fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
 //!     fn reset(&mut self, _seed: u64) {
 //!         self.x = 0.0; // the state before tick 0
 //!     }
@@ -29,7 +29,7 @@
 //!         h.write_f32(self.x); // so replays can check every tick
 //!     }
 //!     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
-//!         let _pass = ctx.pass(Some(kiln::math::LinearRgba::BLACK), "scene");
+//!         let _pass = ctx.scene_pass(kiln::math::LinearRgba::BLACK, "scene");
 //!     }
 //! }
 //!
@@ -69,9 +69,13 @@ pub use kiln_replay as replay;
 pub use kiln_runtime as runtime;
 pub use kiln_trace as trace;
 
+/// Generational handles and the pool behind them (`kiln-core`, D79), for a
+/// game's own stores.
+pub use kiln_core::{Handle, Pool};
 pub use kiln_platform::PlatformError;
 pub use kiln_runtime::{
-    Arena, Config, DebugKeys, Game, Jobs, RenderCtx, RunInfo, StateHasher, UpdateCtx,
+    Arena, Config, DebugKeys, Formats, Game, Jobs, RenderCtx, RunInfo, ScenePass, StateHasher,
+    UpdateCtx,
 };
 
 /// Opens the window and runs `game` until it quits, the window closes or

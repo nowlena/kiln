@@ -18,10 +18,11 @@
 //! `cargo test -p kiln-render --test gpu -- text` runs the tests whose
 //! names contain "text".
 
-use kiln_math::{Color, LinearRgba, Mat4, Vec2, Vec3};
+use kiln_math::{Color, Frustum, LinearRgba, Mat4, Quat, Rng, Vec2, Vec3};
 use kiln_render::{
-    Canvas, CanvasRenderer, FrameEncoder, Gpu, GpuTimer, LineRenderer, Lines3d, Offscreen, Pass,
-    Triangle, TriangleRenderer,
+    Canvas, CanvasRenderer, Effects, FrameEncoder, Gpu, GpuTimer, Instance, Instances, Light,
+    LineRenderer, Lines3d, MeshData, MeshRenderer, MeshStats, Offscreen, Pass, SceneTargets,
+    Tonemap, Triangle, TriangleRenderer,
 };
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -80,6 +81,35 @@ const TESTS: &[(&str, GpuTest)] = &[
     (
         "lines_3d_project_and_clip_at_the_near_plane",
         lines_3d_project_and_clip_at_the_near_plane,
+    ),
+    (
+        "the_tonemap_brings_the_scene_to_the_screen",
+        the_tonemap_brings_the_scene_to_the_screen,
+    ),
+    (
+        "lines_draw_into_the_scene_with_and_without_msaa",
+        lines_draw_into_the_scene_with_and_without_msaa,
+    ),
+    (
+        "a_lit_cube_hides_what_is_behind_it",
+        a_lit_cube_hides_what_is_behind_it,
+    ),
+    ("instances_follow_their_store", instances_follow_their_store),
+    (
+        "meshes_are_added_replaced_and_removed",
+        meshes_are_added_replaced_and_removed,
+    ),
+    (
+        "the_gpu_culls_what_the_cpu_frustum_would",
+        the_gpu_culls_what_the_cpu_frustum_would,
+    ),
+    (
+        "batch_by_batch_draws_the_same_picture",
+        batch_by_batch_draws_the_same_picture,
+    ),
+    (
+        "effect_values_change_the_look",
+        effect_values_change_the_look,
     ),
     (
         "the_gpu_timer_reports_frame_times",
@@ -200,6 +230,34 @@ fn render_canvas(gpu: &Gpu, w: u32, h: u32, canvas: &Canvas) -> Vec<u8> {
 }
 
 /// The pixel at column `x`, row `y` (row 0 is the top).
+/// One frame the way a game's goes (D78, D82): `draw` records into the
+/// HDR scene pass, cleared to `clear`; the tonemap brings it to `target`;
+/// returns the RGBA bytes.
+fn scene_frame(
+    gpu: &Gpu,
+    target: &Offscreen,
+    scene: &mut SceneTargets,
+    clear: [f32; 4],
+    draw: impl FnOnce(&mut Pass<'_>),
+) -> Vec<u8> {
+    let (w, h) = target.size();
+    scene.resize(gpu, w, h);
+    let mut f = FrameEncoder::new(gpu, None);
+    {
+        let mut pass = f.pass(scene.target(), Some(LinearRgba::from(clear)), "scene");
+        draw(&mut pass);
+    }
+    {
+        let mut pass = f.pass(target.target(), None, "tonemap");
+        scene.tonemap(&mut pass);
+    }
+    f.submit();
+    let mut pixels = Vec::new();
+    target.read_pixels(gpu, &mut pixels);
+    assert_eq!(pixels.len(), (w * h * 4) as usize);
+    pixels
+}
+
 fn px(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     let i = ((y * w + x) * 4) as usize;
     pixels[i..i + 4].try_into().unwrap()
@@ -667,6 +725,608 @@ fn every_shader_file_is_valid_wgsl() {
 
 /// Frames built on several threads at once each get their own staging
 /// belt, so their uploads never get mixed up or reused too early.
+/// D78: the scene is HDR; the tonemap pass maps it into the screen's 0-1.
+fn the_tonemap_brings_the_scene_to_the_screen(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 16, 8);
+    for msaa in [false, true] {
+        let mut scene = SceneTargets::new(gpu, target.format(), msaa);
+        assert!(scene.format().has_depth());
+        assert_eq!(scene.size(), (0, 0));
+        let every = |p: &[u8], what: &str, ok: &dyn Fn([u8; 4]) -> bool| {
+            let first = px(p, 16, 0, 0);
+            assert!(ok(first), "{what} (msaa {msaa}): {first:?}");
+            assert!(p.chunks(4).all(|c| c == first), "{what}: not uniform");
+        };
+
+        // Clamp: values pass through and are cut at 1. Blue is 4.0 in the
+        // scene, which only an HDR target can hold.
+        scene.set_tonemapping(gpu, Tonemap::Clamp, 1.0);
+        let p = scene_frame(gpu, &target, &mut scene, [0.5, 0.25, 4.0, 1.0], |_| {});
+        every(&p, "clamp", &|c| {
+            (187..=188).contains(&c[0]) && (136..=137).contains(&c[1]) && c[2] == 255 && c[3] == 255
+        });
+        // Exposure multiplies first: 0.25 x 2 = 0.5.
+        scene.set_tonemapping(gpu, Tonemap::Clamp, 2.0);
+        assert_eq!(scene.tonemapping(), (Tonemap::Clamp, 2.0));
+        let p = scene_frame(gpu, &target, &mut scene, [0.25, 0.25, 0.25, 1.0], |_| {});
+        every(&p, "exposure", &|c| (187..=188).contains(&c[0]));
+
+        // PBR Neutral: a mid colour barely moves (0.5 -> 0.46, byte 181)...
+        scene.set_tonemapping(gpu, Tonemap::Neutral, 1.0);
+        let p = scene_frame(gpu, &target, &mut scene, [0.5, 0.5, 0.5, 1.0], |_| {});
+        every(&p, "neutral mid", &|c| (179..=183).contains(&c[0]));
+        // ...and a very bright one lands just under white instead of
+        // clipping.
+        let p = scene_frame(gpu, &target, &mut scene, [4.0, 4.0, 4.0, 1.0], |_| {});
+        every(&p, "neutral bright", &|c| (245..=254).contains(&c[0]));
+        // ACES: 4.0 is all but white; black stays black.
+        scene.set_tonemapping(gpu, Tonemap::Aces, 1.0);
+        let p = scene_frame(gpu, &target, &mut scene, [4.0, 0.0, 0.0, 1.0], |_| {});
+        every(&p, "aces", &|c| c[0] >= 250 && c[1] == 0);
+
+        // A new size: new textures, the same picture.
+        let small = Offscreen::new(gpu, 4, 4);
+        scene.set_tonemapping(gpu, Tonemap::Clamp, 1.0);
+        let p = scene_frame(gpu, &small, &mut scene, [1.0, 0.0, 1.0, 1.0], |_| {});
+        assert_eq!(scene.size(), (4, 4));
+        assert!(p.chunks(4).all(|c| c == [255, 0, 255, 255]));
+    }
+}
+
+/// The Phase 5 renderers work in the scene pass (depth buffer, 1 or 4
+/// samples), and refuse a pass of the other kind.
+fn lines_draw_into_the_scene_with_and_without_msaa(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let proj = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
+    let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let vp = proj * view;
+    let mut lines = Lines3d::new();
+    lines.line(
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        3.0,
+        Color::WHITE,
+    );
+    for msaa in [false, true] {
+        let mut scene = SceneTargets::new(gpu, target.format(), msaa);
+        scene.set_tonemapping(gpu, Tonemap::Clamp, 1.0);
+        let mut r = LineRenderer::new(gpu, scene.format(), 4);
+        let p = scene_frame(gpu, &target, &mut scene, BLACK, |pass| {
+            r.draw(pass, &lines, &vp);
+        });
+        assert_eq!(px(&p, 64, 32, 32), WHITE_PX, "the middle (msaa {msaa})");
+        assert_eq!(px(&p, 64, 32, 26), BLACK_PX, "above the line");
+        assert_eq!(px(&p, 64, 45, 32), BLACK_PX, "past its end");
+
+        // A renderer made for the screen can't draw into the scene pass.
+        let mut screen_lines = LineRenderer::new(gpu, target.format(), 4);
+        let wrong = catch_unwind(AssertUnwindSafe(|| {
+            scene_frame(gpu, &target, &mut scene, BLACK, |pass| {
+                screen_lines.draw(pass, &lines, &vp);
+            })
+        }));
+        assert!(wrong.is_err(), "the wrong kind of target must be refused");
+    }
+}
+
+/// A camera at (0, 0, 5) looking at the origin, 90° tall, square.
+fn mesh_camera() -> Mat4 {
+    let proj = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
+    proj * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y)
+}
+
+/// Light straight down the camera's view, no ambient: a face turned to
+/// the camera shows exactly its tint.
+fn head_on() -> Light {
+    Light {
+        direction: -Vec3::Z,
+        sun: LinearRgba::WHITE,
+        ambient: LinearRgba::BLACK,
+    }
+}
+
+/// A scene and a mesh renderer for a 64 x 64 target, with the clamp
+/// tonemap so colours come out as drawn.
+fn mesh_setup(gpu: &Gpu, target: &Offscreen, msaa: bool) -> (SceneTargets, MeshRenderer) {
+    let mut scene = SceneTargets::new(gpu, target.format(), msaa);
+    scene.set_tonemapping(gpu, Tonemap::Clamp, 1.0);
+    let mut meshes = MeshRenderer::new(gpu, scene.format());
+    meshes.set_light(head_on());
+    (scene, meshes)
+}
+
+/// One frame of meshes, as a game draws it (D81): prepare, the scene
+/// pass, the tonemap. Returns the pixels and what the GPU says it drew.
+fn mesh_frame(
+    gpu: &Gpu,
+    target: &Offscreen,
+    scene: &mut SceneTargets,
+    meshes: &mut MeshRenderer,
+    instances: &mut Instances,
+    view_proj: &Mat4,
+) -> (Vec<u8>, MeshStats) {
+    let (w, h) = target.size();
+    scene.resize(gpu, w, h);
+    let mut f = FrameEncoder::new(gpu, None);
+    meshes.prepare(&mut f, instances, view_proj);
+    {
+        let mut pass = f.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
+        meshes.draw(&mut pass);
+    }
+    {
+        let mut pass = f.pass(target.target(), None, "tonemap");
+        scene.tonemap(&mut pass);
+    }
+    f.submit();
+    let stats = meshes.read_stats(gpu, instances);
+    let mut pixels = Vec::new();
+    target.read_pixels(gpu, &mut pixels);
+    (pixels, stats)
+}
+
+const RED_PX: [u8; 4] = [255, 0, 0, 255];
+
+/// D74-D78 together: a lit cube, and the depth buffer (not the order of
+/// drawing) deciding what is in front.
+fn a_lit_cube_hides_what_is_behind_it(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    for msaa in [false, true] {
+        let (mut scene, mut meshes) = mesh_setup(gpu, &target, msaa);
+        let cube = meshes.add_mesh(gpu, &MeshData::cube());
+        let mut instances = Instances::new();
+        // The near one first: drawn in this order without a depth buffer,
+        // the far one would cover it.
+        // Near: 2 wide, its front face 4 away: the middle quarter (24..40).
+        instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
+        // Far: 6 wide, its front face 6 away: the middle half (16..48).
+        instances.add(
+            cube,
+            Instance::new(Vec3::new(0.0, 0.0, -4.0))
+                .with_scale(Vec3::splat(6.0))
+                .with_tint(Color::RED),
+        );
+        let vp = mesh_camera();
+        let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        let at = |x, y| px(&p, 64, x, y);
+        assert_eq!(at(32, 32), WHITE_PX, "the near cube (msaa {msaa})");
+        assert_eq!(at(26, 38), WHITE_PX, "inside its edge");
+        assert_eq!(at(20, 32), RED_PX, "the far cube around it");
+        assert_eq!(at(32, 44), RED_PX);
+        assert_eq!(at(8, 32), BLACK_PX, "beside both");
+        assert_eq!(at(32, 56), BLACK_PX);
+        assert_eq!(
+            stats,
+            MeshStats {
+                instances: 2,
+                visible: 2,
+                triangles: 24,
+                batches: 1
+            }
+        );
+        // An edge pixel is blended with MSAA, hard without.
+        let edge = at(23, 32);
+        if !msaa {
+            assert!(edge == RED_PX || edge == WHITE_PX, "{edge:?}");
+        }
+
+        // Light from the side: the faces towards the camera go dark
+        // (Lambert), the ambient light is all that is left.
+        meshes.set_light(Light {
+            direction: -Vec3::X,
+            sun: LinearRgba::WHITE,
+            ambient: LinearRgba::rgb(0.5, 0.5, 0.5),
+        });
+        let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        let c = px(&p, 64, 32, 32);
+        assert!(
+            (187..=188).contains(&c[0]) && c[0] == c[1],
+            "ambient only: {c:?}"
+        );
+    }
+}
+
+/// D74, D83, D84: the GPU's copy follows the store: sets, removals, runs,
+/// a second store, and a new renderer given the old store.
+fn instances_follow_their_store(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let cube = meshes.add_mesh(gpu, &MeshData::cube());
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+
+    // Nothing to draw is fine.
+    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert!(p.chunks(4).all(|c| c == BLACK_PX));
+    assert_eq!(stats, MeshStats::default());
+
+    let a = instances.add(cube, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
+    let mut frame = |meshes: &mut MeshRenderer, instances: &mut Instances| {
+        let (p, stats) = mesh_frame(gpu, &target, &mut scene, meshes, instances, &vp);
+        (px(&p, 64, 32, 32), px(&p, 64, 52, 32), stats.visible)
+    };
+    assert_eq!(frame(&mut meshes, &mut instances), (WHITE_PX, BLACK_PX, 1));
+    // Unchanged: still there (nothing is re-sent, and nothing is lost).
+    assert_eq!(frame(&mut meshes, &mut instances), (WHITE_PX, BLACK_PX, 1));
+    // Moved to the right and recoloured.
+    instances.set(
+        a,
+        Instance::new(Vec3::new(2.5, 0.0, 0.0))
+            .with_scale(Vec3::splat(2.0))
+            .with_tint(Color::RED),
+    );
+    assert_eq!(frame(&mut meshes, &mut instances), (BLACK_PX, RED_PX, 1));
+    // Behind the camera: culled, not drawn.
+    instances.set(a, Instance::new(Vec3::new(0.0, 0.0, 9.0)));
+    assert_eq!(frame(&mut meshes, &mut instances), (BLACK_PX, BLACK_PX, 0));
+    // Hidden by scale 0, even in view.
+    instances.set(a, Instance::new(Vec3::ZERO).with_scale(Vec3::ZERO));
+    assert_eq!(frame(&mut meshes, &mut instances), (BLACK_PX, BLACK_PX, 0));
+    instances.set(a, Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0)));
+    assert_eq!(frame(&mut meshes, &mut instances), (WHITE_PX, BLACK_PX, 1));
+    // Removed.
+    instances.remove(a);
+    assert_eq!(frame(&mut meshes, &mut instances), (BLACK_PX, BLACK_PX, 0));
+
+    // A run of 3,000 (the buffers grow), hidden until written.
+    let run = instances.add_run(cube, 3000);
+    assert_eq!(frame(&mut meshes, &mut instances), (BLACK_PX, BLACK_PX, 0));
+    for (i, slot) in instances.run_mut(run).iter_mut().enumerate() {
+        // All far off to the left, but the last: in the middle.
+        #[allow(clippy::cast_precision_loss, reason = "small")]
+        let far = Vec3::new(-1000.0 - i as f32, 0.0, 0.0);
+        *slot = if i == 2999 {
+            Instance::new(Vec3::ZERO).with_scale(Vec3::splat(2.0))
+        } else {
+            Instance::new(far)
+        };
+    }
+    assert_eq!(frame(&mut meshes, &mut instances), (WHITE_PX, BLACK_PX, 1));
+    // One of the run, changed alone: only its block is sent.
+    let h = instances.handle_in_run(run, 2999).unwrap();
+    instances.set(
+        h,
+        Instance::new(Vec3::new(2.5, 0.0, 0.0)).with_scale(Vec3::splat(2.0)),
+    );
+    assert_eq!(frame(&mut meshes, &mut instances), (BLACK_PX, WHITE_PX, 1));
+    // A slot freed and reused by another instance.
+    let b = instances.add(cube, Instance::new(Vec3::ZERO).with_tint(Color::RED));
+    assert_eq!(b.index(), a.index());
+    assert_eq!(frame(&mut meshes, &mut instances), (RED_PX, WHITE_PX, 2));
+
+    // D83: a new renderer (as after a lost GPU), the same store and
+    // handles: the same picture, with nothing marked as changed.
+    let (_, mut again) = mesh_setup(gpu, &target, false);
+    let cube_again = again.add_mesh(gpu, &MeshData::cube());
+    assert_eq!(cube_again, cube, "the same adds give the same handles");
+    assert_eq!(frame(&mut again, &mut instances), (RED_PX, WHITE_PX, 2));
+    // And another store given to a renderer replaces the first.
+    let mut other = Instances::new();
+    other.add(
+        cube,
+        Instance::new(Vec3::new(2.5, 0.0, 0.0))
+            .with_scale(Vec3::splat(2.0))
+            .with_tint(Color::RED),
+    );
+    assert_eq!(frame(&mut again, &mut other), (BLACK_PX, RED_PX, 1));
+    assert_eq!(frame(&mut again, &mut instances), (RED_PX, WHITE_PX, 2));
+
+    // Everything gone.
+    instances.clear();
+    assert_eq!(frame(&mut again, &mut instances), (BLACK_PX, BLACK_PX, 0));
+}
+
+/// D76: meshes share buffers; adding, replacing and removing them works
+/// while instances exist, and a mesh too big for 16-bit indices draws
+/// beside the small ones.
+fn meshes_are_added_replaced_and_removed(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+    let cube = meshes.add_mesh(gpu, &MeshData::cube());
+    let sphere = meshes.add_mesh(gpu, &MeshData::sphere(32, 16));
+    // 257 x 257 = 66,049 vertices: over the 16-bit limit.
+    let big = MeshData::plane(256);
+    assert!(big.vertices.len() > 65_535);
+    let plane = meshes.add_mesh(gpu, &big);
+    assert_eq!(meshes.mesh_count(), 3);
+
+    // Left: a cube. Middle: a sphere. Right: the big plane, stood up to
+    // face the camera.
+    let stand = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let left = instances.add(
+        cube,
+        Instance::new(Vec3::new(-3.0, 0.0, 0.0)).with_scale(Vec3::splat(2.0)),
+    );
+    instances.add(
+        sphere,
+        Instance::new(Vec3::ZERO)
+            .with_scale(Vec3::splat(2.0))
+            .with_tint(Color::RED),
+    );
+    instances.add(
+        plane,
+        Instance::new(Vec3::new(3.0, 0.0, 0.0))
+            .with_rotation(stand)
+            .with_scale(Vec3::splat(2.0)),
+    );
+    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    let at = |p: &[u8], x, y| px(p, 64, x, y);
+    assert_eq!(at(&p, 10, 32), WHITE_PX, "the cube");
+    // (Lit head-on in the middle, give or take a pixel's slope.)
+    let c = at(&p, 32, 32);
+    assert!(c[0] >= 250 && c[1] == 0 && c[2] == 0, "the sphere: {c:?}");
+    assert_eq!(at(&p, 52, 32), WHITE_PX, "the big plane");
+    // A sphere is round: its corner of the square is empty, and its rim
+    // is darker than its middle.
+    assert_eq!(at(&p, 25, 25), BLACK_PX);
+    let rim = at(&p, 32, 27);
+    assert!(rim[0] > 60 && rim[0] < 250 && rim[1] == 0, "{rim:?}");
+    assert_eq!(stats.batches, 3);
+    assert_eq!(stats.visible, 3);
+    assert_eq!(stats.triangles, 12 + 960 + 2 * 256 * 256);
+
+    // The cube's instances become spheres: the handle is kept.
+    assert!(meshes.replace_mesh(gpu, cube, &MeshData::sphere(16, 8)));
+    let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    // (A sphere seen off to the side isn't lit quite head-on.)
+    let c = at(&p, 10, 32);
+    assert!(c[0] >= 240 && c[0] == c[1] && c[1] == c[2], "{c:?}");
+    assert_eq!(at(&p, 4, 25), BLACK_PX, "the cube's corner is gone");
+    // Back to a cube.
+    assert!(meshes.replace_mesh(gpu, cube, &MeshData::cube()));
+    let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert_eq!(at(&p, 5, 26), WHITE_PX, "a corner again");
+
+    // A removed mesh draws nothing, though its instance is still there...
+    assert!(meshes.remove_mesh(sphere));
+    assert!(!meshes.remove_mesh(sphere) && !meshes.replace_mesh(gpu, sphere, &MeshData::cube()));
+    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert_eq!(at(&p, 32, 32), BLACK_PX);
+    assert_eq!((stats.batches, stats.visible), (2, 2));
+    // ...and a new mesh in its slot doesn't show for the old instance.
+    let newcomer = meshes.add_mesh(gpu, &MeshData::cube());
+    assert_eq!(newcomer.index(), sphere.index());
+    assert_ne!(newcomer, sphere);
+    let (p, _) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert_eq!(
+        at(&p, 32, 32),
+        BLACK_PX,
+        "a stale mesh handle shows nothing"
+    );
+    assert_eq!(at(&p, 10, 32), WHITE_PX);
+    assert_eq!(at(&p, 52, 32), WHITE_PX);
+
+    // The newcomer gets an instance of its own, above the middle: only it
+    // shows, not the old sphere instance (as a cube).
+    let mine = instances.add(newcomer, Instance::new(Vec3::new(0.0, 2.5, 0.0)));
+    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert_eq!(at(&p, 32, 14), WHITE_PX, "the newcomer's own instance");
+    assert_eq!(at(&p, 32, 32), BLACK_PX, "the old instance stays hidden");
+    assert_eq!((stats.batches, stats.visible), (3, 3));
+    // An instance added with the stale handle hides nothing of the
+    // newcomer's.
+    let stale = instances.add(sphere, Instance::new(Vec3::new(0.0, -2.5, 0.0)));
+    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert_eq!(at(&p, 32, 14), WHITE_PX);
+    assert_eq!(at(&p, 32, 50), BLACK_PX, "the stale one draws nothing");
+    assert_eq!(stats.visible, 3);
+    instances.remove(mine);
+    instances.remove(stale);
+    // An instance moved to another mesh.
+    instances.set_mesh(left, plane);
+    instances.set(
+        left,
+        Instance::new(Vec3::new(-3.0, 0.0, 0.0))
+            .with_rotation(stand)
+            .with_scale(Vec3::splat(2.0))
+            .with_tint(Color::RED),
+    );
+    let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+    assert_eq!(at(&p, 10, 32), RED_PX);
+    // The plane's batch, and the newcomer's: the old sphere instance
+    // still names its slot, so it keeps a batch that draws nothing.
+    assert_eq!(stats.batches, 2);
+    assert_eq!(stats.visible, 2, "both planes, nothing else");
+}
+
+/// D74's promise, as a test: the compute pass keeps exactly the instances
+/// `kiln_math::Frustum` would. Spheres within a hair of a plane may round
+/// either way on another GPU (D85): those are counted and bounded.
+fn the_gpu_culls_what_the_cpu_frustum_would(gpu: &Gpu) {
+    const N: usize = 5_000;
+    let target = Offscreen::new(gpu, 32, 32);
+    let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let cube_data = MeshData::cube();
+    let sphere_data = MeshData::sphere(8, 4);
+    let cube = meshes.add_mesh(gpu, &cube_data);
+    let sphere = meshes.add_mesh(gpu, &sphere_data);
+    let radius = [
+        cube_data.bounding_sphere().1,
+        sphere_data.bounding_sphere().1,
+    ];
+
+    let mut r = Rng::new(74);
+    let mut instances = Instances::with_capacity(N);
+    let mut spheres: Vec<(Vec3, f32)> = Vec::new();
+    for i in 0..N {
+        let position = Vec3::new(
+            r.range_f32(-60.0, 60.0),
+            r.range_f32(-10.0, 10.0),
+            r.range_f32(-60.0, 60.0),
+        );
+        let scale = Vec3::new(
+            r.range_f32(0.2, 3.0),
+            r.range_f32(0.2, 3.0),
+            r.range_f32(0.2, 3.0),
+        );
+        let rotation = Quat::from_rotation_y(r.range_f32(0.0, 6.0));
+        let which = i % 2;
+        instances.add(
+            [cube, sphere][which],
+            Instance::new(position)
+                .with_rotation(rotation)
+                .with_scale(scale),
+        );
+        spheres.push((position, radius[which] * scale.x.max(scale.y).max(scale.z)));
+    }
+    // A few removed, a few hidden: neither is ever visible.
+    for i in (0..N).step_by(97) {
+        let h = instances.add(cube, Instance::default());
+        instances.remove(h);
+        spheres[i].1 = 0.0;
+    }
+    for (i, s) in spheres.iter().enumerate() {
+        if s.1 == 0.0 {
+            // Slots were handed out in order: slot i is instance i.
+            let mut hidden = Instance::new(s.0);
+            hidden = hidden.with_scale(Vec3::ZERO);
+            #[allow(clippy::cast_possible_truncation, reason = "5,000")]
+            let h = kiln_render::InstanceHandle::from_bits((1 << 32) | i as u64).unwrap();
+            assert!(instances.set(h, hidden));
+        }
+    }
+
+    let proj = Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1);
+    let cameras = [
+        // D74's three: in the field, above it, looking at the sky.
+        (Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.3, -0.1, -1.0)),
+        (Vec3::new(0.0, 150.0, 150.0), Vec3::new(0.0, -1.0, -1.0)),
+        (Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 1.0, -0.05)),
+        (Vec3::new(40.0, 0.0, 40.0), Vec3::new(-1.0, 0.0, -1.0)),
+    ];
+    let mut seen = [0u32; 4];
+    for (c, (eye, dir)) in cameras.into_iter().enumerate() {
+        let vp = proj * Mat4::look_to_rh(eye, dir, Vec3::Y);
+        let frustum = Frustum::from_view_proj(&vp);
+        let (mut sure, mut unsure, mut exact) = (0u32, 0u32, 0u32);
+        for &(center, radius) in &spheres {
+            if radius == 0.0 {
+                continue;
+            }
+            let d = frustum.signed_distance(center) + radius;
+            exact += u32::from(d >= 0.0);
+            if d.abs() < 1e-3 {
+                unsure += 1;
+            } else if d > 0.0 {
+                sure += 1;
+            }
+        }
+        let (_, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        assert!(
+            (sure..=sure + unsure).contains(&stats.visible),
+            "camera {c}: the GPU kept {}, the CPU {sure} (+{unsure} on a plane)",
+            stats.visible
+        );
+        assert!(unsure <= 3, "camera {c}: {unsure} spheres on a plane");
+        if unsure == 0 {
+            assert_eq!(stats.visible, exact);
+        }
+        seen[c] = stats.visible;
+    }
+    // The views differ as D74's did: part, everything, almost nothing.
+    #[allow(clippy::cast_possible_truncation, reason = "5,000")]
+    let live = spheres.iter().filter(|s| s.1 > 0.0).count() as u32;
+    assert!(seen[0] > live / 10 && seen[0] < live / 2, "{seen:?}");
+    assert_eq!(seen[1], live, "{seen:?}");
+    assert!(seen[2] < live / 20, "{seen:?}");
+}
+
+/// D85: one indirect draw per batch (what a GPU without
+/// `INDIRECT_FIRST_INSTANCE` gets) gives the same picture and counts as
+/// the multi-draw.
+fn batch_by_batch_draws_the_same_picture(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let vp = mesh_camera();
+    let mut pictures = Vec::new();
+    for fallback in [false, true] {
+        let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+        if fallback {
+            meshes.draw_batch_by_batch();
+        }
+        let shapes = [
+            meshes.add_mesh(gpu, &MeshData::cube()),
+            meshes.add_mesh(gpu, &MeshData::sphere(16, 8)),
+            meshes.add_mesh(gpu, &MeshData::plane(256)),
+            meshes.add_mesh(gpu, &MeshData::sphere(5, 3)),
+        ];
+        let mut r = Rng::new(85);
+        let mut instances = Instances::new();
+        for i in 0..400 {
+            let position = Vec3::new(
+                r.range_f32(-5.0, 5.0),
+                r.range_f32(-5.0, 5.0),
+                r.range_f32(-8.0, 2.0),
+            );
+            #[allow(clippy::cast_possible_truncation, reason = "a byte")]
+            let tint = Color::rgb((i * 7) as u8, (i * 13) as u8, 200);
+            instances.add(
+                shapes[i % 4],
+                Instance::new(position)
+                    .with_rotation(Quat::from_rotation_x(r.range_f32(0.0, 6.0)))
+                    .with_scale(Vec3::splat(r.range_f32(0.2, 0.8)))
+                    .with_tint(tint),
+            );
+        }
+        let (p, stats) = mesh_frame(gpu, &target, &mut scene, &mut meshes, &mut instances, &vp);
+        assert_eq!(stats.batches, 4);
+        assert!(stats.visible > 100, "{stats:?}");
+        pictures.push((p, stats));
+    }
+    assert_eq!(pictures[0].1, pictures[1].1, "the same counts");
+    // Within a batch the order follows the cull's atomic adds, which can
+    // differ run to run; the depth buffer makes the picture the same.
+    assert!(pictures[0].0 == pictures[1].0, "the pictures differ");
+    assert!(pictures[0].0.chunks(4).any(|c| c != BLACK_PX));
+}
+
+/// D75: the four per-instance values reach the material.
+fn effect_values_change_the_look(gpu: &Gpu) {
+    let target = Offscreen::new(gpu, 64, 64);
+    let (mut scene, mut meshes) = mesh_setup(gpu, &target, false);
+    let cube = meshes.add_mesh(gpu, &MeshData::cube());
+    let vp = mesh_camera();
+    let mut instances = Instances::new();
+    let base = Instance::new(Vec3::ZERO)
+        .with_scale(Vec3::splat(2.0))
+        .with_tint(Color::rgb(0, 255, 0));
+    let h = instances.add(cube, base);
+    let mut look = |meshes: &mut MeshRenderer, instances: &mut Instances| {
+        let (p, _) = mesh_frame(gpu, &target, &mut scene, meshes, instances, &vp);
+        px(&p, 64, 32, 32)
+    };
+    assert_eq!(look(&mut meshes, &mut instances), [0, 255, 0, 255]);
+    // Fully decayed: dark and drab, but not black.
+    let effects = Effects {
+        decay: 255,
+        ..Effects::default()
+    };
+    instances.set(h, base.with_effects(effects));
+    let c = look(&mut meshes, &mut instances);
+    assert!(c[1] > 40 && c[1] < 160 && c[0] > 20 && c[0] < c[1], "{c:?}");
+    // A full flash: white.
+    let effects = Effects {
+        flash: 255,
+        ..Effects::default()
+    };
+    instances.set(h, base.with_effects(effects));
+    assert_eq!(look(&mut meshes, &mut instances), WHITE_PX);
+    // Glow needs no light.
+    meshes.set_light(Light {
+        direction: -Vec3::Z,
+        sun: LinearRgba::BLACK,
+        ambient: LinearRgba::BLACK,
+    });
+    instances.set(h, base);
+    assert_eq!(look(&mut meshes, &mut instances), BLACK_PX);
+    let effects = Effects {
+        glow: 255,
+        ..Effects::default()
+    };
+    instances.set(h, base.with_effects(effects));
+    assert_eq!(look(&mut meshes, &mut instances), [0, 255, 0, 255]);
+}
+
 fn frames_on_several_threads_at_once(gpu: &Gpu) {
     std::thread::scope(|s| {
         for t in 0..4u8 {

@@ -1,0 +1,818 @@
+//! The scene's instances, in plain memory: [`Instance`], [`Instances`].
+
+use crate::mesh::MeshHandle;
+use kiln_core::{Handle, Pool};
+use kiln_math::{Color, Quat, Vec3};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// One thing to draw: where it is, how it is turned and sized, and how it
+/// looks. Exactly the 48 bytes the GPU reads (D75), so a store of these
+/// is uploaded as it is.
+///
+/// ```
+/// use kiln_math::{Color, Quat, Vec3};
+/// use kiln_render::Instance;
+/// let i = Instance::new(Vec3::new(0.0, 1.0, -5.0))
+///     .with_rotation(Quat::from_rotation_y(0.5))
+///     .with_scale(Vec3::splat(2.0))
+///     .with_tint(Color::rgb(255, 128, 0));
+/// assert_eq!(i.position(), Vec3::new(0.0, 1.0, -5.0));
+/// ```
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Instance {
+    position: [f32; 3],
+    /// `Color`'s `0xAARRGGBB`.
+    tint: u32,
+    rotation: [f32; 4],
+    scale: [f32; 3],
+    /// Four 0-255 values the material's shader reads as 0-1.
+    values: [u8; 4],
+}
+
+const _: () = assert!(size_of::<Instance>() == 48);
+
+impl Default for Instance {
+    fn default() -> Instance {
+        Instance::new(Vec3::ZERO)
+    }
+}
+
+impl Instance {
+    /// An instance at `position`: not rotated, scale 1, white (the mesh's
+    /// own colour), all effect values 0.
+    #[must_use]
+    #[inline]
+    pub fn new(position: Vec3) -> Instance {
+        Instance {
+            position: [position.x, position.y, position.z],
+            tint: Color::WHITE.0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            values: [0; 4],
+        }
+    }
+
+    /// Turned by `rotation` (unit length).
+    #[must_use]
+    #[inline]
+    pub fn with_rotation(mut self, rotation: Quat) -> Instance {
+        self.rotation = [rotation.x, rotation.y, rotation.z, rotation.w];
+        self
+    }
+
+    /// Sized by `scale` along its own axes. Scale 0 hides it. Keep each
+    /// axis positive: a mirrored (negative) scale turns the mesh inside
+    /// out, since its back faces are the ones drawn then.
+    #[must_use]
+    #[inline]
+    pub fn with_scale(mut self, scale: Vec3) -> Instance {
+        self.scale = [scale.x, scale.y, scale.z];
+        self
+    }
+
+    /// Coloured: the tint multiplies the material's colour.
+    #[must_use]
+    #[inline]
+    pub fn with_tint(mut self, tint: Color) -> Instance {
+        self.tint = tint.0;
+        self
+    }
+
+    /// With the four effect values, each 0-255 for 0-1. What they mean is
+    /// up to the material's shader; the built-in one reads them as
+    /// [`Effects`] (D75).
+    #[must_use]
+    #[inline]
+    pub fn with_values(mut self, values: [u8; 4]) -> Instance {
+        self.values = values;
+        self
+    }
+
+    /// With the built-in material's effects.
+    #[must_use]
+    #[inline]
+    pub fn with_effects(self, effects: Effects) -> Instance {
+        self.with_values([effects.decay, effects.glow, effects.flash, 0])
+    }
+
+    /// Where it is.
+    #[must_use]
+    #[inline]
+    pub fn position(&self) -> Vec3 {
+        Vec3::new(self.position[0], self.position[1], self.position[2])
+    }
+
+    /// Moves it.
+    #[inline]
+    pub fn set_position(&mut self, position: Vec3) {
+        self.position = [position.x, position.y, position.z];
+    }
+
+    /// How it is turned.
+    #[must_use]
+    #[inline]
+    pub fn rotation(&self) -> Quat {
+        let [x, y, z, w] = self.rotation;
+        Quat { x, y, z, w }
+    }
+
+    /// Its size along its own axes.
+    #[must_use]
+    #[inline]
+    pub fn scale(&self) -> Vec3 {
+        Vec3::new(self.scale[0], self.scale[1], self.scale[2])
+    }
+
+    /// Its tint.
+    #[must_use]
+    #[inline]
+    pub fn tint(&self) -> Color {
+        Color(self.tint)
+    }
+
+    /// Its four effect values.
+    #[must_use]
+    #[inline]
+    pub fn values(&self) -> [u8; 4] {
+        self.values
+    }
+}
+
+/// What the built-in material does with an instance's four effect values
+/// (D75): one material shows a monster at every stage of an effect, with
+/// no new material or draw call per state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    /// 0-255: how far it has rotted. Drains its colour towards a dark,
+    /// sickly grey-green.
+    pub decay: u8,
+    /// 0-255: how strongly it glows in its own tint, lit or not. Bright
+    /// enough at 255 to go past white (the scene is HDR).
+    pub glow: u8,
+    /// 0-255: a flash towards white, for the frame something is hit.
+    pub flash: u8,
+}
+
+/// Refers to one instance in an [`Instances`] store (D79).
+pub type InstanceHandle = Handle<Instance>;
+
+/// A run of instances in consecutive slots, made by
+/// [`Instances::add_run`]: a crowd, written in one go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceRun {
+    first: InstanceHandle,
+    len: u32,
+}
+
+impl InstanceRun {
+    /// How many instances it has.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether it has none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// "No mesh": the slot is empty. A real mesh's generation is never 0.
+pub(crate) const NO_MESH: [u32; 2] = [u32::MAX, 0];
+/// Slots per dirty bit (D84): 256 × 48 bytes = 12 KB, about the smallest
+/// block worth its own copy (D75).
+pub(crate) const BLOCK: usize = 256;
+
+/// A bit per block of slots.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlockBits {
+    words: Vec<u64>,
+    any: bool,
+}
+
+impl BlockBits {
+    fn reserve(&mut self, slots: usize) {
+        let words = slots.div_ceil(BLOCK).div_ceil(64);
+        if words > self.words.len() {
+            self.words.resize(words, 0);
+        }
+    }
+
+    #[inline]
+    fn mark(&mut self, slot: usize) {
+        let block = slot / BLOCK;
+        self.words[block / 64] |= 1 << (block % 64);
+        self.any = true;
+    }
+
+    fn mark_range(&mut self, slots: std::ops::Range<usize>) {
+        if slots.is_empty() {
+            return;
+        }
+        for block in slots.start / BLOCK..=(slots.end - 1) / BLOCK {
+            self.words[block / 64] |= 1 << (block % 64);
+        }
+        self.any = true;
+    }
+
+    /// Calls `f` with each run of marked blocks, as a range of slots cut
+    /// off at `slots`, then clears the marks.
+    pub(crate) fn drain_runs(&mut self, slots: usize, mut f: impl FnMut(std::ops::Range<usize>)) {
+        if !self.any {
+            return;
+        }
+        self.any = false;
+        let blocks = slots.div_ceil(BLOCK);
+        let mut run_start: Option<usize> = None;
+        for block in 0..blocks {
+            let marked = self.words[block / 64] & (1 << (block % 64)) != 0;
+            match (marked, run_start) {
+                (true, None) => run_start = Some(block),
+                (false, Some(start)) => {
+                    f(start * BLOCK..block * BLOCK);
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = run_start {
+            f(start * BLOCK..slots);
+        }
+        self.words.fill(0);
+    }
+}
+
+/// One bit per slot.
+#[derive(Clone, Debug, Default)]
+struct SlotBits(Vec<u64>);
+
+impl SlotBits {
+    fn reserve(&mut self, slots: usize) {
+        let words = slots.div_ceil(64);
+        if words > self.0.len() {
+            self.0.resize(words, 0);
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> bool {
+        self.0[slot / 64] & (1 << (slot % 64)) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, slot: usize, on: bool) {
+        if on {
+            self.0[slot / 64] |= 1 << (slot % 64);
+        } else {
+            self.0[slot / 64] &= !(1 << (slot % 64));
+        }
+    }
+}
+
+/// The scene's instances: every "this mesh, here, looking like this" a
+/// [`MeshRenderer`](crate::MeshRenderer) draws.
+///
+/// Plain memory, owned by the game: no GPU inside, so it lives through a
+/// lost GPU (D83). The renderer keeps a copy on the GPU and, each frame,
+/// sends only the blocks that changed since the last (D74, D84):
+/// instances that never move cost nothing.
+///
+/// Two ways in:
+/// - one by one: [`add`](Instances::add), [`set`](Instances::set),
+///   [`remove`](Instances::remove), by handle;
+/// - crowds: [`add_run`](Instances::add_run) makes many at once in
+///   consecutive slots, and [`run_mut`](Instances::run_mut) lends them as
+///   one slice to fill on every core (`ctx.jobs.map_into(..)`).
+///
+/// ```
+/// use kiln_math::Vec3;
+/// use kiln_render::{Instance, Instances, MeshHandle};
+/// # fn f(cube: MeshHandle) {
+/// let mut scene = Instances::with_capacity(1024);
+/// let a = scene.add(cube, Instance::new(Vec3::ZERO));
+/// scene.set(a, Instance::new(Vec3::Y));
+///
+/// let crowd = scene.add_run(cube, 1000);
+/// for (i, slot) in scene.run_mut(crowd).iter_mut().enumerate() {
+///     *slot = Instance::new(Vec3::new(i as f32, 0.0, 0.0));
+/// }
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct Instances {
+    /// Tells stores apart, so a renderer knows when it is given another.
+    id: u64,
+    /// Which slots are alive, and their generations.
+    pool: Pool<()>,
+    /// By slot. Empty slots keep whatever was there.
+    records: Vec<Instance>,
+    /// By slot: the mesh handle's slot number and generation, or
+    /// [`NO_MESH`]. The GPU's cull compares the generation with the live
+    /// mesh's, so an instance of a removed mesh never draws as whatever
+    /// mesh takes over its slot (D79).
+    meshes: Vec<[u32; 2]>,
+    /// By slot: it belongs to a run, so only `remove_run` may free it
+    /// (`run_mut` hands the whole run out to be overwritten).
+    in_run: SlotBits,
+    dirty_records: BlockBits,
+    dirty_meshes: BlockBits,
+    /// By mesh slot: how many instances name it, whatever the generation
+    /// of their handle. The renderer sizes each mesh's region of the
+    /// visible list by this: never too small.
+    per_mesh: Vec<u32>,
+    /// `per_mesh` changed since the renderer last looked.
+    counts_changed: bool,
+}
+
+impl Default for Instances {
+    fn default() -> Instances {
+        Instances::new()
+    }
+}
+
+impl Clone for Instances {
+    /// A copy with an identity of its own: a renderer given it sends it
+    /// whole, as for any other store.
+    fn clone(&self) -> Instances {
+        Instances {
+            id: Instances::next_id(),
+            pool: self.pool.clone(),
+            records: self.records.clone(),
+            meshes: self.meshes.clone(),
+            in_run: self.in_run.clone(),
+            dirty_records: self.dirty_records.clone(),
+            dirty_meshes: self.dirty_meshes.clone(),
+            per_mesh: self.per_mesh.clone(),
+            counts_changed: self.counts_changed,
+        }
+    }
+}
+
+impl Instances {
+    /// An empty store. Allocates as it grows: see
+    /// [`with_capacity`](Instances::with_capacity).
+    #[must_use]
+    pub fn new() -> Instances {
+        Instances::with_capacity(0)
+    }
+
+    /// An empty store with room for `n` instances before it allocates.
+    #[must_use]
+    pub fn with_capacity(n: usize) -> Instances {
+        let mut s = Instances {
+            id: Instances::next_id(),
+            pool: Pool::with_capacity(n),
+            records: Vec::with_capacity(n),
+            meshes: Vec::with_capacity(n),
+            in_run: SlotBits::default(),
+            dirty_records: BlockBits::default(),
+            dirty_meshes: BlockBits::default(),
+            per_mesh: Vec::with_capacity(64),
+            counts_changed: false,
+        };
+        s.dirty_records.reserve(n);
+        s.dirty_meshes.reserve(n);
+        s.in_run.reserve(n);
+        s
+    }
+
+    fn next_id() -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Relaxed)
+    }
+
+    /// How many instances there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pool.is_empty()
+    }
+
+    /// How many slots exist, in use or free: what the GPU's cull pass
+    /// walks each frame. It never shrinks.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.records.len()
+    }
+
+    fn count_mesh(&mut self, mesh: MeshHandle, by: u32) {
+        let slot = mesh.index() as usize;
+        if slot >= self.per_mesh.len() {
+            self.per_mesh.resize(slot + 1, 0);
+        }
+        self.per_mesh[slot] += by;
+        self.counts_changed = true;
+    }
+
+    fn uncount_mesh(&mut self, mesh: [u32; 2]) {
+        self.per_mesh[mesh[0] as usize] -= 1;
+        self.counts_changed = true;
+    }
+
+    /// Makes room in the per-slot arrays for a slot the pool just made or
+    /// reused, and fills it in.
+    fn fill(&mut self, slot: usize, mesh: MeshHandle, instance: Instance) {
+        let entry = [mesh.index(), mesh.generation()];
+        if slot == self.records.len() {
+            self.records.push(instance);
+            self.meshes.push(entry);
+            self.dirty_records.reserve(slot + 1);
+            self.dirty_meshes.reserve(slot + 1);
+            self.in_run.reserve(slot + 1);
+        } else {
+            self.records[slot] = instance;
+            self.meshes[slot] = entry;
+        }
+        self.dirty_records.mark(slot);
+        self.dirty_meshes.mark(slot);
+    }
+
+    /// Adds an instance of `mesh`. Reuses a removed instance's slot if
+    /// there is one.
+    pub fn add(&mut self, mesh: MeshHandle, instance: Instance) -> InstanceHandle {
+        let h = self.pool.insert(());
+        self.fill(h.index() as usize, mesh, instance);
+        self.count_mesh(mesh, 1);
+        h.cast()
+    }
+
+    /// Adds `n` instances of `mesh` in consecutive new slots, all hidden
+    /// (scale 0) until written through [`run_mut`](Instances::run_mut).
+    ///
+    /// Remove them together with [`remove_run`](Instances::remove_run). To
+    /// hide one of a run for a while, give it scale 0.
+    pub fn add_run(&mut self, mesh: MeshHandle, n: usize) -> InstanceRun {
+        let hidden = Instance::new(Vec3::ZERO).with_scale(Vec3::ZERO);
+        let len = u32::try_from(n).expect("a run has under 2^32 instances");
+        let mut first = None;
+        for _ in 0..n {
+            let h = self.pool.insert_at_end(());
+            first.get_or_insert(h);
+            self.fill(h.index() as usize, mesh, hidden);
+            self.in_run.set(h.index() as usize, true);
+        }
+        if n > 0 {
+            self.count_mesh(mesh, len);
+        }
+        InstanceRun {
+            // An empty run still needs a handle: one that matches nothing.
+            first: first.map_or_else(
+                || Handle::from_bits(u64::MAX).expect("generation isn't 0"),
+                Handle::cast,
+            ),
+            len,
+        }
+    }
+
+    /// Removes an instance. `false` if the handle was stale.
+    ///
+    /// # Panics
+    /// If it belongs to a run: a run is removed whole with
+    /// [`remove_run`](Instances::remove_run), since
+    /// [`run_mut`](Instances::run_mut) hands out all its slots. To hide
+    /// one instance of a run, give it scale 0.
+    pub fn remove(&mut self, handle: InstanceHandle) -> bool {
+        if !self.pool.contains(handle.cast()) {
+            return false;
+        }
+        assert!(
+            !self.in_run.get(handle.index() as usize),
+            "this instance belongs to a run: remove the run with remove_run, or hide it with scale 0"
+        );
+        self.remove_slot(handle);
+        true
+    }
+
+    fn remove_slot(&mut self, handle: InstanceHandle) {
+        self.pool.remove(handle.cast());
+        let slot = handle.index() as usize;
+        let mesh = std::mem::replace(&mut self.meshes[slot], NO_MESH);
+        self.dirty_meshes.mark(slot);
+        self.uncount_mesh(mesh);
+    }
+
+    /// Removes every instance of a run. `false` if it was already removed.
+    pub fn remove_run(&mut self, run: InstanceRun) -> bool {
+        if !self.pool.contains(run.first.cast()) {
+            return false;
+        }
+        let first = run.first.index();
+        for slot in first..first + run.len {
+            let h = self
+                .pool
+                .handle_at(slot)
+                .expect("a run's instances live until the run is removed");
+            self.in_run.set(slot as usize, false);
+            self.remove_slot(h.cast());
+        }
+        true
+    }
+
+    /// Removes everything. Every handle and run is stale afterwards.
+    ///
+    /// The slots stay ([`slots`](Instances::slots) never shrinks) and
+    /// [`add`](Instances::add) reuses them, but a new run always takes
+    /// fresh slots at the end. A game that rebuilds its runs for each
+    /// level should make a new store instead, or the cull walks ever more
+    /// empty slots.
+    pub fn clear(&mut self) {
+        self.pool.clear();
+        self.meshes.fill(NO_MESH);
+        self.in_run.0.fill(0);
+        self.dirty_meshes.mark_range(0..self.meshes.len());
+        self.per_mesh.fill(0);
+        self.counts_changed = true;
+    }
+
+    /// The instance, or `None` if the handle is stale.
+    #[must_use]
+    pub fn get(&self, handle: InstanceHandle) -> Option<&Instance> {
+        self.pool
+            .contains(handle.cast())
+            .then(|| &self.records[handle.index() as usize])
+    }
+
+    /// Replaces an instance. `false` if the handle was stale.
+    #[inline]
+    pub fn set(&mut self, handle: InstanceHandle, instance: Instance) -> bool {
+        if !self.pool.contains(handle.cast()) {
+            return false;
+        }
+        let slot = handle.index() as usize;
+        self.records[slot] = instance;
+        self.dirty_records.mark(slot);
+        true
+    }
+
+    /// Gives an instance another mesh. `false` if the handle was stale.
+    pub fn set_mesh(&mut self, handle: InstanceHandle, mesh: MeshHandle) -> bool {
+        if !self.pool.contains(handle.cast()) {
+            return false;
+        }
+        let slot = handle.index() as usize;
+        let old = std::mem::replace(&mut self.meshes[slot], [mesh.index(), mesh.generation()]);
+        self.dirty_meshes.mark(slot);
+        self.uncount_mesh(old);
+        self.count_mesh(mesh, 1);
+        true
+    }
+
+    /// A run's instances as one slice, to rewrite: all of it is sent to
+    /// the GPU with the next frame. Built for
+    /// `ctx.jobs.map_into(&monsters, scene.run_mut(crowd), |m| ..)`.
+    ///
+    /// # Panics
+    /// If the run was removed.
+    pub fn run_mut(&mut self, run: InstanceRun) -> &mut [Instance] {
+        if run.len == 0 {
+            return &mut [];
+        }
+        assert!(
+            self.pool.contains(run.first.cast()),
+            "this run of instances was removed"
+        );
+        let first = run.first.index() as usize;
+        let slots = first..first + run.len as usize;
+        self.dirty_records.mark_range(slots.clone());
+        &mut self.records[slots]
+    }
+
+    /// The handle of a run's `i`th instance, to [`set`](Instances::set) it
+    /// alone. `None` if `i` is past the end or the run was removed.
+    #[must_use]
+    pub fn handle_in_run(&self, run: InstanceRun, i: usize) -> Option<InstanceHandle> {
+        if i >= run.len as usize || !self.pool.contains(run.first.cast()) {
+            return None;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "below the run's u32 length"
+        )]
+        self.pool
+            .handle_at(run.first.index() + i as u32)
+            .map(Handle::cast)
+    }
+
+    // What the renderer reads.
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records(&self) -> &[Instance] {
+        &self.records
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mesh_slots(&self) -> &[[u32; 2]] {
+        &self.meshes
+    }
+
+    /// By mesh slot: how many instances name it (any generation).
+    pub(crate) fn per_mesh(&self) -> &[u32] {
+        &self.per_mesh
+    }
+
+    /// Whether the per-mesh counts changed since the last call.
+    pub(crate) fn take_counts_changed(&mut self) -> bool {
+        std::mem::take(&mut self.counts_changed)
+    }
+
+    /// The records and mesh slots, by slot, and each one's dirty blocks.
+    pub(crate) fn sync_parts(
+        &mut self,
+    ) -> (&[Instance], &mut BlockBits, &[[u32; 2]], &mut BlockBits) {
+        (
+            &self.records,
+            &mut self.dirty_records,
+            &self.meshes,
+            &mut self.dirty_meshes,
+        )
+    }
+
+    #[cfg(test)]
+    fn dirty(&mut self) -> (&mut BlockBits, &mut BlockBits) {
+        (&mut self.dirty_records, &mut self.dirty_meshes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mesh(index: u32) -> MeshHandle {
+        Handle::from_bits((1 << 32) | u64::from(index)).unwrap()
+    }
+
+    fn runs(bits: &mut BlockBits, slots: usize) -> Vec<std::ops::Range<usize>> {
+        let mut v = Vec::new();
+        bits.drain_runs(slots, |r| v.push(r));
+        v
+    }
+
+    #[test]
+    fn add_set_remove() {
+        let mut s = Instances::new();
+        let a = s.add(mesh(0), Instance::new(Vec3::X));
+        let b = s.add(mesh(2), Instance::new(Vec3::Y));
+        assert_eq!((s.len(), s.slots()), (2, 2));
+        assert_eq!(s.get(a).unwrap().position(), Vec3::X);
+        assert!(s.set(a, Instance::new(Vec3::Z)));
+        assert_eq!(s.get(a).unwrap().position(), Vec3::Z);
+        assert_eq!(s.per_mesh(), [1, 0, 1]);
+        assert!(s.set_mesh(a, mesh(2)));
+        assert_eq!(s.per_mesh(), [0, 0, 2]);
+        assert!(s.remove(a));
+        assert!(!s.remove(a) && !s.set(a, Instance::default()) && s.get(a).is_none());
+        assert!(!s.set_mesh(a, mesh(0)));
+        assert_eq!(s.mesh_slots(), [NO_MESH, [2, 1]]);
+        // The slot is reused, the old handle stays dead.
+        let c = s.add(mesh(0), Instance::default());
+        assert_eq!(c.index(), a.index());
+        assert!(s.get(a).is_none() && s.get(c).is_some() && s.get(b).is_some());
+        assert_eq!(s.slots(), 2);
+        s.clear();
+        assert!(s.is_empty() && s.get(b).is_none());
+        assert_eq!(s.mesh_slots(), [NO_MESH, NO_MESH]);
+        assert!(s.per_mesh().iter().all(|&m| m == 0));
+    }
+
+    /// D79: an instance keeps the generation of the mesh handle it was
+    /// given, so a mesh that later reuses the slot isn't drawn for it; the
+    /// count covers both, so the renderer's region is never too small.
+    #[test]
+    fn instances_remember_their_mesh_generation() {
+        let old = mesh(1);
+        let new = Handle::from_bits((2 << 32) | 1).unwrap();
+        let mut s = Instances::new();
+        s.add(old, Instance::default());
+        s.add(new, Instance::default());
+        assert_eq!(s.mesh_slots(), [[1, 1], [1, 2]]);
+        assert_eq!(s.per_mesh(), [0, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "belongs to a run")]
+    fn a_run_member_isnt_removed_alone() {
+        let mut s = Instances::new();
+        let run = s.add_run(mesh(0), 4);
+        let h = s.handle_in_run(run, 2).unwrap();
+        s.remove(h);
+    }
+
+    #[test]
+    fn a_clone_is_another_store() {
+        let mut s = Instances::new();
+        s.add(mesh(0), Instance::default());
+        let c = s.clone();
+        assert_ne!(c.id(), s.id());
+        assert_eq!((c.len(), c.per_mesh()), (1, s.per_mesh()));
+    }
+
+    #[test]
+    fn a_run_is_consecutive_hidden_and_writable() {
+        let mut s = Instances::new();
+        let a = s.add(mesh(0), Instance::default());
+        let b = s.add(mesh(0), Instance::default());
+        s.remove(a); // a free slot the run must not use
+        let run = s.add_run(mesh(1), 600);
+        assert_eq!((run.len(), s.len(), s.slots()), (600, 601, 602));
+        assert_eq!(s.per_mesh()[1], 600);
+        assert!(s.records()[2..].iter().all(|i| i.scale() == Vec3::ZERO));
+        for (i, slot) in s.run_mut(run).iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss, reason = "small")]
+            let x = i as f32;
+            *slot = Instance::new(Vec3::new(x, 0.0, 0.0));
+        }
+        let h = s.handle_in_run(run, 599).unwrap();
+        assert_eq!(h.index(), 601);
+        assert_eq!(s.get(h).unwrap().position().x, 599.0);
+        assert!(s.handle_in_run(run, 600).is_none());
+        assert!(s.remove_run(run));
+        assert!(!s.remove_run(run));
+        assert_eq!((s.len(), s.per_mesh()[1]), (1, 0));
+        assert!(s.get(h).is_none() && s.get(b).is_some());
+        assert!(s.handle_in_run(run, 0).is_none());
+        // Its slots are free again, and plain instances may use them.
+        let d = s.add(mesh(0), Instance::default());
+        assert!(d.index() >= 2);
+        assert!(s.remove(d));
+        // An empty run is harmless.
+        let none = s.add_run(mesh(1), 0);
+        assert!(none.is_empty() && s.run_mut(none).is_empty());
+        assert!(!s.remove_run(none));
+    }
+
+    #[test]
+    #[should_panic(expected = "was removed")]
+    fn writing_a_removed_run_panics() {
+        let mut s = Instances::new();
+        let run = s.add_run(mesh(0), 4);
+        s.remove_run(run);
+        let _ = s.run_mut(run);
+    }
+
+    /// D84: changes are tracked per 256-slot block and handed to the
+    /// renderer as merged runs.
+    #[test]
+    fn changes_are_tracked_by_block() {
+        let mut s = Instances::new();
+        let run = s.add_run(mesh(0), 1000);
+        assert!(s.take_counts_changed() && !s.take_counts_changed());
+        let (records, meshes) = s.dirty();
+        assert_eq!(runs(records, 1000), vec![0..1000]);
+        assert_eq!(runs(meshes, 1000), vec![0..1000]);
+        assert!(runs(records, 1000).is_empty(), "drained");
+
+        // One instance: its block.
+        let h = s.handle_in_run(run, 300).unwrap();
+        s.set(h, Instance::default());
+        // Two more blocks, not adjacent to it; the last one is cut short.
+        let h = s.handle_in_run(run, 999).unwrap();
+        s.set(h, Instance::default());
+        let h = s.handle_in_run(run, 0).unwrap();
+        s.set(h, Instance::default());
+        let (records, meshes) = s.dirty();
+        assert_eq!(runs(records, 1000), [0..512, 768..1000]);
+        assert!(runs(meshes, 1000).is_empty(), "no mesh changed");
+
+        // A removal changes only the mesh table.
+        let lone = s.add(mesh(0), Instance::default());
+        assert_eq!(lone.index(), 1000);
+        let (records, meshes) = s.dirty();
+        let _ = (runs(records, 1001), runs(meshes, 1001));
+        s.remove(lone);
+        assert!(s.take_counts_changed());
+        let (records, meshes) = s.dirty();
+        assert!(runs(records, 1001).is_empty());
+        assert_eq!(runs(meshes, 1001), vec![768..1001]);
+
+        // Rewriting the run marks all of it: whole blocks, so the slot
+        // after it (in its last block) goes too.
+        let _ = s.run_mut(run);
+        let (records, _) = s.dirty();
+        assert_eq!(runs(records, 1001), vec![0..1001]);
+    }
+
+    #[test]
+    fn with_capacity_adds_without_allocating() {
+        let mut s = Instances::with_capacity(5000);
+        let before = kiln_alloc::thread_stats();
+        let run = s.add_run(mesh(3), 4000);
+        for i in 0..1000 {
+            #[allow(clippy::cast_precision_loss, reason = "small")]
+            s.add(mesh(3), Instance::new(Vec3::splat(i as f32)));
+        }
+        let _ = s.run_mut(run);
+        let after = kiln_alloc::thread_stats();
+        assert_eq!(after.allocs - before.allocs, 0);
+    }
+}

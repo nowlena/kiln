@@ -19,6 +19,14 @@
 //! - [`Lines3d`] and [`LineRenderer`] (Phase 5): world-space lines drawn
 //!   through a camera, a fixed number of pixels wide.
 //! - [`TriangleRenderer`]: Phase 4's instanced triangles.
+//! - [`SceneTargets`] (Phase 10, D78): the HDR colour and depth images a
+//!   3D scene is drawn into (MSAA 4× by default), and the tonemap pass
+//!   that brings it to the screen. The runtime owns one for a game (D82).
+//! - [`MeshData`], [`Instances`] and [`MeshRenderer`] (Phase 10,
+//!   D74–D76): meshes in shared GPU buffers, instances as 48-byte records
+//!   that stay on the GPU and are sent only when changed, a compute pass
+//!   that culls them, and one indirect draw for all of it. Handles
+//!   ([`MeshHandle`], [`InstanceHandle`]) come from `kiln-core`.
 //! - [`GpuTimer`]: GPU time per pass, on the trace's "GPU" track (D41).
 //! - [`Camera`] (Phase 6): a first-person camera (position, yaw, pitch,
 //!   field of view) giving the view and projection matrices.
@@ -53,10 +61,42 @@
 //! # Ok::<(), kiln_render::RenderError>(())
 //! ```
 //!
+//! 3D, headless (a game gets the scene pass from the runtime instead):
+//!
+//! ```no_run
+//! use kiln_math::{Color, LinearRgba, Mat4, Vec3};
+//! use kiln_render::{
+//!     FrameEncoder, Gpu, Instance, Instances, MeshData, MeshRenderer, Offscreen, SceneTargets,
+//! };
+//! let gpu = Gpu::headless()?;
+//! let target = Offscreen::new(&gpu, 256, 256);
+//! let mut scene = SceneTargets::new(&gpu, target.format(), true);
+//! scene.resize(&gpu, 256, 256);
+//! let mut meshes = MeshRenderer::new(&gpu, scene.format());
+//! let cube = meshes.add_mesh(&gpu, &MeshData::cube());
+//! let mut instances = Instances::new();
+//! instances.add(cube, Instance::new(Vec3::ZERO).with_tint(Color::RED));
+//!
+//! let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1);
+//! let view_proj = proj * Mat4::look_at_rh(Vec3::new(0.0, 1.0, 4.0), Vec3::ZERO, Vec3::Y);
+//! let mut frame = FrameEncoder::new(&gpu, None);
+//! // Before the pass: send what changed, cull on the GPU (D81).
+//! meshes.prepare(&mut frame, &mut instances, &view_proj);
+//! {
+//!     let mut pass = frame.pass(scene.target(), Some(LinearRgba::BLACK), "scene");
+//!     meshes.draw(&mut pass);
+//! }
+//! {
+//!     let mut pass = frame.pass(target.target(), None, "tonemap");
+//!     scene.tonemap(&mut pass);
+//! }
+//! frame.submit();
+//! # Ok::<(), kiln_render::RenderError>(())
+//! ```
+//!
 //! ## Still to come
-//! - A depth buffer, meshes, materials and instances behind handles;
-//!   culling, sorting and batched submission (Phase 10); lighting and
-//!   shadows (Phase 16)
+//! - Materials and textures (Phases 11, 16); lighting and shadows
+//!   (Phase 16); instances interpolated on the GPU (Phase 12)
 //!
 //! ## Rules for this crate
 //! - **It never imports winit.** A window arrives as anything with raw
@@ -85,8 +125,13 @@ mod camera;
 mod canvas;
 mod frame;
 mod gpu;
+mod instances;
 mod lines3d;
+mod mesh;
+mod meshes;
 mod offscreen;
+mod ranges;
+mod scene;
 mod shader;
 mod spleen;
 mod surface;
@@ -98,25 +143,102 @@ pub use camera::Camera;
 pub use canvas::{Canvas, CanvasRenderer, GLYPH_ADVANCE, GLYPH_HEIGHT, LINE_HEIGHT};
 pub use frame::{DrawCounts, FrameEncoder, Pass};
 pub use gpu::{DeviceType, Gpu, GpuInfo};
+pub use instances::{Effects, Instance, InstanceHandle, InstanceRun, Instances};
 pub use lines3d::{LineRenderer, Lines3d};
+pub use mesh::{Mesh, MeshData, MeshHandle, Vertex};
+pub use meshes::{Light, MeshRenderer, MeshStats};
 pub use offscreen::Offscreen;
+pub use scene::{SceneTargets, Tonemap};
 pub use surface::{Acquired, PresentMode, Surface, SurfaceSettings};
 pub use timer::{GpuFrameTime, GpuTimer, MAX_TIMED_PASSES};
 pub use triangles::{Triangle, TriangleRenderer};
 
 use std::fmt;
 
-/// The pixel format of a target. Pipelines are built for one format and
-/// can only draw into targets of that format.
+/// What kind of target a pipeline draws into: its pixel format, whether it
+/// has a depth buffer, and how many samples each pixel has (MSAA). A
+/// renderer is built for one of these and can only draw into targets that
+/// match (D82).
+///
+/// A game meets two: the *screen* format (the window's image, no depth)
+/// and the *scene* format (HDR colour with depth, [`SceneTargets`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetFormat(pub(crate) wgpu::TextureFormat);
+pub struct TargetFormat {
+    pub(crate) color: wgpu::TextureFormat,
+    pub(crate) depth: bool,
+    pub(crate) samples: u32,
+}
+
+/// The depth buffer's format (D78): 32-bit float, used reversed (D5).
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// How a pipeline uses the depth buffer, where the target has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthUse {
+    /// Solid things: hidden behind nearer ones, and hiding farther ones.
+    TestAndWrite,
+    /// See-through or soft-edged things (lines): hidden behind nearer
+    /// solid things, but hiding nothing.
+    Test,
+    /// 2D: always on top.
+    Ignore,
+}
+
+impl TargetFormat {
+    /// A plain colour target: no depth, one sample.
+    pub(crate) const fn color_only(color: wgpu::TextureFormat) -> TargetFormat {
+        TargetFormat {
+            color,
+            depth: false,
+            samples: 1,
+        }
+    }
+
+    /// Whether targets of this format have a depth buffer.
+    #[must_use]
+    pub fn has_depth(self) -> bool {
+        self.depth
+    }
+
+    /// Samples per pixel: 1, or 4 with MSAA.
+    #[must_use]
+    pub fn samples(self) -> u32 {
+        self.samples
+    }
+
+    /// The pipeline's depth state for this target: `None` without a depth
+    /// buffer. Reversed depth (D5): nearer is *greater*.
+    pub(crate) fn depth_state(self, depth: DepthUse) -> Option<wgpu::DepthStencilState> {
+        self.depth.then(|| wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth == DepthUse::TestAndWrite),
+            depth_compare: Some(match depth {
+                DepthUse::TestAndWrite | DepthUse::Test => wgpu::CompareFunction::GreaterEqual,
+                DepthUse::Ignore => wgpu::CompareFunction::Always,
+            }),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        })
+    }
+
+    /// The pipeline's multisample state for this target.
+    pub(crate) fn multisample(self) -> wgpu::MultisampleState {
+        wgpu::MultisampleState {
+            count: self.samples,
+            ..Default::default()
+        }
+    }
+}
 
 /// Something to draw into this frame: a window's held buffer
-/// ([`Surface::target`]) or an [`Offscreen`] picture. Borrowed for one
-/// frame.
+/// ([`Surface::target`]), an [`Offscreen`] picture, or the scene's HDR
+/// target ([`SceneTargets::target`]). Borrowed for one frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Target<'a> {
     pub(crate) view: &'a wgpu::TextureView,
+    /// With MSAA: where the samples are averaged into when the pass ends.
+    pub(crate) resolve: Option<&'a wgpu::TextureView>,
+    pub(crate) depth: Option<&'a wgpu::TextureView>,
     pub(crate) format: TargetFormat,
     pub(crate) width: u32,
     pub(crate) height: u32,

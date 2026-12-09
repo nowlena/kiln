@@ -80,7 +80,9 @@ impl Offscreen {
     pub fn target(&self) -> Target<'_> {
         Target {
             view: &self.view,
-            format: TargetFormat(FORMAT),
+            resolve: None,
+            depth: None,
+            format: TargetFormat::color_only(FORMAT),
             width: self.width,
             height: self.height,
         }
@@ -89,7 +91,7 @@ impl Offscreen {
     /// The format to build pipelines for.
     #[must_use]
     pub fn format(&self) -> TargetFormat {
-        TargetFormat(FORMAT)
+        TargetFormat::color_only(FORMAT)
     }
 
     /// Width and height in pixels.

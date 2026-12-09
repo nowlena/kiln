@@ -4,7 +4,7 @@
 //! operation. Best-of-N filters out interruptions from the OS. Inputs pass
 //! through `black_box` so the compiler can't precompute the answers.
 
-use kiln_math::{Mat4, Quat, Rng, Vec3, Vec4, sin_cos};
+use kiln_math::{Frustum, Mat4, Quat, Rng, Vec3, Vec4, sin_cos};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -86,6 +86,20 @@ fn main() {
             black_box(black_box(mvp).inverse());
         }
     });
+    bench("Frustum::from_view_proj", 1000, || {
+        for _ in 0..1000 {
+            black_box(Frustum::from_view_proj(black_box(&mvp)));
+        }
+    });
+    let frustum = Frustum::from_view_proj(&(proj * view));
+    bench("Frustum::intersects_sphere, over a slice", N, || {
+        let f = black_box(frustum);
+        let mut visible = 0u32;
+        for p in black_box(&points) {
+            visible += u32::from(f.intersects_sphere(*p, 0.5));
+        }
+        black_box(visible);
+    });
     bench("Mat4::from_scale_rotation_translation", 1000, || {
         for i in 0..1000u16 {
             black_box(Mat4::from_scale_rotation_translation(
@@ -94,6 +108,26 @@ fn main() {
                 Vec3::splat(f32::from(i)),
             ));
         }
+    });
+    // D80/D86: the same constructor in a loop over arrays, as a renderer
+    // that builds a matrix per object would call it.
+    let quats: Vec<Quat> = (0..N)
+        .map(|_| {
+            let axis = Vec3::new(
+                rng.range_f32(-1.0, 1.0),
+                rng.range_f32(-1.0, 1.0),
+                rng.range_f32(0.1, 1.0),
+            );
+            Quat::from_axis_angle(axis.normalize(), rng.range_f32(0.0, 6.0))
+        })
+        .collect();
+    let mut mats = vec![Mat4::IDENTITY; N];
+    bench("  ... over slices, into a slice of Mat4", N, || {
+        let (points, quats) = (black_box(&points), black_box(&quats));
+        for ((m, &p), &q) in mats.iter_mut().zip(points).zip(quats) {
+            *m = Mat4::from_scale_rotation_translation(Vec3::splat(1.5), q, p);
+        }
+        black_box(&mut mats);
     });
 
     println!("trig (kiln's deterministic versions vs std):");

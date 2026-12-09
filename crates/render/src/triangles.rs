@@ -222,14 +222,14 @@ fn pipeline(
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: format.0,
+                    format: format.color,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            depth_stencil: format.depth_state(crate::DepthUse::Ignore),
+            multisample: format.multisample(),
             multiview_mask: None,
             cache: None,
         })

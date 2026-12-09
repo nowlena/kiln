@@ -4213,7 +4213,7 @@ Unity BatchRendererGroup
 
 ---
 
-## D75. Instance data: 48 bytes, position + rotation + scale + two per-instance values, in a storage buffer; uploads are paid per byte
+## D75. Instance data: 48 bytes, position + rotation + scale + tint + four per-instance values, in a storage buffer; uploads are paid per byte
 
 *2026-12-09, Phase 10 research.* Same programs and machine as D74.
 
@@ -4576,3 +4576,383 @@ Linux, idle machine; the Windows `.exe`s agreed within 10%):
   D2 measured point transforms, not constructors). If `native` keeps
   losing on code the engine runs every frame, the development default
   changes to `x86-64-v3` (a new decision, not a silent edit of D2).
+
+---
+
+## D81. Mesh drawing is two steps: prepare on the frame, then draw in the pass
+
+*2026-12-09, review before the Phase 10 build.* No measurement: this is
+about what wgpu allows.
+
+**Problem:** every renderer so far has one call, `draw(&mut pass, ..)`.
+But a `Pass` keeps the frame's command encoder locked until it is
+dropped (`frame.rs`), so nothing else can be recorded while it is open.
+D74's cull is a compute pass that must run *before* the scene's render
+pass.
+
+**Decision:**
+- The mesh renderer has **`prepare(&mut frame, &view)`**, called before
+  the scene pass opens: it uploads changed instances, resets the
+  indirect counts and records the cull pass. Then **`draw(&mut pass)`**
+  inside the pass records the multi-draw. `draw` panics if this frame
+  wasn't prepared.
+- `FrameEncoder` gains a (crate-private) way to record a timed compute
+  pass, so the cull shows on the trace's GPU track like any pass.
+- One view per `prepare` for now. A second view (shadows in Phase 16,
+  split screen) needs its own visible list and indirect arguments; the
+  buffers are grouped in a per-view struct so that is an addition, not a
+  rewrite.
+
+---
+
+## D82. The runtime owns the scene targets; the game asks for `ctx.scene_pass()`
+
+*2026-12-09, review before the Phase 10 build.*
+
+**Problem:** D78 needs three stages (HDR scene with depth and MSAA, the
+tonemap, then 2D on the screen image), but `RenderCtx::pass` draws
+straight into the window, and `Game::setup_gpu` is told one format. And
+debug shapes must be depth-tested against the scene (D53, D78), yet the
+overlay draws them in its own pass after the game's.
+
+A second pass into the MSAA target for the debug shapes would resolve
+all 4× samples twice. Drawing them at the end of the game's own scene
+pass costs nothing extra.
+
+**Decision:**
+- **The runtime owns the scene targets** (MSAA colour, resolve colour,
+  depth) and the tonemap. They are rebuilt on resize and after a lost
+  GPU. Headless frames get the same, so tests draw what a window does.
+- **`ctx.scene_pass(clear, name)`** opens the HDR, depth-tested pass.
+  When the game drops it, the runtime draws the debug shapes into it,
+  then ends it. One scene pass a frame. The first screen pass after it
+  (or the overlay's) runs the tonemap first; a frame with no scene pass
+  runs none, so a 2D-only game pays nothing.
+- **`ctx.pass(clear, name)`** stays: a pass into the screen image, for
+  HUDs. Order in a frame: scene pass, then screen passes.
+- A pipeline is built for a **`TargetFormat`** (the existing name was
+  kept; it grew from one colour format into three parts): colour format,
+  depth or not, sample count. `setup_gpu` is given two: `scene` and `screen`.
+  `Pass::check_format` compares all three parts.
+- The `Config` MSAA switch (D78) picks 4 or 1 samples.
+
+---
+
+## D83. After a lost GPU: the renderer re-sends instances; the game re-adds meshes
+
+*2026-12-09, review before the Phase 10 build.*
+
+**Problem:** D74 uploads an instance only when it changes. After a lost
+GPU (D46) everything on the GPU is gone, and `setup_gpu` runs again.
+
+**Decision:**
+- **Instances live in an `Instances` store that is plain memory**, owned
+  by the game (no GPU inside): the 48-byte records, the batch numbers and
+  what has changed. The copy is needed anyway to upload in blocks
+  (D75); 100,000 instances are 5.2 MB. The mesh renderer's `prepare`
+  reads it. A new renderer sees a store it has never uploaded and sends
+  all of it: **instance handles survive a lost GPU.**
+- **Meshes are re-added in `setup_gpu`**, as renderers are rebuilt
+  today. The mesh store hands out the same handles for the same order
+  of `add` calls into a fresh store, but a game should simply keep the
+  new ones. Keeping a second copy of every mesh in normal memory would
+  double mesh memory for an event that happens about never; Phase 11's
+  asset store will reload from disk instead.
+- Simulation state never holds GPU objects, so a replay is unaffected.
+
+---
+
+## D84. Instances are written in bulk as well as one by one
+
+*2026-12-09, review before the Phase 10 build.*
+
+**Problem:** D74 is tuned for scenery that never moves. The first game
+(a shoot-'em-up) is the opposite: every bullet and enemy changes every
+tick. D75 measured the fast way to send 100,000 changed records: build
+them in normal memory on the pool, copy in blocks (284 µs, against 770
+one at a time through `write_buffer`).
+
+**Decision:**
+- `Instances::set(handle, ..)` for the odd change, and **`Instances::
+  write(first.., |i, record|)`-style bulk calls over a run of slots**,
+  on the job pool, for crowds. Slots handed out together by
+  `add_many` are next to each other, so a crowd is one run.
+- **Changes are tracked as one dirty range per 256-slot block** (a bit
+  per block, 12 KB of records each): the upload copies whole dirty
+  blocks, merged when adjacent, which keeps every copy ≥ 12 KB and
+  usually far bigger (D75's "blocks of ≥ 16 KB" rule, near enough).
+  Changing one instance sends its block: 12 KB, ~0.5 µs.
+- Until Phase 12 interpolates on the GPU (D75), a game that wants
+  smooth motion between ticks writes the blended position each frame.
+  That is the cost D75 measured, and the sandbox's crowd shows it.
+- The build's benchmark records: nothing changed, 1% changed, all
+  changed, at 100,000.
+
+---
+
+## D85. The no-`INDIRECT_FIRST_INSTANCE` path can be forced, so tests run it
+
+*2026-12-09, review before the Phase 10 build.*
+
+Every GPU kiln is tested on has the feature (D74); only OpenGL lacks it.
+A path no machine runs is a path that rots.
+
+**Decision:** `KILN_NO_FIRST_INSTANCE=1` (read once when the GPU opens)
+makes kiln behave as if the feature were missing: one indirect draw per
+batch, the region's start passed as a dynamic uniform offset. The GPU
+tests draw the same scene both ways and compare the pictures and the
+visible counts.
+
+Also from the review:
+- `Gpu::open` computed "can time the GPU" as "any feature was
+  requested": it now checks `TIMESTAMP_QUERY` itself.
+- The "GPU's visible count equals the CPU's" test (D74) demands exact
+  agreement only for spheres farther than a small margin from every
+  plane; the handful nearer may differ by rounding on another driver,
+  and are counted and bounded instead.
+- GPU tests use small scenes and targets (llvmpipe is a CPU); the
+  100,000-cube scene belongs to the benchmark and the window.
+- D80's matrix question no longer gates the build: the 48-byte instance
+  (D75) has no matrix built on the CPU. It is time-boxed, after the
+  renderer works.
+
+---
+
+## D86. Why AVX-512 builds matrices slowly: scatter stores. `native` stays
+
+*2026-12-09, Phase 10 build (D80's to-do, time-boxed).*
+`cargo bench -p kiln-math`, compiled five ways (ns per operation):
+
+| | `native` | `x86-64-v3` | `x86-64-v4` | `znver3` | `native`, 256-bit only |
+|---|---|---|---|---|---|
+| `Mat4::from_scale_rotation_translation`, one at a time | 2.01 | 2.06 | | | 2.03 |
+| The same in a loop over slices, into a `&mut [Mat4]` (new row) | **3.72** | **1.93** | 3.63 | 1.90 | 3.80 |
+| `Mat4 * point` over a slice | 0.20 | 0.46 | | | 0.22 |
+| `Frustum::intersects_sphere` over a slice | 0.23 | 0.48 | | | 0.36 |
+| `Mat4::inverse` | 12.6 | 21.7 | | | |
+| `kiln sin_cos` over a slice | 0.53 | 0.83 | | | |
+
+- The constructor itself is the same speed everywhere. **Only the loop
+  that fills an array of matrices is slow**, and with any AVX-512 target
+  (`x86-64-v4` too), at any vector width. `x86-64-v3` tuned for this CPU
+  (`-Z tune-cpu=znver5`) is fast: it is the instructions, not the tuning.
+- The cause, read from the binary: with AVX-512 the compiler builds 16
+  matrices at once and writes them out with **scatter instructions**
+  (`vscatterqps`, 48 of them in the benchmark), one float at a time
+  across the 16 results. Scatters are slow on this CPU. Without AVX-512
+  there is no scatter instruction, so the compiler writes each matrix
+  whole.
+- The same thing shows in the mesh benchmark's "write" column (D88):
+  moving 100,000 instances' positions in place takes 128 µs under
+  `native`, 58 µs under `x86-64-v3`.
+- Everything else kiln-math does per frame is 1.5–2.3× *faster* under
+  `native`.
+
+**Decision:**
+- **`native` stays the development default** (D2). The slow case is one
+  loop shape, not matrices in general, and the mesh renderer never runs
+  it: instances are position + quaternion + scale records and the GPU
+  builds the matrices (D75).
+- D80's rule holds: CPU benchmarks run both ways, `x86-64-v3` decides.
+- If a later phase needs an array of matrices per frame (skinning,
+  Phase 17), measure that loop both ways first; writing each result
+  through a local `[f32; 16]` copy is the first thing to try.
+- kiln-core's `Pool::get`: 0.86 ns `native`, 0.48 ns `x86-64-v3` (a
+  plain index: 0.20); the rest of its rows agree within 10%.
+
+---
+
+## D87. Phase 10 as built
+
+*2026-12-09.* What D74–D85 became in code.
+
+**`kiln-core`** (new, layer 0, no dependencies): `Handle<T>` (a `u32`
+index + a `NonZeroU32` generation: 8 bytes, and `Option<Handle>` is 8
+too) and `Pool<T>` (slots with an intrusive free list; a slot whose
+generation reaches `u32::MAX` is retired; `insert_at_end` for stores
+that want runs of neighbours). 14 unit tests, 4 randomized property
+tests (a stale handle never matches, against a model).
+
+**`kiln-math`**: `Frustum` (5 planes with unit normals from a reversed,
+infinite view-projection; `signed_distance`, `intersects_sphere`,
+`contains_point`).
+
+**`kiln-render`:**
+- `TargetFormat` is now three parts: colour format, depth or not, sample
+  count. Every pipeline is built for one and `Pass::check_format`
+  compares all three. `Target` carries its resolve and depth views.
+- `SceneTargets` (D78): `Rgba16Float` colour (MSAA 4× with a resolve
+  target, or 1×), `Depth32Float` cleared to 0 and compared with
+  `GreaterEqual`; `tonemap(&mut pass)` draws it into the screen with PBR
+  Neutral, ACES or a plain clamp (`Tonemap`), and an exposure.
+- `MeshData` and `Vertex` (D76): 24 bytes, octahedral normal in two
+  `i16`s; `cube()`, `sphere(segments, rings)`, `plane(cells)` in strip
+  order; `bounding_sphere()`.
+- `Instances` (D75, D83, D84): the game's plain-memory store of 48-byte
+  `Instance`s behind handles; `add`, `set`, `remove`, `set_mesh`, and
+  runs (`add_run`, `run_mut`) for bulk writes from the job pool. Changes
+  are tracked per block of 256 slots. `Effects { decay, glow, flash }`
+  names three of the four per-instance values.
+- `MeshRenderer` (D74, D81): `add_mesh` / `replace_mesh` / `remove_mesh`
+  into one shared vertex buffer and two index pools (`u16`, `u32`) with
+  a first-fit range allocator; `prepare(&mut frame, &mut instances,
+  &view_proj)` uploads changed blocks (neighbouring blocks joined into
+  one copy through the staging belt) and records the cull compute pass;
+  `draw(&mut pass)` is one `multi_draw_indexed_indirect` per index
+  width. A batch is a mesh that has instances. `stats()` gives the
+  GPU's own counts a few frames late, without waiting.
+- Shaders: `cull.wgsl` (64 per workgroup, sphere against 5 planes,
+  atomic counts into per-batch regions of a visible list), `mesh.wgsl`
+  (matrix from position/quaternion/scale, Lambert + ambient, the tint
+  and the effect values), `tonemap.wgsl`.
+- Without `INDIRECT_FIRST_INSTANCE` (or `KILN_NO_FIRST_INSTANCE=1`, or
+  `MeshRenderer::draw_batch_by_batch`): one indirect draw per batch with
+  a dynamic uniform offset saying where its region starts (D85).
+
+**`kiln-runtime`** (D82): owns the `SceneTargets`. `Game::setup_gpu(gpu,
+formats)` is given `Formats { scene, screen }`; `ctx.scene_pass(clear,
+name)` opens the HDR pass and draws the debug shapes into it when the
+game drops it (so they are hidden behind meshes); the first screen pass
+after it, or the overlay's, runs the tonemap. `Config::msaa`
+(`KILN_MSAA=0`), `ctx.set_tonemapping`.
+
+**The sandbox:** 100,000 lit cubes round the old wireframe grid, a
+ground plane, and on **C** the crowd as 100,000 lit balls rewritten by
+the job pool and re-sent whole every frame, drawn between their last two
+ticks from position and velocity. No simulation state changed: the
+recorded flight still replays bit for bit.
+
+**Differences from the research decisions:**
+- D76 said mesh uploads go through the staging belt. They use
+  `queue.write_buffer`: a mesh is added at load time, not per frame.
+- D74's "the GPU's visible count equals the CPU `Frustum`'s exactly" is
+  tested with a margin: a sphere within 1 mm of a plane may round either
+  way on another GPU. On llvmpipe, the RTX on Vulkan and on DX12 no
+  sphere of the 5,000 landed in the margin and the counts were equal.
+- Dirty blocks: a change anywhere in a block of 256 sends the block
+  (12 KB). 1,000 scattered changes can therefore cost as much as
+  changing everything (D88): things that move should be added together.
+- The readback buffer for `stats()` needed `MAP_READ | COPY_DST` only
+  (wgpu refuses `COPY_SRC` with it).
+- A bug fixed on the way: `Gpu` reported GPU timestamps as available
+  from the adapter's features, not the device's.
+
+**Tests added:** 26 GPU tests in `kiln-render` (8 new: tonemap, lines
+in the scene with and without MSAA, a lit cube hiding what is behind
+it, instances following their store through set/remove/runs/a new
+renderer, meshes added/replaced/removed including a 66,049-vertex
+`u32` mesh, GPU against CPU culling from four cameras, batch-by-batch
+against multi-draw pixel for pixel, the effect values), all passing on
+llvmpipe and on the RTX under Vulkan and DX12. The sandbox's
+`zero_alloc` draws the field and (for 12 frames) the crowd: kiln 0
+allocations.
+
+**wgpu's allocations** rose with the passes a frame has: 176–183 a
+frame in `zero_alloc` (was 144–148), 195–252 in the window. The test's
+budget went from 150 to 260.
+
+**Not built:** materials beyond the one built-in (Phase 16), GPU
+interpolation of instances between ticks (Phase 12, D75), distance
+buckets (D77).
+
+**Not checked by hand at the machine yet:** flying through the field in
+the window, C for the crowd, resizing with the scene targets, MSAA off.
+
+---
+
+## D88. Phase 10 measurements
+
+*2026-12-09.* `cargo bench -p kiln-render --bench meshes` on the RTX
+5070 Ti, native Windows `.exe`, idle machine. D74's scene: 100,000 cubes
+in a 400 × 40 × 400 m box, 1920 × 1080, HDR + MSAA 4× + tonemap; p50 of
+200 frames. "CPU" is kiln's whole frame: `prepare`, both passes, submit.
+
+| Nothing changed | Visible | Vulkan CPU | Vulkan GPU | DX12 CPU | DX12 GPU |
+|---|---|---|---|---|---|
+| forward (in the field) | 22,964 | 42–51 µs | 209 µs | 79–84 µs | 190 µs |
+| overview (all in view) | 100,000 | 52 µs | 544 µs | 79 µs | 528 µs |
+| sky (looking away) | 757 | 42 µs | 104 µs | 79 µs | 90 µs |
+| the cull alone | | 22 µs | **1.4 µs** | 33 µs | **5.4 µs** |
+| forward, no MSAA | 22,964 | 40–43 µs | 147 µs | 70–75 µs | 143 µs |
+| overview, no MSAA | 100,000 | 43 µs | 481 µs | 74 µs | 474 µs |
+
+| Instances changed (forward) | game writes | Vulkan CPU | DX12 CPU |
+|---|---|---|---|
+| 1,000 side by side (4 blocks) | 2.7 µs | 55–63 µs | 95 µs |
+| 1,000 scattered (every block) | 3.5–6.9 µs | 220 µs | 257 µs |
+| all 100,000 (4.8 MB) | 128 µs (`x86-64-v3`: 58) | 209 µs | 255 µs |
+
+| Batches (overview) | Vulkan CPU | Vulkan GPU | DX12 CPU | DX12 GPU |
+|---|---|---|---|---|
+| 1 mesh, one multi-draw | 52 µs | 544 µs | 79 µs | 528 µs |
+| 8 meshes of 12,500 | 43 µs | 516 µs | 79 µs | 490 µs |
+| 8, batch by batch (D85) | 47 µs | 516 µs | 86 µs | 491 µs |
+| 200 meshes, one multi-draw | 47 µs | 375 µs | 82 µs | 362 µs |
+| 200, batch by batch | 79 µs | 384 µs | 148 µs | 363 µs |
+
+- **The roadmap's question, culling on and off while looking away:**
+  100,000 drawn costs 544 µs of GPU; looking at the sky, 104 µs. The
+  cull itself is 1.4 µs (Vulkan) or 5.4 µs (DX12), as D74 measured.
+- **D74's open question is closed: DX12 is not slower.** With the real
+  renderer one big draw takes 528 µs on DX12 against 544 µs on Vulkan.
+  The research's 2× was its scratch program's, not DX12's. DX12 costs
+  ~35 µs more CPU a frame (submit), as in every phase. Vulkan stays the
+  Windows default.
+- **Uploading everything costs ~165 µs** for 4.8 MB (about 29 GB/s,
+  D75's bandwidth figure); an unchanged frame uploads nothing.
+- MSAA 4× costs 47–63 µs of GPU here (+13–42%).
+- The fallback path costs CPU per batch (~0.16 µs Vulkan, ~0.33 µs
+  DX12), nothing on the GPU.
+- wgpu allocates ~130 times a frame in this benchmark; kiln 0.
+- `x86-64-v3` build (Vulkan): the same within 10%, except the game's
+  write loop (D86) and the full upload (249 µs against 209).
+
+**The sandbox in its window** (RTX, Vulkan, `KILN_UNCAPPED=1`, release,
+1,500 frames, 100,000 cubes + ground + grid + overlay): **2,920 frames a
+second**; frame p50 0.298 ms, p99 0.719 ms; GPU p50 0.272 ms; kiln 0
+allocations a frame, wgpu 195–252. The 60 fps budget is 16.7 ms.
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.38 s | 0.38 s | 0.40 s | 0.39 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.45 s | 0.44 s | 0.47 s | 0.45 s | 5 s |
+| Engine (`crates/render/src/meshes.rs`) | 0.60 s | 0.60 s | 0.61 s | 0.60 s | 5 s |
+| Engine (`crates/core/src/pool.rs`) | 0.62 s | 0.62 s | 0.63 s | 0.62 s | 5 s |
+
+---
+
+## D89. Phase 10 review before the commit: four fixes
+
+*2026-12-09.* A read-through of the whole Phase 10 change before it was
+committed. Two of the findings were proved with a GPU test before being
+fixed; the test now asserts the right behaviour.
+
+| Finding | Effect before | Fix |
+|---|---|---|
+| The GPU knew each instance's mesh *slot* only, and `Instances` kept one generation per slot | An instance of a removed mesh drew as whatever mesh took over its slot (4 visible where 3 were live); one instance added with a stale mesh handle hid every instance of the slot's new mesh (2 visible where 3 were) | Each instance's GPU mesh entry is `(slot, generation)`, 8 bytes; the batch carries the live mesh's generation and the cull compares them. Per-mesh counts cover every generation, so a region of the visible list may be a little big, never too small (no overflow). A slot whose only instances are stale keeps a batch that draws 0 |
+| `remove(handle_in_run(..))` freed one slot of a run | The next `add` could take it, and `run_mut` then handed that unrelated instance to the crowd's writer | Removing a run member alone panics ("remove the run with `remove_run`, or hide it with scale 0") |
+| `#[derive(Clone)]` on `Instances` copied its identity | A renderer switching between a store and its clone wouldn't resend it | A clone gets a new id |
+| The runtime resized the scene targets every frame | A 2D-only game held ~116 MB of video memory at 1080p (~460 MB at 4K) for a scene it never drew; D82's "a 2D game pays nothing" was true of GPU time only | The targets are made on the first `scene_pass` |
+
+Smaller ones: `stats()` kept the last counts forever once nothing was
+left to draw (now zeros); a scale of 0 on one axis gave NaN normals (now
+treated as nearly 0). Documented, not changed: a mirrored (negative)
+scale draws inside out; a store keeps its slots after `clear()` and new
+runs take fresh ones at the end, so a game that rebuilds runs per level
+should use a new store.
+
+**Cost of the mesh fix** (D88's benchmark, RTX, idle): the cull reads 8
+bytes more per instance: 1.4 → 1.5 µs (Vulkan), 5.4 → 5.7 µs (DX12) for
+100,000. Draw and frame times unchanged within noise.
+
+**Checked and found sound:** the pool's retire-on-wrap and `clear`; the
+range allocator (even `u16` index runs keep 4-byte-aligned writes); the
+upload order (buffer growth submits its copy after pending writes, new
+writes land after it); the per-frame reset of the indirect counts; the
+non-blocking stats readback; `instance_index` including `first_instance`;
+the inverse-transpose normal; the tint's byte order; MSAA colour and depth
+discarded after the single scene pass (a second scene pass would need
+them stored: Phase 16's transparency must change that).
+

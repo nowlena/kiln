@@ -31,8 +31,15 @@ const CHECKED: u64 = 200;
 /// The frame F12 is pressed in.
 const EXPORT_AT: u64 = 100;
 /// wgpu's own allocations per frame must stay under this (D22 measured
-/// 36–104 in a window; offscreen with one draw it is fewer).
-const RENDERER_BUDGET: u64 = 150;
+/// 36–104 in a window). They grow with the passes a frame has: Phase 10
+/// added the cull pass, the scene's targets, the tonemap pass and wgpu's
+/// own check of the indirect draws (measured 182 here on llvmpipe).
+const RENDERER_BUDGET: u64 = 260;
+/// The frames C is pressed in: the crowd is drawn between them.
+const CROWD_FRAMES: (u64, u64) = (40, 52);
+/// Cubes in the field for this test: llvmpipe is a CPU, and the
+/// allocation counts don't depend on how many there are.
+const FIELD: usize = 4_000;
 
 fn main() {
     let before = kiln::alloc::stats().allocs;
@@ -53,6 +60,7 @@ fn main() {
     let mut sandbox = Sandbox::new();
     // The swarm too, so every renderer draws.
     sandbox.show_triangles(true);
+    sandbox.set_field(FIELD);
     // The sandbox's own config: the overlay is shown.
     let config = sandbox::config();
     assert!(config.overlay);
@@ -84,6 +92,10 @@ fn main() {
         // F12: the runtime takes it (the game never sees it) and exports
         // the trace on a thread, allocating only in `Scope::Dev` (D54).
         input.key_event(Key::F12, i == EXPORT_AT);
+        // C: the crowd is shown for a while, so 100,000 instances are
+        // rewritten on the pool and re-sent every frame (D84), then hidden
+        // again. (Not for the whole run: llvmpipe draws them slowly.)
+        input.key_event(Key::C, i == CROWD_FRAMES.0 || i == CROWD_FRAMES.1);
         {
             let t = target.as_ref().map(Offscreen::target);
             let mut frame = Frame::headless(&input, gpu.as_ref(), t, window, dt, i);
@@ -151,6 +163,13 @@ fn main() {
     assert!(bytes > 10_000, "{} is only {bytes} bytes", file.display());
     let _ = std::fs::remove_file(&file);
     drop(runner);
+    if gpu.is_some() {
+        // The meshes drew, and the GPU's counts came back (D74).
+        let stats = sandbox.mesh_stats();
+        assert_eq!(stats.instances as usize, 1 + FIELD + sandbox::MONSTERS);
+        assert!(stats.visible > 0 && stats.triangles > 0, "{stats:?}");
+        assert_eq!(stats.batches, 3, "cubes, the crowd's balls, the ground");
+    }
     // Exactly the whole ticks in the frames' total time (D45).
     let frames = AllocSummary::WARM_UP + CHECKED;
     let expected = u128::from(frames) * dt.as_nanos() * 60 / 1_000_000_000;
