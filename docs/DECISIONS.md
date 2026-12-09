@@ -6583,3 +6583,350 @@ on Linux and Windows, on 1, 2, 4 and 8 threads.
 | Engine (`crates/world/src/store.rs`) | 0.50 s | 0.49 s | 0.51 s | 0.51 s | 5 s |
 | Engine (`crates/assets/src/lib.rs`) | 0.50 s | 0.51 s | 0.53 s | 0.53 s | 5 s |
 | Engine (`crates/format/src/file.rs`) | 0.75 s | 0.76 s | 0.73 s | 0.76 s | 5 s |
+
+---
+
+## D116. Moving things: a uniform grid over the ground, rebuilt every tick from the game's stores
+
+*2026-12-09, Phase 13 research.*
+
+**Question:** which broad phase finds the pairs of moving things that
+touch (monsters in a crowd, bullets and enemies), from 1,000 to 100,000
+of them? The candidates: a uniform grid, sort-and-sweep (SAP), a
+dynamic bounding-volume tree (what Box2D v3, Jolt and rapier 0.27+ use),
+a tree rebuilt every tick.
+
+**Evidence** (scratch program `physics`, module `broad`: release, thin
+LTO, mimalloc v2, `x86-64-v3`, idle machine, best of 30 ticks. Bodies
+are spheres of radius 0.3–0.6 m on the ground moving 3 m/s (5 cm a
+tick); "crowd" packs them at 1.5 m² each, "+1% big" makes 1% of them
+3 m wide (bosses, towers), "sparse" puts them in 40 packs over a 2 km ×
+2 km world. Every method returns the same pair set, checked against
+brute force or the grid; µs per tick for every overlapping pair):
+
+| µs per tick | 1,000 | 10,000 | 100,000 | +1% big, 10,000 | +1% big, 100,000 | sparse, 10,000 | sparse, 100,000 |
+|---|---|---|---|---|---|---|---|
+| Brute force | 318 | | | | | | |
+| **Grid, dense cells (counting sort)** | **21** | **248** | **2,615** | **269** | **3,226** | 2,226 | 5,228 |
+| … pairs on the job pool (8 threads) | 9 ¹ | **151** | **975** | 164 | 1,595 | 1,276 | 2,633 |
+| **Grid, sorted cell keys** (no per-cell memory) | 26 | 327 | 3,465 | | | **262** | **3,189** |
+| … pairs on the job pool | 15 | 197 | 1,479 | | | **174** | **1,209** |
+| Grid, cells hashed into buckets | 12 | 609 | 7,896 | | | 488 | 6,902 |
+| Sort and sweep on X (insertion sort kept between ticks) | 44 | 800 | | 867 | | 353 | 9,915 |
+| parry 0.31 BVH, driven as rapier 0.36's `BroadPhaseBvh` (fat leaves, refit, incremental optimise) | 54 | 655 | 7,234 | 766 | 8,396 | 648 | 9,757 |
+| parry BVH rebuilt each tick (binned / PLOC) | 152 / 483 | 2,427 / 5,453 | 29,146 / 63,079 | | | | |
+
+¹ Best run; the median at 1,000 is 49 µs: waking the workers costs
+more than the work, so small counts stay on one thread.
+
+- **The grid wins every packed case by 2.6–2.8× over the tree** that
+  rapier, Box2D and Jolt use, and the tree's "new pairs only" mode
+  (change detection) didn't help here: everything moves every tick. A
+  tree pays off for big static worlds where most things sleep, which
+  kiln's games don't have (their static level is a separate structure,
+  D117).
+- **Sort and sweep collapses in 2D crowds** (O(n√n): the sweep on X sees
+  every body in a strip of the whole world) and the hashed grid loses
+  its memory order (neighbour cells land in random buckets): 3× slower
+  than the dense grid when packed.
+- **A dense grid needs its bounds filled:** sparse 10,000 spends 982 µs
+  clearing 2.8 million mostly empty cells. Sorting the bodies by cell
+  key (a two-pass radix sort) needs no per-cell memory: the right-hand
+  cell follows in the order, and the next row's three cells are found
+  by a cursor that only moves forward. It is 1.3× slower than dense
+  cells when packed and 8.5× faster when sparse.
+- **Where the time goes:** at 100,000 the dense grid's build (counting
+  sort) is 490 µs and the pair loop ~2.1 ms, about 4 ns per pair test.
+  It is bound by mispredicted short loops, not memory: cells of 1.6 or
+  2.4 m (more tests, fewer loops) cost the same, and a branchless write
+  saves 20%.
+- **Range queries** (200 towers, 9 m reach, 30,000–37,000 found):
+  35–66 µs on the grid.
+- **Big things** (wider than half a cell) are kept aside and test the
+  cells they cover; 1% big costs +8–23%.
+- **Parallel and deterministic:** the pair loop splits into 64 bands of
+  rows (or of the sorted order); each band writes its own list and the
+  lists are joined in band order, so the pairs come out in the same
+  order on any thread count (D69). The build stays on one thread
+  (≤0.5 ms at 100,000).
+
+**The shoot-'em-up's case** (module `shmup`: a 60 × 34 m screen,
+enemies 0.4–1.2 m, bullets 0.1 m at 40 m/s; µs per tick):
+
+| Enemies × bullets | Brute force | Grid of enemies, bullets ask | **Grid of bullets, enemies ask** | Swept bullets (grid of enemies) |
+|---|---|---|---|---|
+| 200 × 2,000 | 276 | 21 | **15.5** | 34 |
+| 200 × 10,000 | 1,383 | 206 | **48** | 368 |
+| 1,000 × 10,000 | 6,775 | 414 | **77** | 733 |
+| 1,000 × 50,000 | 33,898 | 2,125 | **551** | 3,755 |
+
+- **Put the many small things in the grid and let the few big ones
+  ask:** 1.4–5× faster than the reverse, 18–90× faster than brute
+  force.
+- Testing each bullet's path this tick (a segment against a circle)
+  instead of its point costs +60–80% and can't miss a thin or fast
+  target; a game picks it for bullets that move more than a target's
+  width in a tick.
+
+**Sources:** rapier's changelog (0.27 replaced its sort-and-sweep with
+parry's BVH; 0.35 reworked it for large, mostly static worlds):
+<https://github.com/dimforge/rapier/blob/master/CHANGELOG.md>. Box3D
+(Erin Catto, June 2026) aims its broad phase at "hundreds of thousands
+of entities": <https://box2d.org/posts/2026/06/announcing-box3d/>.
+
+**Decision:**
+- **`kiln-physics` has no "physics world".** The game's stores
+  (D109) hold its things; each tick the game hands a grid its
+  positions and radii (slices) and gets back pairs or query results.
+  Nothing is kept between ticks, so nothing goes out of sync, and
+  snapshots and replays need nothing new (D113).
+- **`Grid` is a uniform grid over the ground plane (X and Z)**, rebuilt
+  each tick. Height is checked in the exact test, so things at
+  different heights still separate; a game with many floors gets more
+  candidates, not wrong answers. It **picks its layout each build:
+  dense cells when the bounds hold at most 4 cells per body, sorted
+  cell keys otherwise.** Cell size is set by the game (twice the usual
+  radius); bigger things are kept aside.
+- Queries: every pair (one thread or the job pool, in band order),
+  everything within a radius of a point, along a segment (swept), or
+  in a box. Results are handles' positions in the game's slice, in a
+  fixed order. Room is reserved up front: 0 allocations a tick.
+- Two groups (bullets against enemies) use two grids or one grid and
+  queries; the docs teach "grid the many, query with the few".
+
+---
+
+## D117. The static level: a triangle BVH baked offline, built at run time for generated maps
+
+*2026-12-09, Phase 13 research.*
+
+**Question:** how are rays, sweeps and overlaps answered against a
+level's triangles (walls, floors, ramps)? A bounding-volume hierarchy
+(BVH) against a 2D grid of triangles; kiln's own against parry's
+`TriMesh` (rapier's).
+
+**Evidence** (module `level`: a generated 256 × 256 m level of 138,420
+triangles: a hilly floor, 600 boxes and thin walls, stairs, two ramps.
+10,000 queries of each kind; ns per query):
+
+| | kiln BVH (binary, binned SAH, 32-byte nodes) | parry 0.31 `TriMesh` | 2 m grid of triangles |
+|---|---|---|---|
+| Build, 138,420 triangles (1 thread) | 50 ms (9.5 MB) | 24.5 ms | 2.4 ms |
+| Ray: picking, down from 30 m | **358** | 361 | |
+| Ray: line of sight, 60 m level | **517** | 570 | |
+| Ray: a bullet's 5 m | **261** | 309 | |
+| Box the size of a character's move (16 triangles found) | 429 | **319** | 370 |
+| Build, 64 m map (15,540) / 128 m (40,116) | 5.6 / 14.3 ms | | |
+
+Hit distances agree with parry's to 2×10⁻⁴ m.
+
+- A straightforward binary BVH matches parry on rays and is 1.3×
+  slower on box queries (parry tests nodes with SIMD and stops at
+  leaf boxes). The grid of triangles is fast for boxes but can't answer
+  long rays without a grid walk and duplicates big triangles.
+- Building is 50 ms for a big level: fine **offline in `kiln-bake`**
+  (read in place from the baked file like meshes, D100) and fine **at
+  run time for the tower defense's generated maps** (5–15 ms once, at
+  map generation). Parry builds 2× faster; the build can catch up
+  (bounds kept in arrays, the top levels split over the job pool) if a
+  game needs it.
+
+**Decision:**
+- **`Level`: a binary BVH over the level's triangles** (binned SAH,
+  16 bins, leaves of ≤4 triangles, children side by side in 32-byte
+  nodes, triangles stored in leaf order). Rays (nearest hit, any hit),
+  box overlaps, capsule and sphere sweeps, and the planes a character
+  touches (D119).
+- **Baked by `kiln-bake`** from the glTF meshes a scene marks as
+  collision (or its render meshes, by a setting), as a new baked kind;
+  **`Level::build`** for maps made at run time. Hot reload swaps it
+  like other baked data (D105).
+- A 4-wide BVH and a height-field shape for big terrains are later
+  options, measured when a game shows rays or terrain as hot spots.
+
+---
+
+## D118. Shapes: spheres, capsules, boxes and static triangles; exact sweeps
+
+*2026-12-09, Phase 13 research.*
+
+**What the games need:** the shoot-'em-up needs circles and boxes on a
+plane (ships, bullets, lasers as segments); the tower defense needs
+circles for mobs and towers, picking cells with a ray, and box
+footprints; the action RPG needs capsules for characters and monsters,
+spheres for projectiles and area effects, and static triangle levels.
+Nobody needs convex hulls, compound bodies or height fields yet.
+
+**Evidence:** the exact capsule sweep against a triangle (module `cc`)
+is built from small pieces with no iteration: the two end spheres swept
+against the triangle (face plane, then edges as capsules), each
+triangle corner as a ray against the moving capsule, and each triangle
+edge against the capsule's side (where the closest points are inside
+both segments). It costs about 0.1 µs per triangle tested (a walking move: 3.1 µs for
+25 triangles, query included), and it is what
+makes the character mover tunnel-free at any speed (D119). Every piece
+uses `+ − × ÷` and `sqrt` only.
+
+**Decision:**
+- **Shapes: sphere (circle on the ground), capsule, box (oriented),
+  static triangles.** Tests between each pair that a game uses:
+  overlap, closest points, ray, and sweeps of spheres and capsules
+  against triangles and against the grid's spheres and capsules.
+- **2D on the ground plane is the grid's job** (D116); the shapes stay
+  3D so one set of tests serves all three games.
+- Convex hulls (GJK/EPA), height fields and compound shapes wait for a
+  game that needs them.
+
+---
+
+## D119. The character controller: an exact capsule sweep, then slide, up to four times
+
+*2026-12-09, Phase 13 research.*
+
+**Question:** how does a character (capsule 0.35 m × 1.8 m) move
+through a level without passing through walls, at walking speed and at
+a dash? Candidates: the classic sweep-and-slide (Fauerby's "Improved
+Collision Detection and Response"; PhysX's and Unity's character
+controllers work this way), Box2D 3.1 / Box3D's geometric mover
+(gather the planes the capsule touches, solve for the position closest
+to the target that satisfies them, cast, repeat), and rapier 0.36's
+`KinematicCharacterController` as the baseline.
+
+**Evidence** (module `cc`: 300 capsules × 600 ticks on a 40,116
+triangle level (64 m of hills, boxes, 5 cm thin walls, stairs, ramps),
+a new random direction every half second, gravity 20 m/s².
+"Tunnelled": the capsule's centre crossed a surface in one move.
+"Deeper": the capsule ends a move more than 2 cm inside the level):
+
+| Speed | Mover | µs per move, mean / p50 / p99 | Tunnelled | Deeper than 2 cm (worst) | Triangles tested |
+|---|---|---|---|---|---|
+| 6 m/s (walk) | **sweep and slide** | **3.1 / 2.7 / 9.1** | 0 | 0 | 25 |
+| | planes (Box2D's design, kiln's port) | 4.8 / 4.1 / 15.0 | 0 | 0 | 47 |
+| | rapier 0.36 | 44 / 28 / 267 | 0 | 0 | |
+| 40 m/s (a dash: 0.67 m a tick) | **sweep and slide** | **4.5 / 4.5 / 13.8** | 0 | 0 | 34 |
+| | planes | 8.5 / 6.3 / 34 | 0 | 1,988 (6 cm) | 76 |
+| | rapier 0.36 | 80 / 47 / 357 | 0 | 190 (3.8 cm) | |
+| 150 m/s (2.5 m a tick) | **sweep and slide** | **6.1 / 6.2 / 23** | 0 | 33 (24 cm) | 46 |
+| | planes | 15 / 14 / 82 | 218 | 94,298 (35 cm) | 144 |
+| | rapier 0.36 | 90 / 55 / 394 | 0 | 3 (3.9 cm) | |
+
+- **Sweep and slide is the fastest and never tunnelled**, at any
+  speed, because the sweep is exact (D118): it stops at the first
+  touch, slides along the hit plane (along the crease of two), and
+  repeats up to 4 times. It is 14–18× cheaper than rapier's controller
+  (which casts through parry's general shape-cast code) and needs far
+  fewer triangle tests than the plane solver.
+- **The plane solver** works at walking speed but its gather radius
+  grows with the move, so it tests 2–3× the triangles, and the port
+  failed at 150 m/s. That may be the port, not Box2D's design (its docs
+  call the mover experimental and give no numbers); its advantage, soft
+  limits for pushing through crowds, isn't needed: crowds separate
+  themselves (D120).
+- **The 33 deep endings at 150 m/s** (one move in 5,500) come from
+  creases of three surfaces; the build adds a recovery step (push out
+  along the planes of what overlaps, as Godot's `move_and_slide` and
+  PhysX's controller do).
+- 500 characters moving at once would cost ~2 ms on one thread and
+  ~0.3 ms on the pool (estimated from the per-move cost, not measured;
+  each mover reads the level and writes only its own character).
+
+**Sources:** Box2D's and Box3D's character mover docs (cast, collide,
+solve planes, clip the velocity; "experimental"):
+<https://box2d.org/documentation/md_character.html>,
+<https://box2d.org/documentation3d/md_character.html>; Box2D 3.1's
+release post: <https://box2d.org/posts/2025/04/box2d-3.1>.
+
+**Decision:**
+- **`kiln-physics` gives a capsule mover: exact sweep, stop a skin
+  (1 cm) short, slide, up to 4 iterations, then a recovery step.**
+  On top: a ground probe (grounded, the ground's normal), a slope limit
+  (a cosine compared with the normal's height, so no `acos`), stepping
+  up stairs (up, across, down: two more sweeps), snapping down to the
+  ground when walking off a small step, and a list of what was hit
+  (for the game to react).
+- The mover reads the static level (D117) and, optionally, a grid of
+  moving things the character can't walk through (D116): monsters
+  block the player.
+- It runs on the fixed tick only. It is a function of (level, position,
+  move): no state is kept, so replays and snapshots need nothing new.
+
+---
+
+## D120. No rigid-body dynamics now: crowds push apart on the job pool; rapier is the option if a game needs stacking
+
+*2026-12-09, Phase 13 research.*
+
+**Question:** is full rigid-body dynamics (stacking, friction,
+rotation, joints; what rapier, Box2D and Jolt solve) in scope now?
+
+**What the games need:** the shoot-'em-up: none (hits, not bounces).
+The tower defense: none (mobs follow a flow field, Phase 13b). The
+action RPG: monsters that don't overlap and that the player can't walk
+through, knock-back (a scripted push), maybe debris and ragdolls much
+later.
+
+**Evidence** (module `crowd`: bodies of radius 0.3–0.6 m walk at 3 m/s
+to one point and pile up; each tick every body sums a soft push away
+from each body it overlaps (40% of the overlap a tick), read from the
+3×3 cells around it, then all move. µs per tick, ticks 60–180):
+
+| Bodies | kiln, 1 thread | kiln, job pool (8) | rapier 0.36 full step (1 thread; balls on a plane, rotation locked) |
+|---|---|---|---|
+| 1,000 | 99 | 95 | 981 |
+| 10,000 | 644 | **238** | 9,126 |
+| 100,000 | 5,819 | **1,524** | |
+
+- **Each body sums its own pushes** (a gather, not a scatter over
+  pairs), so no two chunks write the same body and the sum's order is
+  the grid's order: the hash after 180 ticks is the same on 1 and 8
+  threads.
+- A full solver costs 10–38× more for the same crowd and gives what the
+  games don't use (stacking, friction, rotation).
+- rapier as a dependency: 61 crates, a 13 s clean `dev` build and 17 s
+  `release`, plus its own maths types (glam) at the boundary. Its `enhanced-determinism` feature
+  (libm for transcendentals, canonical signed zeros) makes it
+  cross-platform deterministic, and since 0.35 bit-identical on any
+  thread-pool size.
+
+**Decision:**
+- **Phase 13 builds no rigid-body solver.** It builds crowd separation
+  (`separate`: soft pushes from the grid, on the job pool, any thread
+  count giving the same bits), knock-back as a game-applied move
+  through the mover (D119), and contact lists the game reacts to.
+- If a later game needs stacking, joints or ragdolls, the first option
+  measured is rapier with `enhanced-determinism`, kept behind
+  `kiln-physics` so games never see its types (D28).
+
+---
+
+## D121. Physics determinism: plain arithmetic, fixed orders, checked across OS, CPU target and thread count
+
+*2026-12-09, Phase 13 research.*
+
+**Evidence:**
+- Box2D v3 needs three things for cross-platform determinism: no fast
+  maths, its own `sin`/`cos`/`atan2`, and `-ffp-contract=off` so the C
+  compiler doesn't fuse `a * b + c` into FMA; `sqrt` is exact
+  everywhere. Jolt has a `JPH_CROSS_PLATFORM_DETERMINISTIC` build
+  option (~8% slower) that turns FMA off. **Rust never fuses on its own**
+  (only an explicit `mul_add`, which clippy bans, D30), and kiln already
+  has deterministic `sin`/`cos` (D6, D91).
+- The scratch program's hashes (crowd separation after 180 ticks; every
+  character mover's final positions) were **identical on Linux and
+  Windows, under `native` (AVX-512) and `x86-64-v3`, and on 1 and 8
+  threads**. rapier's controller (default features) also matched across
+  OS in this test.
+- Order is the other half: Box2D v3 keeps contacts in creation order by
+  merging per-thread bit sets. Here, pairs come out in grid order, and
+  parallel work is joined in chunk order (D69).
+
+**Sources:** <https://box2d.org/posts/2024/08/determinism/>; Jolt's
+build options: <https://jrouwe.github.io/JoltPhysics/md__build_2_r_e_a_d_m_e.html>.
+
+**Decision:**
+- `kiln-physics` uses `+ − × ÷` and `sqrt` only (slope limits compare
+  cosines; nothing calls `acos` or `atan2`), and every result list is
+  in an order fixed by the inputs: grid order, then band order.
+- **Tests:** a golden hash of a scripted run (crowd + movers on a
+  generated level) checked in, run on Linux and Windows in CI and on
+  1–8 threads; the sandbox's replay covers the rest (Phase 8).

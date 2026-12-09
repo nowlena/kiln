@@ -881,21 +881,80 @@ the shoot-'em-up (Phase 15).
 
 ---
 
-## Phase 13: `kiln-physics`: collision and movement
+## Phase 13: `kiln-physics`: collision and movement (research done, build next)
 
-**Research first:** broad phase (uniform grid vs bounding-volume tree) at
-1,000 to 100,000 bodies; which shapes first (sphere, box, capsule, static
-triangle meshes); ray casts and shape sweeps; a character controller;
-whether full rigid-body dynamics is in scope now or later. Everything
-deterministic (D30), fixed-step, and parallel on the job system. Compare
-against `rapier` as the baseline.
+Things touching, rays hitting walls, and a character walking a level
+without passing through it. Research and evidence: `docs/DECISIONS.md`,
+D116–D121.
 
-**Steps:** shapes and overlap tests, the broad phase, ray casts and
-sweeps, simple dynamics with resolution, a character controller,
-debug-draw of every shape and contact.
+**Engine ideas:**
+- **No physics world.** The game's stores (Phase 12) hold its things.
+  Each tick the game hands `kiln-physics` positions and sizes and gets
+  answers back (these two touch; this ray hits that wall; the
+  character ends up here). Nothing is kept between ticks, so nothing
+  goes out of sync and replays need nothing new (D116).
+- **Moving things go in a grid, the level in a tree.** A grid over the
+  ground, rebuilt every tick, is like bucketing rows by a rounded
+  coordinate: anything that can touch is in the same or a neighbouring
+  bucket. The level's triangles never move, so they are sorted once
+  (baked) into a tree of boxes (D116, D117).
+- **Sweep, don't step.** The character's capsule is swept along its
+  move and stops at the first touch, so no speed can carry it through
+  a wall (D119).
 
-**Done when:** a character walks around a baked level without tunnelling
-through walls, identically in a replay on both operating systems.
+**Research decided** (numbers in DECISIONS):
+- **D116: a uniform grid over X and Z, rebuilt each tick** (counting
+  sort; dense cells when compact, sorted cell keys when sparse). Every
+  pair among 10,000 moving bodies: 248 µs (151 µs on the job pool);
+  100,000: 2.6 ms (1.0 ms). 2.6–2.8× faster than the dynamic tree
+  rapier, Box2D and Jolt use; sort-and-sweep and hashed cells lose
+  too. Shoot-'em-up: 10,000 bullets against 1,000 enemies in 77 µs when
+  the bullets are gridded and the enemies ask (brute force: 6.8 ms).
+- **D117: the level is a binary BVH over its triangles** (binned SAH,
+  32-byte nodes): rays 260–520 ns, the same as parry's `TriMesh`. Baked
+  by `kiln-bake`; built at run time for generated maps (5–15 ms).
+- **D118: shapes:** sphere, capsule, oriented box, static triangles,
+  with exact sweeps (no iteration, plain arithmetic). Convex hulls and
+  height fields wait for a game that needs them.
+- **D119: the character controller sweeps and slides** (up to 4
+  times, a 1 cm skin, then a recovery step): 3–6 µs a move, never
+  tunnelled at 6, 40 or 150 m/s. rapier's controller: 44–90 µs.
+  Box2D's plane-solver design (as ported) tested 2–3× more triangles.
+- **D120: no rigid-body solver now.** Crowds push apart on the job
+  pool (10,000 monsters: 0.24 ms a tick; rapier's full step for the
+  same balls: 9.1 ms). rapier with `enhanced-determinism` is the option
+  if a game ever needs stacking, joints or ragdolls.
+- **D121: determinism:** `+ − × ÷` and `sqrt` only, results in grid
+  then chunk order. The research's hashes matched on Linux and Windows,
+  `native` and `x86-64-v3`, 1 and 8 threads.
+
+**Steps:**
+1. `kiln-physics`: shapes and their tests (overlap, closest points,
+   rays, sweeps), with randomized property tests against brute force
+   and slow reference versions.
+2. `Grid`: build (dense or sorted), pairs (one thread or the pool),
+   radius, segment and box queries; 0 allocations a tick.
+3. `Level`: the BVH build, rays, overlaps, sweeps, touching planes; a
+   baked kind in `kiln-format` and `kiln-bake` (collision meshes from
+   glTF), hot reload.
+4. The mover: sweep and slide, recovery, ground probe, slope limit,
+   steps, snapping, hits list; blocking against a grid of moving
+   things.
+5. `separate` for crowds; debug draw for every shape, contact and
+   sweep (`kiln-debug`).
+6. The sandbox: a walkable character (third-person camera) on a baked
+   level with stairs, ramps and thin walls; the crowd pushes apart and
+   blocks the player; a golden hash of a scripted run checked on Linux
+   and Windows, on 1–8 threads.
+
+**Measure it:** pairs at 1,000 / 10,000 / 100,000 (packed and sparse);
+rays and sweeps per second against a baked level; mover µs per move and
+tunnelling counts at walk, dash and extreme speeds; crowd separation
+per tick on 1–8 threads; all on `x86-64-v3` (D80).
+
+**Done when:** a character walks around a baked level without
+tunnelling through walls, identically in a replay on both operating
+systems.
 
 ---
 

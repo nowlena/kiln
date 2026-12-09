@@ -134,7 +134,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D115)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D121)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -701,9 +701,40 @@ cull pass blended previous/current instances):
   written to stderr past libtest's capture. If it crashes again, the
   last `kiln-render gpu unit test:` line names the test.
 
-**Next: Phase 13 research** (`kiln-physics`: broad phase, shapes, ray
-casts, a character controller; ROADMAP's Phase 13). Not yet answered:
-the Phase 10, 11 and 12 hand checks (ask the user).
+**Phase 13 research decided** (D116–D121; numbers in DECISIONS; the
+scratch program `physics` (modules `broad`, `shmup`, `level`, `cc`,
+`crowd`, with rapier 0.36 / parry 0.31 as baselines) was in the session
+scratchpad):
+- D116: **no physics world**: the game's stores hold its things; each
+  tick it hands `kiln-physics` positions and radii. **Moving things: a
+  uniform grid over X/Z rebuilt every tick** (counting sort; dense cells
+  when ≤4 cells a body, else sorted cell keys with a forward cursor).
+  2.6–2.8× faster than parry's BVH (rapier's broad phase); SAP and
+  hashed cells lose. Pairs split into 64 bands of rows on the pool,
+  joined in band order. Big things kept aside. **Grid the many small
+  things, let the few big ones ask** (shmup: 1.4–5× faster).
+- D117: **the level is a binary BVH** (binned SAH, 32-byte nodes,
+  triangles in leaf order), baked by `kiln-bake` (new baked kind),
+  `Level::build` for generated maps (5–15 ms). Rays match parry's.
+- D118: shapes sphere, capsule, oriented box, static triangles; **exact
+  capsule sweep** (end spheres vs face/edges, corners as rays vs the
+  capsule, edge vs the capsule's side).
+- D119: **character mover = sweep and slide**, ≤4 iterations, 1 cm
+  skin, then a recovery step (the research saw 33 deep endings in
+  180,000 moves at 150 m/s); ground probe, slope limit by cosine,
+  steps, snapping. 3–6 µs a move, 0 tunnelling; rapier's 44–90 µs.
+- D120: **no rigid-body solver**; crowd `separate` gathers each body's
+  pushes from the 3×3 cells (10,000: 0.24 ms on the pool, same bits on
+  1 and 8 threads). rapier + `enhanced-determinism` if ever needed.
+- D121: `+ − × ÷ sqrt` only (Rust never fuses into FMA by itself);
+  hashes matched Linux/Windows, native/v3, 1/8 threads.
+- Building the scratch for Windows needs no repo link: set
+  `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER`, `CC_…` and `AR_…`
+  to the llvm-mingw under `~/.local/share/kiln/`, copy the `.exe` to
+  the Windows temp folder and run it there.
+
+**Next: the Phase 13 build** (ROADMAP's Phase 13 steps). Not yet
+answered: the Phase 10, 11 and 12 hand checks (ask the user).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept
