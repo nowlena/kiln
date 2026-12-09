@@ -33,13 +33,15 @@ kiln-render = { path = "crates/render" }
 kiln-platform = { path = "crates/platform" }
 kiln-debug = { path = "crates/debug" }
 kiln-replay = { path = "crates/replay" }
+kiln-jobs = { path = "crates/jobs" }
 kiln-runtime = { path = "crates/runtime" }
 kiln = { path = "crates/kiln" }
 
 # Lints every crate opts into with `[lints] workspace = true`.
 [workspace.lints.rust]
-# `unsafe` is denied everywhere. The one crate that needs it (kiln-alloc)
-# allows it explicitly, so unsafe code stays fenced in one place.
+# `unsafe` is denied everywhere. The crates that need it (kiln-alloc, the
+# allocator and arena; kiln-jobs, the pool's core, D68) allow it explicitly,
+# in as few places as possible, each block with a `// SAFETY:` comment.
 unsafe_code = "deny"
 # Every public item gets a doc comment, so `cargo doc` is a complete manual.
 missing_docs = "warn"

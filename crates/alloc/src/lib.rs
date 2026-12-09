@@ -66,21 +66,35 @@
 //! scope's counters adds one branch (D34).
 //!
 //! ## "Who allocated?"
-//! With the `backtraces` feature, [`backtraces`] records the call stack of
-//! every allocation while armed, and prints a report naming the code
-//! responsible (D18).
+//! With the `backtraces` feature, `kiln_alloc::backtraces` records the call
+//! stack of every allocation while armed, and prints a report naming the
+//! code responsible (D18).
+//!
+//! ## Scratch memory: [`Arena`]
+//! A bump allocator for memory thrown away whole, such as everything a
+//! frame needs only until it ends (D70): 0.77 ns an allocation against
+//! mimalloc's 4.1, freed all at once by [`Arena::reset`], and usable for a
+//! whole `Vec` through `Vec::new_in(&arena)`. One per thread: the runtime
+//! owns the main thread's frame arena, and each job worker owns one.
+//! Its blocks come from the heap once, at startup; what is handed out
+//! inside them isn't counted as heap allocations ([`Arena::used`] and
+//! [`Arena::high_water`] say how full it is).
 //!
 //! ## Why `unsafe` is allowed here
-//! `GlobalAlloc` is an `unsafe trait`: the compiler can't check that an
-//! allocator returns valid memory, so the implementer promises it. This is
+//! `GlobalAlloc` and `Allocator` are `unsafe trait`s: the compiler can't
+//! check that an allocator returns valid memory, so the implementer
+//! promises it. The arena also turns raw block memory into references. This is
 //! the one crate where the workspace lets `unsafe` in, and every `unsafe`
 //! block has a `// SAFETY:` comment saying why it is correct.
 
 #![allow(unsafe_code)]
 
+mod arena;
 #[cfg(feature = "backtraces")]
 pub mod backtraces;
 mod slots;
+
+pub use arena::Arena;
 
 use std::alloc::{GlobalAlloc, Layout};
 

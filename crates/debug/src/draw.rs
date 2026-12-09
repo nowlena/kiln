@@ -324,9 +324,11 @@ pub fn end_tick() {
 }
 
 /// Hands the calling thread's queued shapes to the main thread, under one
-/// lock. A worker thread calls it when its work for the tick or frame is
-/// done (Phase 9's jobs will do it for them); shapes handed over during a
-/// tick last as tick shapes. The main thread never needs it.
+/// lock. A thread of the game's own calls it when its work for the tick or
+/// frame is done; the job pool's workers call it when they go idle (the
+/// runtime passes it as `JobsConfig::on_idle`, D71). Shapes handed over
+/// during a tick last as tick shapes; shapes handed over after the tick
+/// ended join the next frame's. The main thread never needs it.
 pub fn flush_thread() {
     #[cfg(feature = "enabled")]
     queue::with_queue(|q| {

@@ -705,6 +705,7 @@ dependencies = [
  "kiln-alloc",
  "kiln-debug",
  "kiln-input",
+ "kiln-jobs",
  "kiln-math",
  "kiln-platform",
  "kiln-render",
@@ -737,6 +738,15 @@ name = "kiln-input"
 version = "0.1.0"
 dependencies = [
  "kiln-math",
+]
+
+[[package]]
+name = "kiln-jobs"
+version = "0.1.0"
+dependencies = [
+ "kiln-alloc",
+ "kiln-math",
+ "kiln-trace",
 ]
 
 [[package]]
@@ -784,6 +794,7 @@ dependencies = [
  "kiln-alloc",
  "kiln-debug",
  "kiln-input",
+ "kiln-jobs",
  "kiln-math",
  "kiln-platform",
  "kiln-render",

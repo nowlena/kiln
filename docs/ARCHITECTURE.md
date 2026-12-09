@@ -10,17 +10,17 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 |---|---|---|---|---|
 | 0 | `kiln-math` | Vec2/3/4, Mat4, Quat, Aabb, Color (sRGB + alpha), LinearRgba, Rng | nothing | none |
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
-| 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
+| 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49) | math, trace, alloc | `wgpu`, `bytemuck` |
-| 1 | `kiln-jobs` (Phase 9) | Worker threads (cores − 1) and the caller: ranges cut into chunks, results by chunk number, a scratch arena per worker (D66–D71) | trace, alloc, math | none |
+| 1 | `kiln-jobs` | The job pool: worker threads (cores − 1) and the caller; ranges cut into chunks claimed with one atomic add, tree wake, results by chunk number, a scratch arena per thread; `unsafe` fenced in `pool.rs` (D66–D72) | trace, alloc, math | none |
 | 1 | `kiln-assets` (Phase 11) | Reads kiln's baked asset files; background loading, hot reload (D32) | math, jobs | none |
 | tool | `tools/kiln-bake` (Phase 11) | Offline: glTF, images and fonts into the baked format. Never linked into a game (D32) | math | importers, chosen in Phase 11 |
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
 | 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
-| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step (D44, D45, D51, D57, D62) | everything above | none |
+| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step; the job pool and the frame arena, lent as `ctx.jobs` and `ctx.arena` (D44, D45, D51, D57, D62, D72) | everything above | none |
 | 4 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
@@ -35,6 +35,8 @@ discipline:
   the rest into flat arrays, so loading is reading bytes (D32).
 - `kiln-platform` does not know how to draw. It owns the window and the
   frame loop's order, and asks `kiln-render` to acquire and present.
+- `kiln-jobs` knows nothing above it: the runtime hands it two plain
+  function hooks (reserve and flush a worker's debug-draw queue, D71).
 - `kiln-input` does not know winit exists, so input can be recorded,
   replayed and tested with no window. `kiln-replay` doesn't know windows
   exist either: it records its own copy of the window state a tick sees.
@@ -50,9 +52,10 @@ platform   (screen buffer already acquired at the end of the last frame, D25)
 platform   OS events ─────────────► this frame's InputState; a resize is only noted
 platform   GPU lost? drop surface + GPU, open them again, game.setup_gpu()   (D46)
 platform   resize noted? reconfigure the surface once                          (D46)
+runtime    reset the frame arena; counters: its use, the pool's jobs, chunks and idle time
+               (D70, D71); check denormals still work, here and on the workers (D61, D69)
 runtime    take the debug keys out of the input (DebugKeys): F1/F2/F12 toggle, freeze,
                export (D52, D54); F5 save the recording, F6 replay, F9 pause (D57, D62)
-runtime    check denormals still work (a library may flush them, D61)
 runtime    fold the frame's input into the ticks' input
 runtime    clock.advance(frame time) → 0 to 8 ticks (60 a second, exact)      (D45)
                (paused: 0, or 1 on F10; alpha holds still)                     (D62)
@@ -61,6 +64,9 @@ runtime    each tick:                              zone "update"
                debug::begin_tick (last tick's shapes cleared)                  (D53)
                actions.evaluate(input)               (bindings → bits, D47)
                game.update(&mut ctx)                 (fixed step; may queue debug shapes)
+                   ctx.jobs.for_each(..) etc.        every core: chunks claimed by number;
+                                                     a zone per job on each "job N" row (D66–D72)
+                   ctx.arena                         scratch until the next frame (D70)
                game.hash_state(hasher)               zone "hash_state"        (D59)
                recording.push(input, window, hash); replaying: compare hashes
                clear pressed/released/motion
@@ -99,7 +105,9 @@ engine design more than anything else, so it is decided up front:
 | Meshes and textures | an asset store (`Vec`s) | handles: an index plus a generation, so a stale handle is detected (Phase 10) |
 | Camera | the game | `&` passed to the renderer each frame |
 | InputState | `platform` fills one per frame; `runtime` folds it into the ticks' | `&` during update (since the last tick) and render (since the last frame) |
-| Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread`; the overlay draws them |
+| Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread` (job workers when they go idle, D71); the overlay draws them |
+| Job pool | `runtime` (a `Jobs`: 7 workers on 8 cores, D67) | `&Jobs` in `UpdateCtx` and `RenderCtx`; each chunk gets `&mut [T]` of the caller's slice and a `Job` (its number, its thread's scratch arena) |
+| Frame arena | `runtime` (an `Arena`, 4 MB, reset each frame; D70) | `&Arena` in both contexts; allocations borrow it, so none outlives the frame |
 | Frame encoder, GPU timer, overlay | `runtime` | the encoder lent through `RenderCtx` during render (D51) |
 | The recording, a replay, the seed | `runtime` (a `Recording` of every tick since the last reset, D57) | `&mut StateHasher` during `hash_state`; the seed during `reset` |
 | The game's own state | the game (`impl Game`) | nothing |

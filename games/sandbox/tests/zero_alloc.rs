@@ -1,7 +1,8 @@
 //! End-to-end: the sandbox's real frames, run by the engine's real loop
-//! (`kiln_runtime::Runner`: fixed ticks, input, actions), with both
-//! threads, profiling, allocation counters, the debug overlay shown and
-//! debug draw from both threads (Phase 7), an F12 trace export mid-run,
+//! (`kiln_runtime::Runner`: fixed ticks, input, actions), with the job
+//! pool's workers running the crowd and the fake work (Phase 9),
+//! profiling, allocation counters, the debug overlay shown and debug draw
+//! from the main thread and the workers (Phase 7), an F12 trace export mid-run,
 //! and GPU drawing into an offscreen target, make zero heap allocations of
 //! kiln's own once warmed up (docs/DECISIONS.md D19, D55),
 //! and wgpu's own allocations stay steady (D22): no leak, no growth, only

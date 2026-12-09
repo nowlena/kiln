@@ -45,8 +45,13 @@
 //! F5 saves a replay, F6 plays it back and checks each tick's state hash,
 //! F9 pauses, F10 steps one tick.
 //!
+//! `ctx.jobs` spreads work over every core
+//! (`ctx.jobs.for_each(&mut self.monsters, |m| m.tick(dt))`), with results
+//! that are the same on any number of threads; `ctx.arena` is scratch
+//! memory for the frame, freed all at once.
+//!
 //! ## Features
-//! - `trace` (on): profiling zones and counters.
+//! - `trace` (on): profiling zones and counters, and the job workers' rows.
 //! - `debug-draw` (on): the `kiln::debug` drawing calls.
 //! - `mimalloc` (on): the fast allocator under the counting one.
 //! - `alloc-backtraces`: "who allocated?" reports.
@@ -56,6 +61,7 @@
 pub use kiln_alloc as alloc;
 pub use kiln_debug as debug;
 pub use kiln_input as input;
+pub use kiln_jobs as jobs;
 pub use kiln_math as math;
 pub use kiln_platform as platform;
 pub use kiln_render as render;
@@ -64,7 +70,9 @@ pub use kiln_runtime as runtime;
 pub use kiln_trace as trace;
 
 pub use kiln_platform::PlatformError;
-pub use kiln_runtime::{Config, DebugKeys, Game, RenderCtx, RunInfo, StateHasher, UpdateCtx};
+pub use kiln_runtime::{
+    Arena, Config, DebugKeys, Game, Jobs, RenderCtx, RunInfo, StateHasher, UpdateCtx,
+};
 
 /// Opens the window and runs `game` until it quits, the window closes or
 /// [`Config::max_frames`] is reached: the one call a game makes. Must be

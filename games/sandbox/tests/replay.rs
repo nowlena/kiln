@@ -6,6 +6,9 @@
 //! `record_the_flight` below. CI replays it on Linux and on Windows and
 //! checks every tick's state hash against the recorded one, then records
 //! the same script afresh and checks that it records the same hashes.
+//! The sandbox's crowd runs on the job pool (Phase 9), so the flight is
+//! also replayed on pools of 1, 2, 4 and 8 threads: chunks and totals
+//! don't depend on the thread count (D69).
 //!
 //! **If you change the sandbox's simulation** (what `update` does, or what
 //! `hash_state` hashes), the recording no longer matches: record it again
@@ -101,9 +104,13 @@ fn run_script(runner: &mut Runner<'_>) {
 
 /// Plays `rec` to its end with steady 60 Hz frames and no input of the
 /// player's: the replay alone drives the game.
-fn replay(rec: &Recording) -> (Vec<u64>, kiln::runtime::ReplayReport, kiln::render::Camera) {
+fn replay(
+    rec: &Recording,
+    workers: Option<usize>,
+) -> (Vec<u64>, kiln::runtime::ReplayReport, kiln::render::Camera) {
     let mut game = Sandbox::new();
-    let config = sandbox::config();
+    let mut config = sandbox::config();
+    config.jobs.workers = workers;
     let mut runner = Runner::new(&config, &mut game);
     runner.play(rec.clone()).expect("plays");
     let input = InputState::default();
@@ -128,7 +135,7 @@ fn the_recorded_flight_replays_bit_identically() {
     assert!(rec.ticks() > 600, "{} ticks", rec.ticks());
     // Twice: the same hashes each time, and the recording's.
     for run in 0..2 {
-        let (hashes, report, camera) = replay(&rec);
+        let (hashes, report, camera) = replay(&rec, None);
         assert_eq!(
             report.diverged, None,
             "run {run}: the replay played out differently from tick {:?} \
@@ -140,6 +147,24 @@ fn the_recorded_flight_replays_bit_identically() {
         // It really went somewhere: not still at the start.
         let start = Sandbox::new().camera().position;
         assert!((camera.position - start).length() > 10.0, "{camera:?}");
+    }
+}
+
+/// The same flight on 1, 2, 4 and 8 threads (the recording was made on
+/// 8): every tick matches.
+#[test]
+fn the_flight_replays_the_same_on_any_thread_count() {
+    let rec = Recording::read(FLIGHT).expect("the recording reads");
+    for workers in [0, 1, 3, 7] {
+        let (hashes, report, _) = replay(&rec, Some(workers));
+        assert_eq!(
+            report.diverged,
+            None,
+            "{} threads: diverged at tick {:?}",
+            workers + 1,
+            report.diverged
+        );
+        assert_eq!(&hashes[..rec.hashes().len()], rec.hashes());
     }
 }
 

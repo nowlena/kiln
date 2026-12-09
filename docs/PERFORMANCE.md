@@ -32,6 +32,9 @@ Approximate, modern desktop CPU. These shift by machine, but the ratios hold.
 | Heap allocation + free | ~20–100+ ns, worse under contention |
 | `Instant::now()` on Linux | ~20 ns |
 | `HashMap` lookup | ~20–50 ns |
+| Frame-arena allocation (`ctx.arena`, D70) | ~1 ns |
+| A job on the pool, workers awake (`ctx.jobs`, D73) | ~1 µs, plus ~15 ns a chunk |
+| Waking a sleeping worker: the call / until it runs | 1.4 µs / ~10 µs on Windows; 16 µs under WSL2 |
 | Frame budget at 60 FPS | 16,600,000 ns |
 
 Lesson: **memory access patterns and allocations dominate.** One cache miss
@@ -83,6 +86,15 @@ is stored inline. A `Box` is a separate heap allocation plus a pointer to
 follow.
 ```rust
 enum DebugShape { Line(Vec2, Vec2, Color), Rect(Rect, Color) } // inline, no heap
+```
+
+**Scratch that lives one frame goes in the frame arena.** `ctx.arena` is a
+bump allocator reset at every frame's start (D70): ~1 ns an allocation
+against the heap's 5–7, nothing to free, and a whole `Vec` fits in it
+(`ctx.arena.vec()`). Inside a job, use `job.arena`. Only `Copy` values go
+in directly (an arena never runs destructors).
+```rust
+let near = ctx.arena.vec_with_capacity(64);   // gone at the next frame
 ```
 
 **Formatting allocates.** `format!` and `.to_string()` create a new
@@ -180,6 +192,19 @@ frame.
 wgpu, and one instanced draw of 10,000 objects costs 14 µs in total
 (docs/DECISIONS.md D21). Fill one instance buffer and draw once.
 
+**Use every core for work over many items** (`ctx.jobs`, D66–D73):
+- Hand the pool a slice, never one job per item: `for_each`,
+  `for_each_chunk`, `map_into`. Each chunk costs ~15 ns to claim.
+- **Several chunks per thread** (at least 4: 32+ chunks on 8 threads), so
+  a thread the OS pauses doesn't hold the rest up. Light work (a few ns an
+  item) runs best in chunks of 1,024–4,096; heavy work (100+ ns) in 256.
+- **Not worth it below ~20 µs of work**: a job costs ~1 µs with the
+  workers awake and up to 16 µs when they have to be woken.
+- **Results by chunk number** (`map_chunks_into`, `reduce`), never in the
+  order chunks finish, and **a fixed chunk size**: then a float sum is the
+  same on every machine (D69). Never derive a chunk size from the thread
+  count.
+
 ## 4. Caching, precomputing and pure functions
 
 A **pure function** returns the same output for the same inputs and changes
@@ -235,7 +260,7 @@ of them need no lookup at all, because you already know where the answer is:
 - **Parallelism.** A function that reads shared inputs (`&`) and writes only
   its own output (`&mut` slice) can run on 8 cores at once with no locks, and
   the borrow checker proves it's safe. On this CPU that is up to 8x, far more
-  than memoization can ever give (the job system, Phase 9).
+  than memoization can ever give (`ctx.jobs`: 7.9–8.5× on 8 threads, D73).
 - **Determinism.** Same inputs, same outputs, which is why record and replay
   works (Phase 8).
 - **Compiler optimization.** In Rust, a `&mut` can't overlap anything else,

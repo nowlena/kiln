@@ -22,9 +22,14 @@
 //!   0 (its input and the game's state hash), and can play a recording
 //!   back, checking each tick's hash. F5 saves the recording, F6 replays
 //!   it, F9 pauses the ticks, F10 steps one.
+//! - The job pool and the frame arena (Phase 9, D66–D71): the runtime
+//!   owns a `kiln_jobs::Jobs` (one worker per core but one) and the main
+//!   thread's frame [`Arena`], reset at the start of every frame, and lends
+//!   both to the game as `ctx.jobs` and `ctx.arena`.
 //!
 //! ## One frame
 //! ```text
+//! reset the frame arena; count the last frame's jobs and arena use
 //! take the debug keys out of the frame's input; fold it into the ticks'
 //! clock.advance(frame time)  → n ticks (0 to 8; 0 or 1 while paused)
 //! n times:                                                           zone "update"
@@ -48,10 +53,10 @@
 //! What is drawn is always exactly one tick behind the newest state.
 //!
 //! ## Ownership model
-//! The runtime owns the input state, the action state and the clock; the
-//! game owns itself. They are lent out as `&` / `&mut` inside the context
-//! structs for one call. No `Rc<RefCell<_>>`, no globals except the tracer
-//! and the allocator.
+//! The runtime owns the input state, the action state, the clock, the job
+//! pool and the frame arena; the game owns itself. They are lent out as
+//! `&` / `&mut` inside the context structs for one call. No
+//! `Rc<RefCell<_>>`, no globals except the tracer and the allocator.
 //!
 //! ## Determinism (D61)
 //! A tick sees only its [`UpdateCtx`]: input and window state, both
@@ -59,16 +64,20 @@
 //! the same input per tick then give the same simulation on every
 //! machine, if the game keeps to the rules: kiln's maths (clippy bans the
 //! platform's), no clock (clippy bans `Instant::now`), no hash-map order,
-//! no pointer addresses, threads combined in a fixed order, and `render`
-//! never changing simulation state. Replays check it every tick.
+//! no pointer addresses, threads combined in a fixed order (`ctx.jobs`
+//! keeps results by chunk number, D69), and `render` never changing
+//! simulation state. Replays check it every tick.
 
 mod clock;
 
 pub use clock::FixedClock;
 
+pub use kiln_alloc::Arena;
 use kiln_alloc::ScopedStats;
 use kiln_debug::{FrameInfo, Overlay};
 use kiln_input::{ActionMap, ActionState, InputState, Key};
+use kiln_jobs::JobStats;
+pub use kiln_jobs::{Jobs, JobsConfig};
 use kiln_math::{LinearRgba, Mat4};
 use kiln_platform::{Frame, FrameHandler, PlatformError, WindowConfig, WindowState};
 use kiln_render::{
@@ -186,6 +195,13 @@ pub struct Config {
     pub seed: Option<u64>,
     /// A replay file to play from the start (`KILN_REPLAY`).
     pub replay: Option<PathBuf>,
+    /// The job pool ([`UpdateCtx::jobs`]): workers, spin, scratch sizes
+    /// (D66–D71). The runtime adds its debug-draw hooks.
+    pub jobs: JobsConfig,
+    /// The frame arena's size in bytes ([`UpdateCtx::arena`]): 4 MB. A
+    /// frame that needs more takes another block from the heap, once
+    /// (D70).
+    pub frame_arena: usize,
 }
 
 impl Default for Config {
@@ -203,6 +219,8 @@ impl Default for Config {
             build_id: String::new(),
             seed: None,
             replay: None,
+            jobs: JobsConfig::default(),
+            frame_arena: 4 << 20,
         }
     }
 }
@@ -308,7 +326,9 @@ impl Config {
     /// - `KILN_OVERLAY=1` (or `0`): show the debug overlay from the start
     ///   (or not);
     /// - `KILN_SEED=n`: the seed [`Game::reset`] gets;
-    /// - `KILN_REPLAY=path`: play a replay file from the start.
+    /// - `KILN_REPLAY=path`: play a replay file from the start;
+    /// - `KILN_WORKERS=n`: `n` job workers (0: everything on the main
+    ///   thread).
     #[must_use]
     pub fn with_env(mut self) -> Config {
         let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
@@ -331,6 +351,11 @@ impl Config {
         }
         if let Some(p) = std::env::var_os("KILN_REPLAY") {
             self.replay = Some(p.into());
+        }
+        if let Some(n) = number("KILN_WORKERS") {
+            #[allow(clippy::cast_possible_truncation, reason = "a thread count")]
+            let n = n as usize;
+            self.jobs.workers = Some(n);
         }
         self
     }
@@ -364,6 +389,14 @@ pub struct UpdateCtx<'a> {
     /// runtime ignores [`quit`](UpdateCtx::quit) and
     /// [`capture_mouse`](UpdateCtx::capture_mouse) (D57).
     pub replaying: bool,
+    /// The job pool: spread work over every core with
+    /// `ctx.jobs.for_each(&mut self.monsters, |m| ...)` (D66–D69). Results
+    /// combined by chunk number come out the same on any machine.
+    pub jobs: &'a Jobs,
+    /// Scratch memory for this frame (D70): `ctx.arena.alloc(..)`,
+    /// `ctx.arena.vec()`. Emptied at the start of the next frame, so
+    /// nothing in it can be kept: the borrow checker refuses.
+    pub arena: &'a Arena,
     requests: &'a mut Requests,
 }
 
@@ -413,6 +446,12 @@ pub struct RenderCtx<'a> {
     pub total_ticks: (u64, u64),
     /// What the previous frame allocated, by scope.
     pub allocs: ScopedStats,
+    /// The job pool, as in [`UpdateCtx::jobs`] (to build instance data on
+    /// every core, say).
+    pub jobs: &'a Jobs,
+    /// The frame's scratch memory, as in [`UpdateCtx::arena`]: the same
+    /// arena, so what the frame's ticks put there is still there.
+    pub arena: &'a Arena,
     requests: &'a mut Requests,
 }
 
@@ -488,6 +527,11 @@ pub struct Runner<'g> {
     denormals_warned: bool,
     /// The overlay's status line, rebuilt each frame.
     status: String,
+    /// The job pool, and its counts at the last frame's start.
+    jobs: Jobs,
+    last_jobs: JobStats,
+    /// The main thread's scratch for each frame (D70).
+    arena: Arena,
 }
 
 /// A replay in progress.
@@ -602,6 +646,15 @@ impl<'g> Runner<'g> {
             hashes_nothing: false,
             denormals_warned: false,
             status: String::with_capacity(128),
+            jobs: Jobs::new(&JobsConfig {
+                // Workers queue debug shapes like any thread; they reserve
+                // their queue at start and hand it over when idle (D71).
+                on_start: Some(kiln_debug::reserve_thread),
+                on_idle: Some(kiln_debug::flush_thread),
+                ..config.jobs
+            }),
+            last_jobs: JobStats::default(),
+            arena: Arena::new(config.frame_arena),
         });
         if let Some(path) = &config.replay {
             let played = std::fs::read(path)
@@ -773,6 +826,8 @@ impl<'g> Runner<'g> {
                 window
             },
             replaying,
+            jobs: &self.jobs,
+            arena: &self.arena,
             requests: if replaying { &mut ignored } else { requests },
         };
         // Debug shapes queued in a tick last until the next (D53).
@@ -859,6 +914,52 @@ impl<'g> Runner<'g> {
         &mut self.overlay
     }
 
+    /// The job pool the game's contexts lend.
+    #[must_use]
+    pub fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+
+    /// The frame arena the game's contexts lend.
+    #[must_use]
+    pub fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
+    /// Resets the frame arena and records the last frame's use of it and
+    /// of the job pool as trace counters (D70, D71).
+    fn start_frame(&mut self) {
+        counter!("frame arena KB", self.arena.used() / 1024);
+        self.arena.reset();
+        let now = self.jobs.stats();
+        let d = now.since(self.last_jobs);
+        self.last_jobs = now;
+        counter!("jobs", d.jobs + d.inline);
+        counter!("job chunks", d.chunks);
+        counter!("job chunks on workers", d.worker_chunks);
+        counter!("workers spinning us", d.spin_ns / 1000);
+        counter!("workers asleep us", d.sleep_ns / 1000);
+        // A library may have switched on flush-to-zero (D61), here or in a
+        // worker (D69).
+        if !self.denormals_warned {
+            let place = if !kiln_math::denormals_work() {
+                Some("the main thread")
+            } else if !self.jobs.denormals_work() {
+                Some("a job worker")
+            } else {
+                None
+            };
+            if let Some(place) = place {
+                self.denormals_warned = true;
+                eprintln!(
+                    "kiln: denormal floats are flushed to zero on {place}: a library \
+                     (an audio plugin or an injected overlay?) changed the CPU's float mode, \
+                     so replays will play out differently"
+                );
+            }
+        }
+    }
+
     /// The clock: ticks run and dropped.
     #[must_use]
     pub fn clock(&self) -> &FixedClock {
@@ -889,6 +990,7 @@ impl FrameHandler for Runner<'_> {
     }
 
     fn frame(&mut self, frame: &mut Frame<'_>) {
+        self.start_frame();
         let mut requests = Requests::default();
         // The debug keys are the runtime's: the game never sees them.
         let mut input = *frame.input;
@@ -919,15 +1021,6 @@ impl FrameHandler for Runner<'_> {
         }
         if keys.pause {
             self.paused = !self.paused;
-        }
-        // A library may have switched on flush-to-zero (D61).
-        if !self.denormals_warned && !kiln_math::denormals_work() {
-            self.denormals_warned = true;
-            eprintln!(
-                "kiln: denormal floats are flushed to zero on the main thread: a library \
-                 (an audio plugin or an injected overlay?) changed the CPU's float mode, \
-                 so replays will play out differently"
-            );
         }
         self.input.accumulate(&input);
         self.elapsed += frame.dt;
@@ -985,6 +1078,8 @@ impl FrameHandler for Runner<'_> {
                 ticks: n,
                 total_ticks: (self.clock.ticks(), self.clock.dropped()),
                 allocs: frame.allocs,
+                jobs: &self.jobs,
+                arena: &self.arena,
                 requests: &mut requests,
             };
             self.game.render(&mut ctx);
@@ -1541,6 +1636,65 @@ mod tests {
         drop(runner);
         assert_eq!(game.presses, 0, "the press during the pause was dropped");
         assert!(!game.saw_debug_key);
+    }
+
+    /// Ticks get the job pool and the frame arena (D68, D70): a frame's
+    /// first tick finds the arena empty, its later ticks see what the
+    /// earlier ones put there.
+    #[test]
+    fn the_game_gets_the_pool_and_the_frame_arena() {
+        struct Crowd {
+            hp: Vec<f32>,
+            /// The arena's use as each tick starts.
+            seen: Vec<usize>,
+        }
+        impl Game for Crowd {
+            fn setup_gpu(&mut self, _gpu: &Gpu, _format: TargetFormat) {}
+            fn reset(&mut self, _seed: u64) {
+                self.hp.fill(100.0);
+            }
+            fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+                ctx.jobs.for_each(&mut self.hp, |h| *h -= 1.0);
+                self.seen.push(ctx.arena.used());
+                let near = ctx.arena.alloc_slice_fill(1000, 0u32);
+                near[999] = 7;
+            }
+            fn render(&mut self, _ctx: &mut RenderCtx<'_>) {}
+        }
+        let mut game = Crowd {
+            hp: vec![0.0; 50_000],
+            seen: Vec::new(),
+        };
+        let mut c = config();
+        c.jobs.workers = Some(3);
+        let mut runner = Runner::new(&c, &mut game);
+        assert_eq!(runner.jobs().threads(), 4);
+        let mut input = InputState::default();
+        let mut per_frame = Vec::new();
+        // Frames of 0 to 3 ticks.
+        for (i, ms) in [17u64, 34, 50, 5, 17].into_iter().enumerate() {
+            let before = runner.clock().ticks();
+            let dt = Duration::from_millis(ms);
+            let mut f = Frame::headless(&input, None, None, WindowState::new(64, 64), dt, i as u64);
+            runner.frame(&mut f);
+            input.end_tick();
+            per_frame.push(runner.clock().ticks() - before);
+        }
+        assert!(
+            per_frame.contains(&0) && per_frame.contains(&3),
+            "{per_frame:?}"
+        );
+        let ticks = runner.clock().ticks();
+        assert!(runner.jobs().stats().jobs >= ticks, "a job per tick");
+        drop(runner);
+        let want: Vec<usize> = per_frame
+            .iter()
+            .flat_map(|&n| (0..n as usize).map(|k| 4000 * k))
+            .collect();
+        assert_eq!(game.seen, want);
+        #[allow(clippy::cast_precision_loss, reason = "a few ticks")]
+        let hp = 100.0 - ticks as f32;
+        assert!(game.hp.iter().all(|&h| h == hp));
     }
 
     /// F6 replays in the session (the status line says so) and F6 again

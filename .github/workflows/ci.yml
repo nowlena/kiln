@@ -47,6 +47,25 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Miri, Rust's checker for undefined behaviour, runs the job pool's tests
+  # and the arena's (the `unsafe` cores of kiln-jobs and kiln-alloc, D68,
+  # D72), the stress test over 8 thread schedules. Miri needs a nightly
+  # compiler; it is pinned to a date so the job doesn't change under us.
+  miri:
+    runs-on: ubuntu-latest
+    env:
+      NIGHTLY: nightly-2026-12-09
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the nightly toolchain with Miri
+        run: rustup toolchain install $NIGHTLY --profile minimal --component miri,rust-src
+      - name: kiln-jobs under Miri
+        run: cargo +$NIGHTLY miri test -p kiln-jobs --lib --test stress
+        env:
+          MIRIFLAGS: -Zmiri-many-seeds=0..8
+      - name: The arena under Miri
+        run: cargo +$NIGHTLY miri test -p kiln-alloc --no-default-features --lib arena
+
   # GitHub's Windows machines build with Microsoft's compiler (MSVC), not the
   # llvm-mingw cross-build used on the development machine (D23). The tests
   # are the same; this also covers mimalloc built by MSVC, which D26 left

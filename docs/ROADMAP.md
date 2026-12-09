@@ -14,7 +14,8 @@ the GPU, Phase 5 added 2D drawing, text, 3D lines and live shader
 reloading, and Phase 6 the game loop: fixed ticks, keyboard and mouse,
 and recovery from a lost GPU; Phase 7 the in-game overlay and debug
 drawing; Phase 8 recording, replays checked tick by tick, pause and
-step. The phases after it build the renderer and the tools on top.
+step; Phase 9 the job pool and the frame arena. The phases after it
+build the renderer and the tools on top.
 
 The engine is built bottom-up, one crate at a time, and each phase ends with
 something you can run or test.
@@ -536,58 +537,58 @@ costly with crowds.
 
 ---
 
-## Phase 9: `kiln-jobs` and the frame arena
+## Phase 9: `kiln-jobs` and the frame arena (done)
 
-Loading, culling and animation all want every core. Building the job
-system before them means they are written parallel from the start, not
-retrofitted.
+Every core works on the frame, and scratch memory costs a nanosecond.
+Research and evidence: `docs/DECISIONS.md`, D66–D71 (research) and
+D72–D73 (the build and its measurements).
 
 **Engine ideas:**
-- **A job system** is a fixed pool of worker threads that take small tasks
-  from queues. Like a pool of Web Workers, but sharing memory, with the
-  borrow checker proving no two jobs write the same data.
+- **A job system** is a fixed pool of worker threads that take chunks of
+  a big piece of work. Like a pool of Web Workers, but sharing memory,
+  with the borrow checker proving no two chunks write the same item.
 - **A frame arena** is a block of memory handed out by bumping a pointer
-  and thrown away whole at the end of the frame. Scratch data costs nothing
-  to allocate or free, which makes "zero heap allocations per frame"
-  practical for flexible game code.
+  and thrown away whole at the end of the frame. Scratch data costs
+  nothing to allocate or free, which makes "zero heap allocations per
+  frame" practical for flexible game code.
+- **Results by chunk number, chunks fixed by the item count:** the same
+  answer on any number of cores, so replays and co-op still agree.
 
-**Research first:**
-- Queue design: per-thread work-stealing deques vs one shared queue, at 8
-  threads. Spin-then-sleep tuning: a thread wake costs ~27 µs under WSL2
-  (D19); measure native Windows.
-- A safe API: `scope`-style borrowing so jobs can use data on the stack;
-  parallel-for over slices.
-- Whether the arena needs `unsafe` (it does, inside `kiln-alloc`, the crate
-  where `unsafe` is allowed) and how its API stays safe.
-- Deterministic results regardless of which thread runs which job:
-  results combined by job index, never by which finished first (D61).
-  The sandbox's replay test must still pass with work on the pool. Each
-  worker checks `denormals_work()` too (D61).
-- Compare against `rayon` as a baseline, the way D21 compared against ash.
+**Built:**
+- **`kiln-jobs`** (D66–D69, D71, D72): 7 workers plus the calling thread
+  on 8 cores. `ctx.jobs.for_each(&mut monsters, |m| ...)`,
+  `for_each_chunk`, `map_into`, `map_chunks_into`, `reduce`, `run`;
+  `named(&JOB_NAME)` for the trace. Work is a range cut into chunks
+  claimed with one atomic add; a tree wake (one, then two each) and a
+  10 µs spin; panics carried to the caller; 0 allocations per job. The
+  `unsafe` (7 blocks) is fenced in one file and checked by Miri, in CI.
+- **`kiln_alloc::Arena`** (D70, D72): a bump allocator; `ctx.arena` is
+  the frame's (reset each frame, 4 MB), `job.arena` a chunk's. Values,
+  slices and whole `Vec`s (`ctx.arena.vec()`).
+- **The runtime** owns both and lends them in `UpdateCtx` and
+  `RenderCtx`; `KILN_WORKERS=n`. Workers are rows `job 0` … `job 6` in
+  the trace and the flame chart, with a zone per job; they hand over
+  their zones and debug draw when they go idle. Counters: arena use,
+  jobs, chunks, workers' spin and sleep time. Denormals are checked on
+  the workers too.
+- **Sandbox:** a crowd of 100,000 monsters with poison, slow and drain
+  ticks on every core and is hashed by chunk; the old fake work moved
+  onto the pool. The recorded flight replays bit-identically on Linux
+  and Windows and on 1, 2, 4 and 8 threads.
 
-**Steps:**
-1. `kiln-jobs`: the pool, `scope`, `parallel_for`, with trace zones per job
-   and one Perfetto row per worker.
-2. Frame arena in `kiln-alloc`, reset by the runtime each frame, counted
-   separately from the heap.
-3. The sandbox's fake work moves onto the job system.
+**Measured (D73):**
+- 100,000 light items: **7.9× (Linux), 8.4× (Windows) on 8 threads**;
+  heavy items 7.9×; 0 allocations per job (D73).
+- A job costs ~1 µs plus ~15 ns a chunk; a wake 1.5 µs on Windows
+  (16 µs under WSL2), but a sleeping worker takes ~10 µs to start.
+- The arena: 0.9 ns a value against the heap's 4.8–6.8.
+- The sandbox's tick, with its crowd of 100,000: 1,449 µs on one thread,
+  291 µs on eight; kiln 0 allocations per frame; edit-to-run 0.36–0.62 s
+  (budgets 2 s and 5 s).
 
-**Measure it:** job overhead (ns per job), scaling at 1, 2, 4 and 8
-threads, wake latency, arena allocation cost against mimalloc.
-
-**Done when:** a parallel-for over 100,000 items scales near-linearly to 8
-cores with 0 heap allocations per frame, and the trace shows why.
-
-**Research done** (D66–D71): kiln's own pool, not `rayon` (6.2–6.9× on
-light work at 8 threads where `rayon` drops below 1×; 0 allocations);
-work as a range cut into chunks claimed with one atomic add; 7 workers
-plus the caller, a tree wake (1.4 µs on Windows) and a 10 µs spin;
-chunks fixed by item count and results kept by chunk number (one answer
-on any thread count); a per-thread bump arena in `kiln-alloc` (0.77 ns
-against the heap's 4.1, and `Vec`s in it through Rust 1.100's stable
-`Allocator`); workers flush trace and debug draw when they go idle.
-`unsafe` is allowed in `kiln-jobs` (the user's decision, D68). Build
-next.
+**For later:** asset loading gets its own low-priority thread, not this
+pool (D66). Phases 10–13 (culling, instance data, animation, physics)
+are written for `ctx.jobs` from the start.
 
 ---
 

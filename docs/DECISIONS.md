@@ -3816,3 +3816,285 @@ thread descheduled while holding it holds everyone up: tens of µs.
   (`debug::reserve_thread`) and on going idle (`debug::flush_thread`).
 - Counters per frame: jobs run, chunks, and the time workers spent
   asleep or spinning, so the overlay can show how busy the pool was.
+
+---
+
+## D72. Phase 9 as built
+
+*2026-12-09.* What was built from D66–D71, and where the build differs
+from or adds to them.
+
+**`kiln_alloc::Arena`** (D70), `crates/alloc/src/arena.rs`:
+- `Arena::new(bytes)`, `alloc(value)`, `alloc_slice_copy`,
+  `alloc_slice_fill_with`, `alloc_slice_fill`, `alloc_str`, `vec()`,
+  `vec_with_capacity(n)` (a `Vec<T, &Arena>` through std's stable
+  `Allocator`, confirmed on 1.100.1), `reset(&mut self)`, and `used`,
+  `capacity`, `high_water`, `blocks_added`. Values must be `Copy`.
+  `Send`, not `Sync`.
+- It **bumps upwards**, not downwards as Fitzgerald's article recommends:
+  only an upward arena can grow its newest `Vec` in place, which D70
+  wanted. The cost is one add and one compare more; it still measures
+  0.89–0.91 ns (D73). Dropping or shrinking the newest allocation gives
+  its room back.
+- Blocks are 64-byte aligned; room for 16 is reserved up front. When full
+  it moves to a later block that fits or adds one, at least as large as
+  the first (one counted heap allocation), kept across resets.
+- The fix for the known `cargo doc` issue: the crate docs no longer link
+  to `backtraces`, which exists only with that feature.
+
+**`kiln-jobs`** (D66–D69, D71), a new crate (layer 1: math, trace,
+alloc):
+- `Jobs::new(&JobsConfig)` starts `workers` threads (`None`: cores − 1)
+  named `job 0` … `job N`, each with its own `Arena` (1 MB), and returns
+  once they have all started, so their start-up allocations are done.
+  `JobsConfig` also holds the spin (10 µs), the caller's arena (1 MB) and
+  two hooks, `on_start` and `on_idle`.
+- The calls, as D68 sketched them: `for_each(&mut items, |item|)`,
+  `for_each_chunk(&mut items, size, |job, chunk|)`,
+  `map_into(&src, &mut dst, |x| y)`, plus
+  `map_chunks_into(&src, size, &mut out, |job, chunk| r)` (one result per
+  chunk, stored by chunk number) and
+  `reduce(&items, size, identity, map, fold)` (folds those results in
+  chunk order on the caller, the per-chunk slots in the caller's arena),
+  and `run(chunks, |job|)` for work that isn't a slice. A `Job` has
+  `index`, `start` (first item), `chunks` and `arena`.
+- **Named jobs:** `jobs.named(&CULL)` with
+  `static CULL: JobName = JobName::new("cull")` names the job's zones,
+  on every worker's row and around the caller's call. D71 had one zone
+  name for all jobs; the trace is much easier to read when each job
+  says what it is. A `static` because a zone name's id is found once.
+- `default_chunk(n) = max(n / 64, 256)`; `MIN_CHUNK = 256`; `chunk_count`.
+- `JobStats` (jobs, inline jobs, chunks, chunks run by workers, wakes,
+  spin and sleep time), `Jobs::denormals_work`, `is_worker()`.
+- **The protocol** (`pool.rs`): the caller writes the task (an erased
+  pointer to its closure, the chunk count), resets `next` and `done`,
+  sets `open`, bumps the `epoch` and wakes one sleeper, then claims
+  chunks itself. A worker counts itself in `active`, checks `open`,
+  reads the task, wakes two more sleepers while chunks remain, and
+  claims chunks. Each chunk ends with `done += 1`.
+- **One change from the obvious design:** the caller returns as soon as
+  `done` reaches the chunk count; it does *not* wait for every worker to
+  leave the job. A worker still inside can only claim numbers past the
+  end, and never touches the closure again. The wait for `active == 0`
+  moves to the start of the *next* job, where it is almost always
+  already true. Waiting at the end would let one worker descheduled
+  between its last chunk and its exit hold the caller for a whole OS
+  time slice (milliseconds).
+- **`unsafe`:** 7 blocks and 3 `unsafe impl`s, all in `pool.rs` (D68
+  guessed ~6), each with a `// SAFETY:` comment: writing and reading
+  the task, calling the erased closure (3), cutting the slice into
+  chunks, and `Sync`/`Send` for the shared state and the slice pointer.
+  `lib.rs` keeps the workspace's `deny`.
+- **Nesting can't happen.** D68 said a job started inside a job would
+  run inline. `Jobs` is not `Sync` (it holds `Cell`s), and a job's
+  closure must be `Sync`, so a chunk can't capture its own pool: the
+  compiler refuses it. Jobs of one chunk, and pools with no workers,
+  run inline on the caller.
+- **Panics:** each chunk runs under `catch_unwind`; the first panic is
+  kept, the other chunks run, then it carries on in the caller. The
+  caller's own chunks are caught too, so it never unwinds while workers
+  still use its data.
+- **Waking** (D67): workers spin 10 µs (checking the clock every 32
+  spins), then run `on_idle` and flush their trace zones, then mark a
+  bit in `sleeping` and park. The caller wakes one, each worker that
+  comes in wakes two. Measured against the caller waking two or all
+  seven (D73): waking all seven is steadier at p50 for one-chunk-per-
+  thread jobs but worse at p99 and costs the caller every wake, so the
+  tree stays.
+
+**The runtime:** `Config::jobs` (a `JobsConfig`; `KILN_WORKERS=n`, also
+forwarded to Windows `.exe`s) and `Config::frame_arena` (4 MB). The
+runtime owns the `Jobs` (its hooks are `kiln_debug::reserve_thread` and
+`flush_thread`) and the frame `Arena`; `UpdateCtx` and `RenderCtx` lend
+`jobs: &Jobs` and `arena: &Arena`. Each frame starts by resetting the
+arena (so `render` still sees what the frame's ticks put there) and by
+recording counters: `frame arena KB`, `jobs`, `job chunks`,
+`job chunks on workers`, `workers spinning us`, `workers asleep us`. The
+denormals check now covers the workers too. `kiln` re-exports
+`kiln::jobs`, `Jobs` and `Arena`; its `trace` feature turns on
+`kiln-jobs/trace`.
+
+**Debug draw from workers:** a worker hands its shapes over when it goes
+idle, so shapes a chunk queued during a tick usually join that tick's.
+One handed over after the tick ended shows with the next frame's
+shapes instead: it is debug drawing, so this is left as is.
+
+**The sandbox:** its hand-made worker thread is gone. Each tick it now
+runs a **crowd of 100,000 monsters** with the target game's effects
+(poison, slow, drain; random events from `hash64(seed, tick, id)`, so
+the order chunks run in doesn't matter) in chunks of 2,048, then a
+second job hashes each chunk and totals its health
+(`map_chunks_into`); `hash_state` writes the 49 chunk hashes and the
+total. The fake work (sum, sort, transform, visible count) is on the
+pool too. Chunk 0 debug-draws crosses on 32 monsters and says which
+thread ran it. The help panel shows the crowd and the thread count.
+
+**Tests:**
+- `kiln-alloc`: 7 arena tests (alignment, reset and high water, overflow
+  adds one kept block, a `Vec` grows in place only while newest,
+  dropping the newest gives room back, a `Vec` drops its elements,
+  random allocations never overlap).
+- `kiln-jobs`: 15 unit tests (every item once for random sizes and
+  thread counts; chunk numbers; `map_into`; results by chunk number;
+  **a float sum gives one answer on 1, 2, 4 and 8 threads**; **60 ticks
+  of 100,000 monsters give bit-identical state on 1, 2, 4 and 8
+  threads**; panics; the arena per chunk; sleeping workers wake; stats;
+  no workers; named jobs); `stress` (20,000 random jobs per pool size,
+  with panics and short spins so workers also sleep between jobs);
+  `zero_alloc` (a `harness = false` program: 2,000 jobs with sleeps and
+  wakes make 0 heap allocations, process-wide).
+- **Miri** (`cargo +nightly miri test`, nightly 2026-12-09): the 15 unit
+  tests, `stress` over 8 thread schedules
+  (`MIRIFLAGS=-Zmiri-many-seeds=0..8`) and the arena tests: no undefined
+  behaviour, no data race. A new CI job runs them on that nightly.
+- `kiln-runtime`: the game gets the pool and the frame arena; a frame's
+  first tick finds the arena empty, later ticks see the earlier ones'.
+- The sandbox's `replay` test: the flight, **re-recorded on Windows**
+  with the crowd, replays bit-identically on Linux and Windows, and also
+  on pools of 1, 2, 4 and 8 threads. **It can fail:** making the hash
+  job's chunk size depend on the thread count diverges at tick 0 on 1
+  thread.
+
+---
+
+## D73. Phase 9 measurements
+
+*2026-12-09.* `cargo bench -p kiln-jobs` and `-p kiln-alloc` on Linux
+(WSL2) and as Windows `.exe`s, each run after 30 s of >92% idle in
+`/proc/stat`; the sandbox in its window on Windows (RTX, release,
+uncapped, 2,000 frames).
+
+**A warning about "idle".** `/proc/stat` sees only the WSL2 VM. One run
+on an idle-looking machine gave 6.6–7.0× at 8 threads where the runs
+before and after gave 7.9–8.5×: something on the Windows side held a
+core for the whole run. Before this was caught, a sandbox run during
+another project's test suite (vitest on most cores) put a tick at 1,126
+µs and a worker's zone at 578 ms. Benchmarks of the pool need the
+Windows side quiet too; take the best of several runs.
+
+**Scaling: a parallel-for over 100,000 monsters** (48 bytes; "light" is
+an effect tick, 3.2 ns an item; "heavy" 52 ns; best of 50; speed-up over a
+plain loop; Linux / Windows, typical runs):
+
+| Threads | Light, chunks of 2,048 | Light, default chunk (64 chunks) | Heavy, chunks of 256 |
+|---|---|---|---|
+| 1 | 1.08× / 1.11× | 1.08× / 1.11× | 1.00× / 1.00× |
+| 2 | 2.17× / 2.29× | 2.20× / 2.30× | 2.00× / 1.99× |
+| 4 | 4.34× / 4.42× | 4.43× / 4.51× | 4.00× / 3.97× |
+| **8** | **7.88× / 8.35–8.46×** (40.9 / 37.8 µs) | 7.81× / 8.42–8.57× | **7.90× / 7.90–7.92×** |
+| 8, a core busy elsewhere | 6.95× / 6.57× | 7.76× / 7.51× | 6.91× / 6.79× |
+
+- **Phase 9's "done when" is met:** 100,000 items scale near-linearly to
+  8 cores (light work slightly above 8×: the pool's chunked loop
+  compiles a little better than the plain one, as the 1-thread row
+  shows), with 0 heap allocations.
+- With a core busy elsewhere, 64 chunks lose much less than 49: D67's
+  "several chunks per thread" again.
+
+**Per-job cost** (7 workers awake, best of 30; Linux / Windows):
+
+| | Per job | Per chunk |
+|---|---|---|
+| Empty job of 8 chunks | 1.0–1.2 µs / 1.0–1.3 µs | 127–156 ns |
+| Empty job of 64 chunks | 1.8–2.0 µs / 1.9–2.3 µs | 29–36 ns |
+| Empty job of 1,000 chunks | 14.6–15.2 µs / 14.7–17.4 µs | **14.6–17.4 ns** (D66: 10–15) |
+| One chunk (runs inline) | 1.0–1.1 ns | |
+
+A job costs about 1 µs before its first chunk: the caller and seven
+workers trade a handful of cache lines (`open`, `epoch`, `active`,
+`next`, `done`). Below ~20 µs of total work a job doesn't pay.
+
+**Waking** (an 8-chunk job after the pool sat idle; µs, p50 / p99 of
+400; Linux / Windows):
+
+| Idle for | Trivial chunks | 8 × 57 µs (ideal 57) |
+|---|---|---|
+| 300 µs | 15.7 / 37 ; **1.5–1.6 / 6–37** | 154 / 377 ; 115 / 216–501 |
+| 2 ms | 16.4 / 37 ; 3.0–3.8 / 23–29 | 187 / 487 ; 98–112 / 159–182 |
+
+As D67 measured (1.4 µs and 15.7 µs). The 8 × 57 µs case is slower
+than D67's 73 µs on Windows; a probe timed when each chunk started:
+
+| Chunk start (p50, Windows, 300 µs idle) | 1st (caller) | 2nd | 4th | 8th |
+|---|---|---|---|---|
+| µs after the job began | 1.7 | 11.2 | 18.1 | 26.3 (p90 65) |
+
+**The wake call costs 1.4 µs, but a sleeping worker takes ~10 µs to start
+running** (its core leaves a power-saving state). With exactly one chunk
+per thread, a late worker means the caller runs a second chunk: 2 × 57.
+Waking more from the caller, on an idle machine (p50 µs, two rounds of
+400 each, 300 µs / 2 ms idle):
+
+| The caller wakes | p50 | p99 |
+|---|---|---|
+| 1, each worker 2 more (built) | 76–116 / 88–91 | 136–146 |
+| 2 | 117 / 90–117 | 143–307 |
+| all 7 | 70–76 / 76–77 | 161–219 |
+
+Waking all seven helps this worst case at p50, but its p99 is worse and
+the caller pays every wake before its own work: 7 × 1.4 µs on Windows,
+7 × 15.7 µs under WSL2 (D67: 9.5 and 106 µs for a trivial job). **The
+tree stays**; the fix for this case is D67's rule, at least 4 chunks
+per thread.
+
+**D67's frame-like test** (3 ms other work, then 4 × (100 µs serial +
+heavy update of 10,000); µs p50 / p99 of 300; Linux / Windows):
+
+| | p50 | p99 |
+|---|---|---|
+| One thread | 2,527 / 2,528–2,568 | 3,947 / 3,417–3,869 |
+| 8 threads, spin 0 | 1,095 / 901–918 | 1,577 / 1,145–1,271 |
+| **8 threads, spin 10 µs** | 1,094 / 915–964 | 1,640 / 1,300–1,641 |
+| 8 threads, spin 100 µs | 1,106 / 936–947 | 1,777 / 1,338–1,644 |
+
+Spin length barely matters here; 10 µs stays (D67).
+
+**The arena** (ns per operation; Linux / Windows; the heap is mimalloc
+under `CountingAlloc`):
+
+| | Heap | Arena |
+|---|---|---|
+| A 64-byte value | 4.78 / 6.83 | **0.89 / 0.91** |
+| Copy of 100 `u32`s | 6.57 / 7.96 | 3.47 / 3.56 |
+| `Vec` with room for 100, 100 pushes | 43.2 / 43.5 | 35.9 / 35.8 |
+| `Vec::new`, 100 pushes (grows) | 92.1 / 102.6 | **56.6 / 54.4** |
+| `reset` | | 0.93 / 0.62 |
+
+As D70 measured (0.77 ns in scratch, which didn't count the reset): 5–7×
+cheaper than the heap for a value, 1.7–1.9× for a growing `Vec`.
+
+**The sandbox in its window** (Windows, RTX, release, uncapped, idle
+machine; average over the run's ticks):
+
+| Zone (main thread) | 1 thread (`KILN_WORKERS=0`) | 8 threads | Speed-up |
+|---|---|---|---|
+| A whole tick (`update`) | 1,449 µs | **291 µs** | 5.0× |
+| crowd (effects), 100,000 monsters | 534 | 109 | 4.9× |
+| crowd (hash + health) | 277 | 51 | 5.5× |
+| ai (sort chunks) | 617 | 113 | 5.5× |
+
+Short jobs (~100 µs) don't reach the benchmark's 8×: between them the
+main thread does serial work longer than the 10 µs spin (copying the
+100,000 numbers to sort, for one), so the workers sleep and each job
+pays a wake (~10–25 µs until all are running). The trace shows it: each
+`job N` row has one zone per job, 3.4–6.0 ms of them over the run, with
+gaps where the main thread works alone. Frames: 0.16 ms p50, 0.51 ms
+p99; **kiln 0 allocations per frame** in the window, and in
+`zero_alloc` on llvmpipe and on the RTX.
+
+**The loop** (`cargo bench -p kiln-runtime`): `Runner::frame` 84.5 ns at
+144 Hz, 117 at 60 Hz, 146 at 30 Hz (Phase 8: 84 / 114 / 151). Resetting
+the arena costs ~1 ns; the counters compile out without `trace`.
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.38 s | 0.36 s | 0.39 s | 0.38 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.43 s | 0.44 s | 0.46 s | 0.45 s | 5 s |
+| Engine (`crates/jobs/src/pool.rs`) | 0.47 s | 0.48 s | 0.49 s | 0.49 s | 5 s |
+| Engine (`crates/alloc/src/arena.rs`) | 0.62 s | 0.62 s | 0.62 s | 0.61 s | 5 s |
+
+**Not checked by hand at the machine yet:** the job rows in the
+overlay's flame chart and the crowd's debug crosses in the window (the
+Perfetto export was checked with `trace_processor_shell`).

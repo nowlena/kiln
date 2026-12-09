@@ -4,13 +4,19 @@
 //!
 //! Each row calls the allocators directly through `GlobalAlloc`, so the
 //! base allocator and the counting wrapper are measured in the same program.
+//! The arena rows (D70) compare against `Box` and `Vec` on the heap the
+//! game uses: `CountingAlloc` over the base allocator, installed here as
+//! the global allocator.
 
 #![allow(unsafe_code, reason = "calls GlobalAlloc methods directly")]
 
-use kiln_alloc::CountingAlloc;
+use kiln_alloc::{Arena, CountingAlloc};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::time::Instant;
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
 
 const RUNS: usize = 15;
 
@@ -178,6 +184,8 @@ fn main() {
         }),
     );
 
+    arena_rows();
+
     #[cfg(feature = "backtraces")]
     {
         use kiln_alloc::backtraces;
@@ -193,4 +201,119 @@ fn main() {
         row("  pair, armed (one stack capture)", ns);
         backtraces::clear();
     }
+}
+
+/// The frame arena against the heap (D70). Each batch of `BATCH` operations
+/// ends with a reset, which is included.
+fn arena_rows() {
+    const BATCH: usize = 1000;
+    const BATCHES: usize = 100;
+    const OPS: usize = BATCH * BATCHES;
+    let mut arena = Arena::new(1 << 20);
+    println!(
+        "arena (D70), against the heap ({} under CountingAlloc):",
+        kiln_alloc::BASE_NAME
+    );
+    row(
+        "  64-byte value: Box::new + drop",
+        best(OPS, || {
+            for _ in 0..OPS {
+                black_box(Box::new(black_box([7u64; 8])));
+            }
+        }),
+    );
+    row(
+        "  64-byte value: Arena::alloc",
+        best(OPS, || {
+            for _ in 0..BATCHES {
+                for _ in 0..BATCH {
+                    black_box(arena.alloc(black_box([7u64; 8])));
+                }
+                arena.reset();
+            }
+        }),
+    );
+    let src: Vec<u32> = (0..100).collect();
+    row(
+        "  copy of 100 u32s: to_vec + drop",
+        best(OPS, || {
+            for _ in 0..OPS {
+                black_box(black_box(&src[..]).to_vec());
+            }
+        }),
+    );
+    row(
+        "  copy of 100 u32s: alloc_slice_copy",
+        best(OPS, || {
+            for _ in 0..BATCHES {
+                for _ in 0..BATCH {
+                    black_box(arena.alloc_slice_copy(black_box(&src[..])));
+                }
+                arena.reset();
+            }
+        }),
+    );
+    row(
+        "  Vec with room for 100, 100 pushes: heap",
+        best(OPS, || {
+            for _ in 0..OPS {
+                let mut v = Vec::with_capacity(100);
+                for i in 0..100u32 {
+                    v.push(black_box(i));
+                }
+                black_box(&v);
+            }
+        }),
+    );
+    row(
+        "  Vec with room for 100, 100 pushes: arena",
+        best(OPS, || {
+            for _ in 0..BATCHES {
+                for _ in 0..BATCH {
+                    let mut v = arena.vec_with_capacity(100);
+                    for i in 0..100u32 {
+                        v.push(black_box(i));
+                    }
+                    black_box(&v);
+                }
+                arena.reset();
+            }
+        }),
+    );
+    row(
+        "  Vec::new, 100 pushes (grows): heap",
+        best(OPS, || {
+            for _ in 0..OPS {
+                let mut v = Vec::new();
+                for i in 0..100u32 {
+                    v.push(black_box(i));
+                }
+                black_box(&v);
+            }
+        }),
+    );
+    row(
+        "  Vec::new, 100 pushes (grows): arena",
+        best(OPS, || {
+            for _ in 0..BATCHES {
+                for _ in 0..BATCH {
+                    let mut v = arena.vec();
+                    for i in 0..100u32 {
+                        v.push(black_box(i));
+                    }
+                    black_box(&v);
+                }
+                arena.reset();
+            }
+        }),
+    );
+    row(
+        "  Arena::reset",
+        best(OPS, || {
+            for _ in 0..OPS {
+                arena.reset();
+                black_box(&arena);
+            }
+        }),
+    );
 }

@@ -36,10 +36,10 @@ something they can run at the end of each phase.
   version: add it there first (D30). `mul_add` is banned too.
 - CI (`.github/workflows/ci.yml`) fails on any warning, on Linux and
   Windows. The compiler is pinned in `rust-toolchain.toml` (D29).
-- `unsafe` is denied. The only exceptions: `kiln-alloc` (the allocator),
-  `kiln-jobs` (the job pool's core, D68; once built) and the single
+- `unsafe` is denied. The only exceptions: `kiln-alloc` (the allocator
+  and `Arena`), `kiln-jobs` (`src/pool.rs` only, D68, D72) and the single
   `rdtsc` line in `crates/trace/src/clock.rs` (D9). Each needs a
-  `// SAFETY:` comment.
+  `// SAFETY:` comment. Changes to them get re-run under Miri (below).
 - `missing_docs` is on: document every public item.
 - Plain `f32` maths in hot code: no SIMD intrinsics, no `mul_add`, no
   alignment tricks; `.cargo/config.toml` sets `target-cpu=native` (D2, D3).
@@ -65,6 +65,10 @@ cargo bench -p kiln-input                       # action bindings, input state
 cargo bench -p kiln-runtime                     # the loop's own cost per frame
 cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a GPU), number writer, debug draw
 cargo bench -p kiln-replay                      # recording a tick, reading back, StateHasher, replay files
+cargo bench -p kiln-jobs                        # per-job cost, scaling 1-8 threads, wakes, frame-like test
+cargo +nightly miri test -p kiln-jobs --lib --test stress   # the pool's unsafe core under Miri
+                                                # (CI adds MIRIFLAGS=-Zmiri-many-seeds=0..8)
+cargo +nightly miri test -p kiln-alloc --no-default-features --lib arena
 KILN_WINDOW_TEST=1 cargo wtest -p kiln-platform --test window   # D46's cases in a real window (opens one)
 cargo win -p sandbox --profile fast             # everyday run: the window on Windows, on the RTX
 cargo win -p sandbox --release                  # for recorded numbers; writes sandbox.pftrace
@@ -77,7 +81,8 @@ cargo run -p sandbox --profile fast             # in WSL2 (WSLg, Vulkan on llvmp
 Every game (`Config::with_env`) reads `KILN_FRAMES=n` (close after n
 frames; at 144 Hz, 900 frames is only 6 s), `KILN_UNCAPPED=1` (no vsync)
 `KILN_MAX_FPS=n`, `KILN_OVERLAY=0|1` (overlay hidden or shown at
-start), `KILN_SEED=n` (the seed `Game::reset` gets) and
+start), `KILN_SEED=n` (the seed `Game::reset` gets), `KILN_WORKERS=n`
+(job workers; 0 runs every job on the main thread) and
 `KILN_REPLAY=path` (play a `.replay` file from the start; on Windows give
 a Windows path: `$(wslpath -w file)`); the sandbox also reads `KILN_LOSE_GPU_AT=n` (destroy
 the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
@@ -127,8 +132,9 @@ build D33–D36), Phase 5 2D, text, 3D lines, shader reload, GPU timing
 fixed ticks, input and actions, `Camera`, the failure policy** (research
 D44–D48, build D49–D50), **Phase 7 `kiln-debug`: the overlay, debug draw,
 F12 export** (research D51–D54, build D55–D56), **Phase 8 determinism:
-record, replay, pause, step** (research D57–D63, build D64–D65).
-ROADMAP.md is the source of truth.
+record, replay, pause, step** (research D57–D63, build D64–D65),
+**Phase 9 `kiln-jobs` and the frame arena** (research D66–D71, build
+D72–D73). ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
 - Tests that count process-wide allocations must be `harness = false`
@@ -296,10 +302,11 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   ~8 µs). Its graph shows the *previous* frame (a frame's time is known
   only when the next starts).
 - Debug draw is free functions (`kiln::debug::line`, `sphere`, `text`, …)
-  on thread-local queues with fixed room. **A worker thread calls
-  `debug::reserve_thread()` once at start and `debug::flush_thread()` +
-  `trace::flush_thread()` after its work**, or its first shape allocates
-  mid-frame and its zones never show in the flame chart.
+  on thread-local queues with fixed room. **A thread the game starts
+  itself calls `debug::reserve_thread()` once at start and
+  `debug::flush_thread()` + `trace::flush_thread()` after its work**, or
+  its first shape allocates mid-frame and its zones never show in the
+  flame chart. The job pool's workers do this on their own (D71).
 - F12's export runs on a persistent thread in `Scope::Dev`; the frame
   stays at 0 kiln allocations.
 - `zero_alloc` allows wgpu's count to move ±4 (it follows upload size).
@@ -348,54 +355,45 @@ test is now a plain program that runs tests in turn, prints each name
 first and closes the GPU before exiting (D65's follow-up). If CI shows
 a crash there again, the last `gpu: <name> ...` line names the test.
 
-**Phase 9 research decided** (D66–D71; numbers in DECISIONS):
-- D66: **kiln's own pool, no `rayon`.** Work is a range cut into
-  chunks; each thread claims the next chunk with one atomic add
-  (~10–15 ns). 100,000 light items at 8 threads: 6.2× (Linux) / 6.9×
-  (Windows), `rayon` 0.92–0.96×; heavy items 8× both. `rayon::spawn`
-  allocates per job; `std::thread::scope` costs ~270 µs and 25 allocs.
-  Asset loading (Phase 11) gets its own low-priority thread, not this
-  pool.
-- D67: **7 workers + the caller** (cores − 1). **Tree wake**: the
-  caller wakes one sleeper (`unpark`: 1.4 µs Windows, 15.7 µs WSL2),
-  each woken worker wakes two more. **Spin 10 µs**, then park: long
-  spins make the OS preempt our threads (p99 up to 7.5 ms). Aim for ≥ 4
-  chunks per thread; default chunk `max(n / 64, minimum)`.
-- D68: API: `ctx.jobs.for_each(&mut items, f)`, `for_each_chunk(items,
-  size, |job, chunk|)`, `map_into(&src, &mut dst, f)`; closures borrow
-  in place; nested jobs run inline; panics rethrown on the caller;
-  `job.arena`, `job.index`. **Needs `unsafe` in `kiln-jobs`** (lifetime
-  erasure as `std::thread::scope` does; disjoint `&mut` chunks): ~6
-  fenced blocks, tests also under Miri. **The user approved `unsafe`
-  in `kiln-jobs` (2026-12-09).**
-- D69: chunk boundaries depend only on item count and the caller's
-  chunk size, never thread count; results combined by chunk number
-  (a float sum: `rayon` 38–64 distinct answers in 200 runs, kiln's 1).
-  Workers check `denormals_work()` on start and each wake. Test: same
-  hashes on 1/2/4/8 threads.
-- D70: **`kiln_alloc::Arena`**, one per thread (an atomic shared one is
-  90–100 ns at 8 threads): 0.77 ns per value against mimalloc's 4.1;
-  `alloc` takes `Copy` values only; `Vec::new_in(&arena)` through
-  **Rust 1.100's stable `std::alloc::Allocator`** (checked on the pinned
-  compiler). The runtime's frame arena is `ctx.arena` (reset each
-  frame); each worker's is `job.arena` (reset after each job). Full →
-  adds a counted heap block, kept for later.
-- D71: workers named `job 0..6`, one zone per job; they flush trace and
-  debug draw **when going idle** (8 simultaneous flushes: p99 10–122
-  µs); the runtime passes `debug::reserve_thread`/`flush_thread` as
-  hooks (kiln-jobs is below kiln-debug).
-- **Benchmarking note:** other work on this machine (another project's
-  test runs) lifts p99s to 4–10 ms. Wait for an idle machine (the
-  Phase 9 scratch used a script: 30 s of >92% idle in `/proc/stat`).
+**Phase 9, as decided and built** (D66–D73; details in DECISIONS):
+- **`ctx.jobs`** (`kiln_jobs::Jobs`, owned by the runtime): 7 workers +
+  the caller on 8 cores. `for_each`, `for_each_chunk(items, size, |job,
+  chunk|)`, `map_into`, `map_chunks_into` (one result per chunk, by
+  chunk number), `reduce` (folds those in chunk order), `run(chunks,
+  |job|)`; `jobs.named(&STATIC_JOB_NAME)` names the zones. Work is a
+  range cut into chunks claimed with one atomic add; no `rayon` (D66).
+- **Chunk sizes are fixed by the caller or by the item count, never by
+  the thread count**, and results are combined by chunk number: the
+  same bits on 1–8 threads (D69). Tests check it, including the
+  sandbox's flight replayed on 1/2/4/8-thread pools.
+- **`ctx.arena`** (`kiln_alloc::Arena`): the frame's scratch, reset at
+  each frame's start; `job.arena` inside a chunk (reset after the job).
+  `Copy` values only, or `ctx.arena.vec()`. Full → one counted heap
+  block, kept (D70, D72).
+- Tree wake (one, then each wakes two), 10 µs spin, then park (D67).
+  A sleeping worker takes ~10 µs to *start running* on Windows even
+  though the wake call is 1.4 µs; waking more from the caller didn't
+  help (D73).
+- The caller returns when every chunk is done; the wait for workers to
+  leave happens at the start of the next job (D72). `Jobs` isn't
+  `Sync`, so a job can't reach its own pool: nesting can't happen.
+- Workers are `job 0..6` in the trace; they flush trace + debug draw
+  when going idle (runtime hooks `on_start`/`on_idle`). A worker's debug
+  shapes handed over after the tick ended show with the next frame.
+- **The sandbox's crowd** (100,000 monsters, poison/slow/drain) runs on
+  the pool and is fully hashed per tick (49 chunk hashes): **any change
+  to it means re-recording `tests/data/flight.replay` on Windows.**
+- Miri: a nightly toolchain is installed beside the pinned one
+  (`rustup toolchain install nightly --profile minimal --component
+  miri,rust-src`); CI pins `nightly-2026-12-09`. Miri can't run
+  mimalloc (C): test kiln-alloc there with `--no-default-features`.
+- **Benchmarking needs an idle machine:** the user's other project runs
+  vitest suites that take most cores, which made one sandbox run's job
+  times 5–8× worse. Wait for 30 s of >92% idle in `/proc/stat` first
+  (a 10-line script; D66, D73).
 
-**Next session: Phase 9 build** from D66–D71. Then D72+ for as-built and
-measurements. Fix the small `cargo doc` issue below while in
-`kiln-alloc`.
-
-**Small known issue:** `cargo doc` without `--all-features` fails with
-`-D warnings` on an intra-doc link to `backtraces` in
-`crates/alloc/src/lib.rs` (the module exists only with that feature).
-CI doesn't build docs, so nothing fails; fix it when touching kiln-alloc.
+**Next session: Phase 10 research** (3D meshes: the core scene
+renderer). Research first, D74+.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

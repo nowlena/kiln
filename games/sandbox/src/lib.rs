@@ -12,19 +12,26 @@
 //! - F5 saves a replay of everything since the start, F6 plays it back
 //!   (and checks every tick), F9 pauses, F10 steps one tick (Phase 8).
 //!
-//! Each tick (60 a second, whatever the frame rate) moves the camera and
-//! does Phase 3's fake game work on two threads: the main thread sorts
-//! 100,000 numbers and transforms 20,000 points while a worker thread sums
-//! the numbers. It also debug-draws (D53) a box, a label and the distance
-//! round each cube near the camera, an arrow over the nearest one, and the
-//! worker's own marker. Each frame draws the world between the last two
-//! ticks (interpolation, D45) and a small help panel; the engine's overlay
-//! draws the frame graph, the numbers and the flame chart.
+//! Each tick (60 a second, whatever the frame rate) moves the camera and,
+//! on every core through the job pool (Phase 9, D66–D71):
+//! - ticks a **crowd of 100,000 monsters** with the target game's effects
+//!   (poison, slow, drain), then hashes them and totals their health by
+//!   chunk, so the result is the same on any number of threads (D69);
+//! - does Phase 3's fake work: sums 100,000 numbers, sorts them in chunks,
+//!   transforms 20,000 points and counts the visible ones.
 //!
-//! The simulation (the camera, the clock, the swarm's settings) starts
-//! over in [`Game::reset`] and is hashed every tick in
-//! [`Game::hash_state`], so a replay can check it (D57, D59). The worker's
-//! sum and the sorted numbers are fake work that changes nothing.
+//! It also debug-draws (D53) a box, a label and the distance round each
+//! cube near the camera, an arrow over the nearest one, and, from inside
+//! a job, crosses on 32 monsters and a label saying which thread ran their
+//! chunk. Each frame draws the world between the last two ticks
+//! (interpolation, D45) and a small help panel; the engine's overlay draws
+//! the frame graph, the numbers and the flame chart, with a row per job
+//! worker.
+//!
+//! The simulation (the camera, the clock, the swarm's settings, the crowd)
+//! starts over in [`Game::reset`] and is hashed every tick in
+//! [`Game::hash_state`], so a replay can check it (D57, D59). The sum, the
+//! sorted numbers and the points are fake work that changes nothing.
 //!
 //! Everything is allocated in [`Sandbox::new`] and
 //! [`Game::setup_gpu`]; ticks and frames only reuse it, so once warmed up a
@@ -34,17 +41,16 @@
 use kiln::alloc::{Scope, ScopedStats};
 use kiln::debug;
 use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
-use kiln::math::{Color, LinearRgba, Mat4, Rng, Vec2, Vec3, Vec4, sin_cos};
+use kiln::jobs::JobName;
+use kiln::math::{Color, LinearRgba, Mat4, Rng, Vec2, Vec3, Vec4, hash64, sin_cos};
 use kiln::render::{
     Camera, Canvas, CanvasRenderer, Gpu, LineRenderer, Lines3d, TargetFormat, Triangle,
     TriangleRenderer,
 };
-use kiln::trace::{self, counter, zone};
-use kiln::{Config, Game, RenderCtx, StateHasher, UpdateCtx};
+use kiln::trace::{counter, zone};
+use kiln::{Config, Game, Jobs, RenderCtx, StateHasher, UpdateCtx};
 use std::fmt::Write as _;
 use std::hint::black_box;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::JoinHandle;
 
 /// Triangles in the swarm at the start.
 pub const START_TRIANGLES: usize = 4_096;
@@ -58,6 +64,24 @@ pub const GRID: usize = 10;
 const SPACING: f32 = 4.0;
 /// The most 3D line segments a frame draws: the cubes, the floor, the axes.
 const MAX_LINES: usize = GRID * GRID * 12 + 64;
+/// Monsters in the crowd.
+pub const MONSTERS: usize = 100_000;
+/// Monsters per chunk: light work runs best in chunks of 1,024–4,096
+/// (D66). Fixed, so the chunks (and the totals) are the same on every
+/// machine (D69).
+const MONSTER_CHUNK: usize = 2048;
+/// The crowd wanders inside a square this far from the middle, in metres.
+const CROWD_HALF: f32 = 60.0;
+/// Monsters marked with debug crosses: the first ones of chunk 0.
+const MARKED: usize = 32;
+
+// The jobs' names in the trace (one zone per job on every thread).
+static EFFECTS: JobName = JobName::new("crowd (effects)");
+static DIGEST: JobName = JobName::new("crowd (hash + health)");
+static SUM: JobName = JobName::new("physics (sum)");
+static SORT: JobName = JobName::new("ai (sort chunks)");
+static TRANSFORM: JobName = JobName::new("transform points");
+static VISIBLE: JobName = JobName::new("count visible");
 
 /// The sandbox's actions (D47).
 pub mod actions {
@@ -145,8 +169,100 @@ struct Orbit {
     color: [f32; 4],
 }
 
-/// The fake game: its data, one persistent worker thread, and what it
-/// draws.
+/// One monster of the crowd, with the target game's effects (ROADMAP:
+/// decay, slow, drain).
+#[derive(Clone, Copy, Debug)]
+pub struct Monster {
+    x: f32,
+    z: f32,
+    vx: f32,
+    vz: f32,
+    hp: f32,
+    /// Health lost per second; wears off.
+    poison: f32,
+    /// 0 to 0.9: the fraction of speed taken away; wears off.
+    slow: f32,
+    /// Health drained per second while it lasts (seconds left in `drain_left`).
+    drain: f32,
+    drain_left: f32,
+}
+
+impl Monster {
+    /// A fresh monster at a random place, walking a random way.
+    fn spawn(rng: &mut Rng) -> Monster {
+        let (s, c) = sin_cos(rng.range_f32(0.0, std::f32::consts::TAU));
+        let speed = rng.range_f32(0.5, 3.0);
+        Monster {
+            x: rng.range_f32(-CROWD_HALF, CROWD_HALF),
+            z: rng.range_f32(-CROWD_HALF, CROWD_HALF),
+            vx: c * speed,
+            vz: s * speed,
+            hp: 100.0,
+            poison: 0.0,
+            slow: 0.0,
+            drain: 0.0,
+            drain_left: 0.0,
+        }
+    }
+
+    /// One tick of monster `id`: effects wear on, it walks (slowed), and
+    /// now and then a new effect lands. The randomness comes from hashing
+    /// the seed, the tick and the id, so it doesn't depend on which thread
+    /// runs it or in what order (D69).
+    fn tick(&mut self, dt: f32, seed: u64, tick: u64, id: usize) {
+        self.hp -= (self.poison + self.drain) * dt;
+        self.poison = (self.poison - 0.5 * dt).max(0.0);
+        self.drain_left -= dt;
+        if self.drain_left <= 0.0 {
+            self.drain = 0.0;
+        }
+        self.slow = (self.slow - 0.25 * dt).max(0.0);
+        let speed = 1.0 - self.slow;
+        self.x += self.vx * speed * dt;
+        self.z += self.vz * speed * dt;
+        if self.x.abs() > CROWD_HALF {
+            self.vx = -self.vx;
+        }
+        if self.z.abs() > CROWD_HALF {
+            self.vz = -self.vz;
+        }
+        let r = hash64(seed ^ hash64(tick ^ ((id as u64) << 24)));
+        #[allow(clippy::cast_precision_loss, reason = "24 bits: exact")]
+        let amount = ((r >> 40) as f32) * (1.0 / 16_777_216.0);
+        match r & 1023 {
+            0..=2 => self.poison += 2.0 + 6.0 * amount,
+            3..=4 => self.slow = (self.slow + 0.5 * amount + 0.2).min(0.9),
+            5 => {
+                self.drain = 5.0 + 10.0 * amount;
+                self.drain_left = 2.0;
+            }
+            _ => {}
+        }
+        if self.hp <= 0.0 {
+            self.hp = 100.0;
+            self.poison = 0.0;
+            self.slow = 0.0;
+            self.drain = 0.0;
+        }
+    }
+
+    /// Everything that changes, for the state hash.
+    fn fields(&self) -> [f32; 9] {
+        [
+            self.x,
+            self.z,
+            self.vx,
+            self.vz,
+            self.hp,
+            self.poison,
+            self.slow,
+            self.drain,
+            self.drain_left,
+        ]
+    }
+}
+
+/// The fake game: its data, the crowd, and what it draws.
 pub struct Sandbox {
     /// The camera after the latest tick, and after the one before (D45).
     camera: Camera,
@@ -158,11 +274,15 @@ pub struct Sandbox {
     sorted: Vec<u32>,
     points: Vec<Vec3>,
     clip: Vec<Vec4>,
-    /// Hands the worker a job (the tick number) each tick.
-    jobs: Option<SyncSender<u64>>,
-    /// The worker's answer.
-    results: Receiver<u64>,
-    worker: Option<JoinHandle<()>>,
+    /// The seed of the last reset: the crowd's randomness comes from it.
+    seed: u64,
+    crowd: Vec<Monster>,
+    /// Each chunk of the crowd's hash and total health, by chunk number.
+    chunk_results: Vec<(u64, f32)>,
+    /// The crowd's health, added up chunk by chunk in order.
+    crowd_hp: f32,
+    /// Threads in the job pool, for the help panel.
+    threads: usize,
     orbits: Vec<Orbit>,
     /// Rebuilt every frame from `orbits`; capacity reserved up front.
     triangles: Vec<Triangle>,
@@ -199,11 +319,7 @@ struct Renderers {
 }
 
 impl Sandbox {
-    /// Allocates everything the ticks and frames will use and starts the
-    /// worker.
-    ///
-    /// # Panics
-    /// If the OS can't start a thread.
+    /// Allocates everything the ticks and frames will use.
     #[must_use]
     pub fn new() -> Sandbox {
         let mut rng = Rng::new(0x5EED);
@@ -219,49 +335,8 @@ impl Sandbox {
             .collect();
         let orbits = (0..MAX_TRIANGLES).map(|_| random_orbit(&mut rng)).collect();
 
-        // One worker for the whole run. Starting a thread every tick would
-        // allocate every tick (docs/DECISIONS.md D19). A `sync_channel`
-        // with room for one message each way never allocates after the first
-        // use.
-        let (jobs, job_rx) = sync_channel::<u64>(1);
-        let (result_tx, results) = sync_channel::<u64>(1);
-        let worker_data = data.clone();
-        let worker = std::thread::Builder::new()
-            .name("worker".into())
-            .spawn(move || {
-                trace::set_thread_name("worker");
-                // Its debug-draw queue too, now rather than mid-frame.
-                debug::reserve_thread();
-                // Ends when the sandbox drops its sender.
-                for tick in job_rx {
-                    let sum = {
-                        zone!("physics (sum)");
-                        worker_data.iter().map(|&x| u64::from(x)).sum::<u64>()
-                    };
-                    // A worker draws too: a marker that circles the grid,
-                    // handed to the main thread before it answers (D53).
-                    #[allow(clippy::cast_precision_loss, reason = "a tick count")]
-                    let (s, c) = sin_cos(tick as f32 * 0.01);
-                    let at = Vec3::new(c * 26.0, 4.0, s * 26.0);
-                    debug::cross(at, 1.5, Color::rgb(255, 160, 40));
-                    debug::text(at + Vec3::Y, Color::rgb(255, 160, 40), "worker");
-                    debug::flush_thread();
-                    // Its zones too, or they reach the trace only when the
-                    // thread exits: the overlay's flame chart showed no
-                    // worker row until this was added.
-                    trace::flush_thread();
-                    if result_tx.send(sum).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("couldn't start the worker thread");
-        // A thread's first block on a channel allocates (D34): do it now, not
-        // in the first tick.
-        let _ = results.recv_timeout(std::time::Duration::from_millis(1));
-
         let camera = start_camera();
-        Sandbox {
+        let mut sandbox = Sandbox {
             camera,
             prev_camera: camera,
             time: 0.0,
@@ -270,9 +345,11 @@ impl Sandbox {
             clip: vec![Vec4::ZERO; points.len()],
             data,
             points,
-            jobs: Some(jobs),
-            results,
-            worker: Some(worker),
+            seed: 0,
+            crowd: Vec::with_capacity(MONSTERS),
+            chunk_results: vec![(0, 0.0); MONSTERS.div_ceil(MONSTER_CHUNK)],
+            crowd_hp: 0.0,
+            threads: 1,
             orbits,
             triangles: Vec::with_capacity(MAX_TRIANGLES),
             count: START_TRIANGLES,
@@ -287,7 +364,34 @@ impl Sandbox {
             allocs: AllocSummary::default(),
             lose_gpu_at: None,
             gpu_setups: 0,
-        }
+        };
+        sandbox.spawn_crowd(0);
+        sandbox
+    }
+
+    /// The crowd as it starts after a reset with `seed`. Refills the
+    /// reserved `Vec`: no allocation.
+    fn spawn_crowd(&mut self, seed: u64) {
+        self.seed = seed;
+        let mut rng = Rng::stream(seed, 1);
+        self.crowd.clear();
+        self.crowd
+            .extend((0..MONSTERS).map(|_| Monster::spawn(&mut rng)));
+        self.chunk_results.fill((0, 0.0));
+        self.crowd_hp = 0.0;
+    }
+
+    /// The crowd's total health after the latest tick, added up chunk by
+    /// chunk in order: the same on any number of threads (D69).
+    #[must_use]
+    pub fn crowd_hp(&self) -> f32 {
+        self.crowd_hp
+    }
+
+    /// The crowd, after the latest tick.
+    #[must_use]
+    pub fn crowd(&self) -> &[Monster] {
+        &self.crowd
     }
 
     /// How many triangles the swarm has.
@@ -328,26 +432,66 @@ impl Sandbox {
         c.position += step * (speed * ctx.dt);
     }
 
-    /// Phase 3's fake work: a sort here while the worker sums, and a
-    /// transform of 20,000 points.
-    fn fake_work(&mut self, tick: u64) {
-        let jobs = self.jobs.as_ref().expect("worker stopped");
-        jobs.send(tick).expect("worker died");
-        {
-            zone!("ai (sort)");
-            self.sorted.copy_from_slice(&self.data);
-            self.sorted.sort_unstable();
-        }
-        let sum = self.results.recv().expect("worker died");
+    /// One tick of the crowd on every core (D66–D69): the effects, then
+    /// each chunk's hash and health, kept by chunk number and added up in
+    /// order.
+    fn tick_crowd(&mut self, jobs: &Jobs, dt: f32, tick: u64) {
+        zone!("sandbox::crowd");
+        let seed = self.seed;
+        jobs.named(&EFFECTS)
+            .for_each_chunk(&mut self.crowd, MONSTER_CHUNK, |job, chunk| {
+                for (i, m) in chunk.iter_mut().enumerate() {
+                    m.tick(dt, seed, tick, job.start + i);
+                }
+                if job.index == 0 {
+                    mark_monsters(&chunk[..MARKED]);
+                }
+            });
+        jobs.named(&DIGEST).map_chunks_into(
+            &self.crowd,
+            MONSTER_CHUNK,
+            &mut self.chunk_results,
+            |_, chunk| {
+                let mut h = StateHasher::new();
+                let mut hp = 0.0;
+                for m in chunk {
+                    h.write_f32s(&m.fields());
+                    hp += m.hp;
+                }
+                (h.finish(), hp)
+            },
+        );
+        self.crowd_hp = self.chunk_results.iter().map(|r| r.1).sum();
+    }
+
+    /// Phase 3's fake work, now on every core: a sum, a sort in chunks,
+    /// a transform of 20,000 points and a count of the visible ones.
+    fn fake_work(&mut self, jobs: &Jobs, tick: u64) {
+        let sum = jobs.named(&SUM).reduce(
+            &self.data,
+            4096,
+            0u64,
+            |_, c| c.iter().map(|&x| u64::from(x)).sum(),
+            |a, b| a + b,
+        );
         black_box(sum);
-        zone!("transform points");
+        self.sorted.copy_from_slice(&self.data);
+        jobs.named(&SORT)
+            .for_each_chunk(&mut self.sorted, 4096, |_, c| c.sort_unstable());
         #[allow(clippy::cast_precision_loss, reason = "a tick count")]
         let model = Mat4::from_rotation_y(tick as f32 * 0.02);
         let mvp = self.camera.view_proj(16.0 / 9.0) * model;
-        for (c, p) in self.clip.iter_mut().zip(&self.points) {
-            *c = mvp.mul_vec4(p.extend(1.0));
-        }
-        let visible = self.clip.iter().filter(|c| c.w > 0.1).count();
+        jobs.named(&TRANSFORM)
+            .map_into(&self.points, &mut self.clip, |p| {
+                mvp.mul_vec4(p.extend(1.0))
+            });
+        let visible = jobs.named(&VISIBLE).reduce(
+            &self.clip,
+            4096,
+            0usize,
+            |_, c| c.iter().filter(|c| c.w > 0.1).count(),
+            |a, b| a + b,
+        );
         counter!("visible points", visible);
     }
 
@@ -467,7 +611,7 @@ impl Sandbox {
         let cam = self.camera;
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 8: replays)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 9: jobs)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -489,6 +633,17 @@ impl Sandbox {
         if self.show_triangles {
             let _ = writeln!(t, "       {} triangles (=/-)", self.count);
         }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a health total"
+        )]
+        let hp = self.crowd_hp as u64;
+        let _ = writeln!(
+            t,
+            "crowd  {MONSTERS} monsters on {} threads, health {hp}",
+            self.threads
+        );
         let _ = write!(
             t,
             "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles\n\
@@ -573,8 +728,9 @@ impl Game for Sandbox {
         });
     }
 
-    /// Back to the start. Nothing here is random, so the seed is unused.
-    fn reset(&mut self, _seed: u64) {
+    /// Back to the start; the crowd is spawned from `seed`.
+    fn reset(&mut self, seed: u64) {
+        self.spawn_crowd(seed);
         self.camera = start_camera();
         self.prev_camera = self.camera;
         self.time = 0.0;
@@ -609,7 +765,8 @@ impl Game for Sandbox {
         }
         self.fly(ctx);
         self.time += ctx.dt;
-        self.fake_work(ctx.tick);
+        self.tick_crowd(ctx.jobs, ctx.dt, ctx.tick);
+        self.fake_work(ctx.jobs, ctx.tick);
         self.debug_shapes();
     }
 
@@ -622,11 +779,17 @@ impl Game for Sandbox {
         h.write_f32s(&[self.time, self.prev_time]);
         h.write_usize(self.count);
         h.write_bool(self.show_triangles);
+        // The crowd: each chunk's hash, in chunk order, and the total.
+        for &(digest, _) in &self.chunk_results {
+            h.write_u64(digest);
+        }
+        h.write_f32(self.crowd_hp);
     }
 
     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
         zone!("sandbox::render");
         self.allocs.add(ctx.frame, &ctx.allocs);
+        self.threads = ctx.jobs.threads();
         // Ticks per second, measured over each whole second of real time.
         self.tick_rate.1 += ctx.dt;
         if self.tick_rate.1 >= 1.0 {
@@ -708,13 +871,21 @@ impl Default for Sandbox {
     }
 }
 
-impl Drop for Sandbox {
-    /// Stops the worker: dropping the job sender ends its loop.
-    fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+/// Debug draw from inside a job (D53, D71): crosses on the first monsters
+/// of chunk 0 and a label saying which thread ran it. A worker's shapes
+/// reach the screen when it goes idle.
+fn mark_monsters(ms: &[Monster]) {
+    let orange = Color::rgb(255, 160, 40);
+    for m in ms {
+        debug::cross(Vec3::new(m.x, 0.5, m.z), 0.6, orange);
+    }
+    if let Some(m) = ms.first() {
+        let who = if kiln::jobs::is_worker() {
+            "chunk 0: a job worker"
+        } else {
+            "chunk 0: the main thread"
+        };
+        debug::text(Vec3::new(m.x, 2.0, m.z), orange, who);
     }
 }
 

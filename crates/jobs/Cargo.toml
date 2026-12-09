@@ -1,0 +1,33 @@
+[package]
+name = "kiln-jobs"
+description = "The job pool: worker threads that split a range into chunks, with a scratch arena per thread."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiln-math.workspace = true
+kiln-trace.workspace = true
+kiln-alloc.workspace = true
+
+[features]
+# A trace zone per job on each worker, and the workers' rows in the trace.
+# The `kiln` crate turns it on with its `trace` feature.
+trace = ["kiln-trace/enabled"]
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+# `cargo bench -p kiln-jobs`: per-job cost, scaling at 1/2/4/8 threads,
+# wake latency, the frame-like test (D66, D67).
+[[bench]]
+name = "jobs"
+harness = false
+
+# Counts the whole process's allocations: no test harness.
+[[test]]
+name = "zero_alloc"
+harness = false
