@@ -2172,7 +2172,7 @@ wslg#376 says nothing happens), and a mouse faster than 1,000 Hz.
 <https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-rawmouse>.
 
 
-**Amended (D90, R2):** winit's synthetic key presses (sent for every key held when focus returns) are dropped; releases on focus loss were already handled.
+**Amended (D90, R2):** a key held while the window gets focus back is not a press: winit's synthetic presses are dropped, and so are Windows' auto-repeats of a key that isn't down. Releases on focus loss were already handled.
 
 ---
 
@@ -4993,7 +4993,7 @@ plus an exact slow path, D91). The speed items are D92–D98.
 | # | Effect before | Fix | Test |
 |---|---|---|---|
 | R1 | A held action released and pressed again inside one tick reported neither | Per binding, a control both pressed and released in the tick while not held (`cycled & !held`) makes the action both pressed and released. With one control bound, the action's pressed/released are exactly the control's | `a_release_and_press_inside_one_tick_is_both`, `a_tap_on_a_second_key_while_held_is_not_a_press`, `one_bound_key_agrees_with_the_raw_key` (300 seeds × 400 ticks) |
-| R2 | winit's synthetic presses on focus return (a held Escape quit the game) | `KeyboardInput` with `is_synthetic` is dropped | `synthetic_key_presses_are_dropped`; hand check on Windows pending |
+| R2 | A key held while the window got focus back reached the game as a press (a held Escape quit the game) | `KeyboardInput` with `is_synthetic` is dropped, and so is a `repeat` key-down for a key that isn't down: Windows sends a held key's auto-repeats to the window that has focus now, as ordinary key-downs (the hand check found this after the first fix). Only a fresh Escape press quits | `synthetic_key_presses_are_dropped`, `repeats_of_a_key_pressed_elsewhere_are_dropped`; checked by hand on Windows |
 | R3 | After a lost GPU, instances drew the wrong mesh once any mesh had been removed | New `Meshes` store in `kiln-render` (plain memory, handles from a `Pool`, a change number per slot, an id). `MeshRenderer::prepare(frame, &meshes, &mut instances, &view_proj)` syncs it: a store it hasn't seen is uploaded whole under its own handles, else only slots changed since. `add_mesh`/`replace_mesh`/`remove_mesh` are gone from the renderer. Index checks moved to `Meshes::add` | GPU test `handles_survive_a_new_renderer_after_a_removal` |
 | R4 | Two renderers on one `Instances` store missed each other's changes; the cull could overflow a region | The store's per-block dirty bits became per-block change numbers (`u64` epochs, D84). `begin_sync` hands each `prepare` the epoch to stamp; each renderer keeps (store id, last epoch seen) and sends the blocks newer than it. No full resend for a second renderer (the review's `taken_by` idea would have resent everything each frame) | GPU test `two_renderers_share_one_store`; unit `two_renderers_each_see_every_change` |
 | R5 | One tick that hashed nothing switched replay checking off for good, and could hide a divergence already found | Always compare (an empty hash is a hash); "checked" means some tick hashed something; a divergence is reported first | `ticks_that_hash_nothing_dont_stop_the_checking` |
@@ -5001,7 +5001,7 @@ plus an exact slow path, D91). The speed items are D92–D98.
 | R7 | A job worker's debug shapes from a tick flickered (shown one frame in ~2.4) | A global "main thread in a tick" flag and tick number: another thread's shape queued during a tick goes to its tick batch, stamped with the tick; the inbox keeps tick and frame batches apart; the main thread keeps a handed-over tick batch only if it is the latest tick's | `late_worker_tick_shapes_last_until_the_next_tick` |
 | R8 | A mistyped `WGPU_ADAPTER_NAME` fell back to the software GPU silently | `Gpu::headless` falls back only when no adapter was named | `only_an_unnamed_gpu_falls_back_to_software` |
 | R9 | A worker panicking while starting hung `Jobs::new` forever | The start-up wait watches `is_finished`, stops the others and re-raises the worker's panic | `a_worker_that_panics_at_start_is_reported` (with a timeout) |
-| R10 | A suboptimal surface texture was thrown away: rebuilds and skipped frames during a live resize | The texture is drawn and shown; the surface is reconfigured after the present, at most once in 60 presents | `suboptimal_fixes_are_spaced_out`; hand check on Windows pending |
+| R10 | A suboptimal surface texture was thrown away: rebuilds and skipped frames during a live resize | The texture is drawn and shown; the surface is reconfigured after the present, at most once in 60 presents | `suboptimal_fixes_are_spaced_out`; checked by hand on Windows (no flicker dragging the corner, maximizing, restoring) |
 | R11 | `range_f32(lo, hi)` could return `hi` (~1 draw in 33 million) | A result `>= hi` gives `lo` | `range_f32_never_returns_hi` |
 | R12 | GPU passes could be placed up to a frame early in the trace | D41's start-up sync is built: 20 empty timed compute passes, each waited for; then a sample only from frames submitted after the previous frame ended (by the estimate, with a 100 µs margin); the estimate is the smallest sample under 2 s old | `only_frames_that_found_the_gpu_idle_are_samples`; GPU test checks `clock_gap_us()` is set (on the RTX; skipped where the GPU can't time itself) |
 | R13 | Overlapping GPU slices nested wrongly in Perfetto | Each GPU slice starts no earlier than the previous one ended | `gpu_slices_never_overlap` |
@@ -5064,8 +5064,11 @@ matches (no change touched the sandbox's simulation bits).
 | Engine (`crates/render/src/meshes.rs`) | 0.59 s | 0.60 s | 0.60 s | 0.61 s | 5 s |
 | Engine (`crates/core/src/pool.rs`) | 0.62 s | 0.62 s | 0.61 s | 0.61 s | 5 s |
 
-**Still to check by hand on Windows:** hold Escape over a dialog and
-close it (R2: the game must stay open); resize the window live (R10).
+**Checked by hand on Windows** (the user, 2026-12-09): Escape or W held
+in another window, then the sandbox's title bar clicked: the game stays
+open and the camera doesn't move (the first fix failed this: Windows'
+auto-repeats); a fresh press works; Escape frees the mouse, then quits.
+A live resize, maximize and restore draw without flicker.
 
 ---
 

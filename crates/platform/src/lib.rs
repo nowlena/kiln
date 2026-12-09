@@ -478,12 +478,21 @@ fn refresh_of(window: &Window) -> Duration {
 /// as up until it is really pressed again; its real release is ignored as
 /// an "up" for a key not held. Synthetic releases (focus lost) are dropped
 /// too: `Focused(false)` already releases every key.
-fn key_event(input: &mut InputState, key: Key, down: bool, synthetic: bool) -> bool {
-    if synthetic {
+///
+/// Windows also sends a held key's auto-repeats to whichever window has
+/// focus, as ordinary key-downs marked `repeat`: a repeat of a key that
+/// isn't down was pressed elsewhere, and is dropped the same way. Only a
+/// fresh Escape press (not a repeat) asks to quit.
+fn key_event(input: &mut InputState, key: Key, down: bool, synthetic: bool, repeat: bool) -> bool {
+    // A repeat of a key that isn't down was pressed while another window
+    // had focus: Windows sends its auto-repeats to the window that has
+    // focus now, as ordinary (not synthetic) key-downs. Found by hand
+    // after R2's first fix: a held Escape still quit, a held W still moved.
+    if synthetic || (down && repeat && !input.is_down(key)) {
         return false;
     }
     input.key_event(key, down);
-    key == Key::Escape && down
+    key == Key::Escape && down && !repeat
 }
 
 /// kiln's button for winit's.
@@ -823,7 +832,7 @@ impl ApplicationHandler for App<'_> {
                     && let Some(k) = keymap::translate(code)
                 {
                     let down = key.state == ElementState::Pressed;
-                    if key_event(&mut self.input, k, down, *is_synthetic)
+                    if key_event(&mut self.input, k, down, *is_synthetic, key.repeat)
                         && self.config.quit_on_escape
                     {
                         let _p = kiln_alloc::enter(Scope::Platform);
@@ -958,21 +967,53 @@ mod tests {
     #[test]
     fn synthetic_key_presses_are_dropped() {
         let mut input = InputState::default();
-        assert!(!key_event(&mut input, Key::Escape, true, true), "no quit");
+        assert!(
+            !key_event(&mut input, Key::Escape, true, true, false),
+            "no quit"
+        );
         assert_eq!(input, InputState::default(), "no press, not held");
-        assert!(!key_event(&mut input, Key::Escape, false, false));
+        assert!(!key_event(&mut input, Key::Escape, false, false, false));
         assert_eq!(input, InputState::default(), "its release is ignored");
         assert!(
-            key_event(&mut input, Key::Escape, true, false),
+            key_event(&mut input, Key::Escape, true, false, false),
             "a real press"
         );
         assert!(input.was_pressed(Key::Escape));
-        assert!(!key_event(&mut input, Key::Space, true, false));
-        assert!(!key_event(&mut input, Key::Space, false, true));
+        assert!(!key_event(&mut input, Key::Space, true, false, false));
+        assert!(!key_event(&mut input, Key::Space, false, true, false));
         assert!(
             input.is_down(Key::Space),
             "a synthetic release is dropped too"
         );
+    }
+
+    /// A key held before the window got focus arrives as Windows'
+    /// auto-repeats: neither a press nor held, and Escape doesn't quit.
+    /// Its first real press counts; repeats of a key seen going down are
+    /// ignored as before (it is already down).
+    #[test]
+    fn repeats_of_a_key_pressed_elsewhere_are_dropped() {
+        let mut input = InputState::default();
+        for _ in 0..5 {
+            assert!(
+                !key_event(&mut input, Key::Escape, true, false, true),
+                "no quit"
+            );
+            assert!(!key_event(&mut input, Key::W, true, false, true));
+        }
+        assert_eq!(input, InputState::default(), "nothing pressed or held");
+        // Its release after that: nothing to release.
+        assert!(!key_event(&mut input, Key::W, false, false, false));
+        assert_eq!(input, InputState::default());
+        // Pressed here, then held: down once, repeats change nothing.
+        assert!(!key_event(&mut input, Key::W, true, false, false));
+        assert!(input.was_pressed(Key::W) && input.is_down(Key::W));
+        input.end_tick();
+        assert!(!key_event(&mut input, Key::W, true, false, true));
+        assert!(input.is_down(Key::W) && !input.was_pressed(Key::W));
+        // Escape pressed here quits once, not on its repeats.
+        assert!(key_event(&mut input, Key::Escape, true, false, false));
+        assert!(!key_event(&mut input, Key::Escape, true, false, true));
     }
 
     #[test]

@@ -514,7 +514,8 @@ keeps the findings). Things to know from it:
   12,288 rad, 0.53 ns, panics beyond in debug builds (D91).
 - An action released and pressed in one tick is both (R1); paused frames
   keep presses for the next tick that runs (R25); synthetic key presses
-  are dropped (R2).
+  and Windows' auto-repeats of a key that isn't down are dropped (R2:
+  the hand check caught the repeats after the first fix).
 - Debug shapes queued on other threads while the main thread is in a
   tick are tick shapes (R7). `JobStats` has `active_waits`,
   `active_wait_ns`, `empty_joins`; the jobs bench a back-to-back case
@@ -525,9 +526,9 @@ keeps the findings). Things to know from it:
   (`Mat4::inverse` 12.5 → 21 ns): put new cases in an
   `#[inline(never)]` function and compare against a HEAD worktree.
 - Under zsh, a command held in a variable runs with `${=cmd}`.
-- Not yet checked by hand on Windows: hold Escape over a dialog and
-  close it (R2), a live resize (R10). Committed as 4982aa3: ask the
-  user what CI showed.
+- Checked by hand on Windows (2026-12-09): R2's held keys on focus
+  return and R10's live resize. Committed as 4982aa3 (+ the repeat fix
+  after it): ask the user what CI showed.
 
 **Next: Phase 11 research** (assets: `kiln-bake`, the baked format,
 loading, hot reload; ROADMAP). Phase 10 left for it: `Name` (const

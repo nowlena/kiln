@@ -703,7 +703,8 @@ transparent sorting (Phase 16, D77); meshoptimizer in the baker
 10; all are fixed and tested (D90–D98). The ones a game notices:
 - An action released and pressed again in one tick is now both (the
   shmup's fire button); a key tapped while paused reaches the next tick
-  that runs; winit's made-up presses on focus return are ignored.
+  that runs; a key held while the window gets focus back is ignored
+  until pressed again (a held Escape no longer quits).
 - Meshes live in a `Meshes` store the game keeps: handles survive a lost
   GPU even after removals, and several renderers can draw one
   `Instances` store.
@@ -715,8 +716,8 @@ transparent sorting (Phase 16, D77); meshoptimizer in the baker
   pool's waits under load (D93), no frame copies a growing recording
   (D94), allocation stats 409 → 26 ns (D97).
 
-Still to check by hand on Windows: Escape held over a dialog (the game
-must stay open) and a live resize.
+Checked by hand on Windows: a held key on focus return, and a live
+resize.
 
 ---
 
