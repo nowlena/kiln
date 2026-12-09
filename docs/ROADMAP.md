@@ -115,7 +115,7 @@ edit-to-run time checked against its budget (D28).
 | 8 | Determinism | Record, replay, single-step, identical on every OS. **Done** |
 | 9 | `kiln-jobs` + frame arena | Every core working; scratch memory that costs nothing. **Done** |
 | 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances culled and drawn by the GPU. **Done** |
-| 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded |
+| 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded. **Done** |
 | 12 | `kiln-world` | Entities, scenes, save and load |
 | 13 | `kiln-physics` | Collision, ray casts, a character controller |
 | 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move (after Phase 15: the shoot-'em-up doesn't need it, the tower defense does) |
@@ -807,45 +807,75 @@ three games).
 
 ---
 
-## Phase 12: `kiln-world`: entities and scenes
+## Phase 12: `kiln-world`: entities and scenes (research done, build next)
 
 How game objects are stored decides how every game on kiln is written, so
-it is decided once, by measurement, before the first game.
+it is decided once, by measurement, before the first game. Research and
+evidence: `docs/DECISIONS.md`, D109–D113.
 
-**Research first:**
-- **The data model.** Options: an archetype ECS (entities are rows in
-  tables of components; what Bevy does), sparse sets, or plain typed arrays
-  with handles. Compare iteration speed, add/remove cost, API simplicity
-  for someone new to Rust, and compile time (ECS APIs are generic-heavy;
-  measure the edit-to-run cost, D28).
-- Transform hierarchies (parent and child) with dirty propagation.
-- **Sim to render hand-off:** after each tick, copy what the renderer
-  needs (transforms, mesh, material) into a flat list. That gives
-  interpolation its previous and current state, and later lets rendering
-  run on its own thread.
-- Scene files and save games: the same serialization, versioned, baked
-  like any other asset.
-- Deterministic iteration order, and a `hash_state` that hashes every
-  component array as slices (Phase 8, D59, D61). Save and load give
-  replays snapshots, so a long session replays from the nearest one
-  (D57).
+**Engine ideas:**
+- **A store per kind of thing.** A game's world is a plain struct of
+  stores (`ships: Store<Ship>`, `bullets: Store<Bullet>`), each a packed
+  array with handles, like a database table per type with stable row
+  ids. No ECS: it measured slower at almost everything kiln's games do,
+  and it costs compile time and ceremony (D109).
+- **Things that come and go get their own list.** A poison on a
+  monster is an entry in the poison list naming the monster, not a field
+  every monster carries (D110).
+- **The tick hands the renderer a finished state;** the GPU blends the
+  last two ticks for each frame (D112).
+
+**Research decided** (numbers in DECISIONS):
+- **D109: typed stores, no ECS.** Against bevy_ecs 0.20, hecs 0.11 and
+  shipyard 0.11 at 100,000 things (`x86-64-v3`): spawn 14 ns (62–182),
+  move 51 µs (68–520), extract 89 µs (171–434), lookup 1.2 ns (5.7–32),
+  despawn + spawn 23 ns (83–183), 0 allocations. The one loss: a loop
+  over a minority holding an optional component (ECS visits only them),
+  so optional state lives in its own store. Edit-to-build 0.15 s
+  against bevy's 0.37 s; clean build 0.18 s against 19 s. `Store<T>`:
+  dense `Vec<T>` + handle index, swap-remove, `as_mut_slice` for the
+  jobs, deterministic order, `T: Copy`.
+- **D110: effects** as one flat list per kind of effect, each entry
+  naming its target by handle and holding an end tick: 0.7–0.85 ns per
+  effect per tick, 4× faster than per-monster arrays, `Vec`s or effects
+  as ECS entities. 1,000 monsters × 10 effects: 7 µs a tick. Stacking
+  rules per kind (separate, refresh, merge).
+- **D111: transforms** are position + rotation + scale (what instances
+  hold). Roots (bullets, monsters) never propagate. Attached things
+  live in a `Hierarchy` in level order with dirty flags: 0.5 ns a node
+  when little moved, 4.3 ns all (a tree walk: 12.2 ns).
+- **D112: the hand-off.** The game writes instances on the tick; the
+  renderer keeps previous + current on the GPU and the cull pass blends
+  them by alpha: +4–17 µs GPU at 100,000 instances, against ~470 µs CPU
+  a frame to blend and re-upload on the CPU. Frames without a tick send
+  nothing. `snap` for teleports.
+- **D113: snapshots** are raw copies of the stores (0.1 ms for 100,000
+  monsters), same build only, kept in a bounded ring so replays seek
+  from the nearest one. **Save games** use tagged fields (protobuf's
+  rule) for the state worth keeping. **Scenes** are baked from glTF
+  node properties (or a text list) into spawn records; the game
+  registers a spawner per kind. `store.hash_into` hashes a `Pod` store
+  as one slice.
 
 **Steps:**
-1. The entity store and queries chosen above.
-2. Transforms, hierarchy, and the render hand-off with interpolation.
-3. Scene loading from baked files; spawn and despawn at runtime.
-4. Save and load of world state; replays extended to start from a save.
+1. `kiln-world`: `Store<T>` (with property tests against a model),
+   `Transform`, `Hierarchy`, `Effects<E>`.
+2. The renderer's previous/current instances, the cull pass's blend,
+   `snap`; the sandbox's crowd written per tick.
+3. Scene records in `kiln-format`, the baker reading glTF extras, the
+   loader and the game's spawner table.
+4. Snapshots in the replay (seek from the nearest), and save games.
+5. The sandbox moved onto stores: the crowd as `Store<Monster>` with
+   D110's effects (**re-record `flight.replay` on Windows**), a scene
+   file you can edit while it runs, save and load keys.
 
-- **Timed effects** (damage over time, slows, drains) as data on
-  entities: many effects on many entities, added, stacked, ticked and
-  expired with no allocation. The target game's core loop.
-
-**Measure it:** update and extract time at 10,000 and 100,000 entities;
+**Measure it:** update and extract time at 10,000 and 100,000 things;
 spawn/despawn churn with 0 allocations in steady state; 1,000 monsters
-with 10 effects each, ticked per tick.
+with 10 effects each, ticked per tick; frame cost of the hand-off at
+144 Hz; snapshot and restore time; edit-to-run.
 
-**Done when:** a scene file loads into entities you can move, save and
-reload, and replays still match.
+**Done when:** a scene file loads into things you can move, save and
+reload, and replays still match (and seek from a snapshot).
 
 ---
 

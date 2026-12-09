@@ -132,7 +132,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D108)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D113)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -639,8 +639,36 @@ CI passed for the `zero_alloc` fix and the Phase 11 research push
 (37d615d; confirmed 2026-12-09). Ask the user for the Phase 11 build
 push's result.
 
-**Next: Phase 12, `kiln-world`** (research first). Not yet answered:
-the Phase 10 and 11 hand checks (ask the user).
+**Phase 12 research decided** (D109–D113; numbers in DECISIONS; scratch
+programs `world` (models, hierarchy, effects, hand-off) and `compile`
+were in the session scratchpad, plus a scratch clone of the repo whose
+cull pass blended previous/current instances):
+- D109: **no ECS: `Store<T>` per kind of thing** (dense `Vec<T>` +
+  handle index, swap-remove, slices for the jobs, deterministic order,
+  `T: Copy`). Beat bevy_ecs 0.20 / hecs 0.11 / shipyard 0.11 at
+  everything but iterating a minority with an optional component, so
+  optional state gets its own store naming its owner. Edit-to-build
+  0.15 s (bevy 0.37 s). AoS under `native` is slow again (D86): v3
+  decides.
+- D110: **effects = a flat list per kind**, `{target handle, value, end
+  tick}`, one `retain` pass into per-target accumulators: 0.7–0.85 ns
+  per effect; 1,000 × 10 = 7 µs a tick. No `match` on kind, no
+  countdown writes.
+- D111: `Transform` = TRS (lossy under non-uniform scale); roots never
+  propagate; `Hierarchy` in level order with dirty flags.
+- D112: **the game writes instances on the tick; the renderer keeps
+  previous + current on the GPU; the cull pass blends by alpha** (+4–17
+  µs GPU at 100,000; CPU blending would be ~470 µs a frame). `snap` for
+  teleports.
+- D113: snapshots = raw store copies (same build, bounded ring, replays
+  seek from them); save games = tagged fields (protobuf's rule);
+  scenes baked from glTF `extras` (or text) into spawn records with a
+  game-registered spawner per kind; `store.hash_into` for `Pod` stores.
+
+**Next: Phase 12 build** (ROADMAP's steps 1–5). Moving the sandbox's
+crowd onto stores and D110's effects changes its simulation: re-record
+`tests/data/flight.replay` on Windows. Not yet answered: the Phase 10
+and 11 hand checks, and CI for the Phase 11 build push (ask the user).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

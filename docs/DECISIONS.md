@@ -5958,3 +5958,391 @@ showcase file); the problems list's look at window sizes other than
 1280 × 720. A headless render of the sandbox with the demo models (and
 with a texture deleted: magenta checker, the problems list) looked
 right.
+
+---
+
+## D109. Entities: a typed store per kind of thing, not an ECS
+
+*2026-12-09, Phase 12 research.*
+
+**Question:** how does a game on kiln store its things (ships, bullets,
+monsters, pickups)? The options were an archetype ECS (each entity is a
+row in a table of its component set; Bevy, hecs, Unity Entities,
+Unreal Mass), sparse sets (one array per component plus an index;
+EnTT, shipyard), or plain typed arrays with handles (one store per kind
+of thing; Bitsquid's component managers, Catherine West's generational
+indices).
+
+**Evidence** (scratch program `world`: release, thin LTO, mimalloc v2,
+best of 30 runs on an idle machine; `x86-64-v3`, which decides (D80);
+the same code and data for each model. A thing has a position,
+velocity, rotation, health, tint and mesh; 30% also carry poison, an
+optional component. Half the things were despawned and respawned first,
+so the order is that of a game that has been running):
+
+| 100,000 things | bevy_ecs 0.20.1 | hecs 0.11.2 | shipyard 0.11.5 | **typed store, one struct (64 B)** | typed store, a `Vec` per field |
+|---|---|---|---|---|---|
+| Spawn, first fill (ns each) | 182 | 62 | 100 | **14** | 17 |
+| … allocations | 709 | 214 | 22,197 | **0** (room reserved) | 0 |
+| Move: `pos += vel * dt` (µs) | 86 | 68 | 520 | **51** | 17 |
+| Poison, the 30% that have it (µs) | 20 | 13 | 45 | 204 branching, **57** branchless | 199, 29 |
+| Extract to 48-byte instances (µs) | 196 | 171 | 434 | **89** | 83 |
+| Look up by handle (ns, 10,000 random) | 5.7 | 12.0 | 31.8 | **1.2** | 1.1 |
+| Despawn + spawn (ns) | 139 | 83 | 183 | **23** | 37 |
+| Add + remove a component (ns) | 129 | 134 | 36 | **6.1** (a field set) | 5.0 |
+| Allocations, steady state | 0 | 0 | 0 | 0 | 0 |
+
+At 10,000 things the order is the same (move 8.3 / 6.6 / 37 / 5.2 /
+1.0 µs; lookup 3.0 / 11.1 / 34 / 0.8 / 0.8 ns).
+
+- **The typed store wins every case except one:** an optional
+  component held by a minority. An archetype ECS visits only the
+  poisoned 30%; a store of all monsters visits everyone, and a branch on
+  a 30% random flag mispredicts (204 µs). Written branchless it is 57 µs
+  against 13–20. kiln's answer is to keep state that comes and goes in
+  its own store, listing who has it (D110: four times faster again).
+- **A `Vec` per field (SoA) is 3× faster on narrow loops** (move 17
+  against 51 µs) and the same on wide ones (extract). Written by hand it
+  is awkward (seven `swap_remove`s per despawn); a game splits a hot
+  part into a second store when a profile says so. Our Machinery's
+  advice is the same: an array of structs by default, SoA for the hot
+  loops.
+- **Under `native` (AVX-512) one struct is slower:** move 176 µs,
+  extract 450 µs (v3: 51, 89). That is D86's scatter-store effect; SoA
+  doesn't show it. v3 decides (D80), and the build keeps an eye on it.
+- Bevy's per-thing cost includes change detection: every `&mut` access
+  writes a tick. Its 0.19 `contiguous_iter`, which hands out whole table
+  slices, measured 5.58 → 1.58 µs for 10k things in Bevy's own post.
+
+**Compile time** (scratch workspace `compile`: the same small game
+three ways, with 6 kinds of data, 6 systems, spawning and despawning.
+kiln's `dev` profile; edit = change a constant in the game's file and
+rebuild; median of 7):
+
+| | bevy_ecs | hecs | typed store (60-line `Store<T>`) |
+|---|---|---|---|
+| Clean build with dependencies | 19.2 s (87 crates) | 1.65 s | 0.18 s |
+| Edit to built, `dev` | 0.37 s | 0.20 s | **0.15 s** |
+| Edit to built, `fast` | 0.33 s | 0.20 s | **0.15 s** |
+
+All fit D28's 2 s. Bevy's generic system and query code is
+monomorphized in the game crate, so its share grows with the game.
+
+**What others do** (the survey; sources linked):
+- Godot is not an ECS: its nodes are "just interfaces to the actual
+  data being processed inside servers", and it calls ECS's benefits
+  "very limited" for its goals
+  (<https://godotengine.org/article/why-isnt-godot-ecs-based-game-engine/>).
+- Bitsquid / Our Machinery: per-type managers owning arrays, and weak
+  handles of index + generation. Niklas Gray's default is "an array of
+  structs with holes"
+  (<https://bitsquid.blogspot.com/2014/09/building-data-oriented-entity-system.html>,
+  <https://ruby0x1.github.io/machinery_blog_archive/post/data-structures-part-1-bulk-data/index.html>).
+- Catherine West (RustConf 2018): an ECS isn't essential; "just use
+  Vecs and indexes" (<https://kyren.github.io/2018/09/14/rustconf-talk.html>).
+  LogLog Games: most of what people credit to ECS comes from generational
+  arenas (<https://loglog.games/blog/leaving-rust-gamedev/>). Dennis
+  Gustafsson (Teardown) prefers plain structs with explicit update
+  functions (<https://blog.voxagon.se/2025/03/28/thoughts-on-ecs.html>).
+- Unity Entities warns: "Avoid adding components one at a time" (1M
+  adds: 35 ms by array, 170 ms through a command buffer)
+  (<https://docs.unity3d.com/Packages/com.unity.entities@1.4/manual/optimize-structural-changes.html>).
+  Flecs 4.1 added "non-fragmenting" components and hierarchies because
+  archetype splits hurt (<https://github.com/SanderMertens/flecs/releases>).
+
+**Decision:** **`kiln-world` gives a game typed stores, not an ECS.**
+A game declares its world as plain Rust:
+
+```rust
+struct World {
+    ships: Store<Ship>,
+    bullets: Store<Bullet>,
+    enemies: Store<Enemy>,
+}
+```
+
+- **`Store<T>`** is a dense `Vec<T>` (no holes), plus an index from
+  `Handle<T>` (kiln-core's index + generation, D79) to the position in
+  that `Vec`. `add` returns a handle; `remove` swaps the last item into
+  the hole; `get`/`get_mut` by handle check the generation (a stale
+  handle gets `None`, never another thing). `as_slice` / `as_mut_slice`
+  give the live things in one slice: `ctx.jobs.for_each_chunk` takes it
+  directly (D66), and the state hash reads it (D113). `handle_at(i)`
+  goes from a position back to a handle.
+- **The order is deterministic:** the same adds and removes give the
+  same order on every machine and thread count. There is no hash map
+  and no address-dependent ordering (D1, D69).
+- **Removing while iterating:** `retain(|t| ..)`, or mark things in a
+  job and `retain` after it. Things added mid-tick go into the store at
+  once (their handles are valid); a loop over a slice never sees them.
+- **Optional state goes in its own store**, which names its owner by
+  handle (D110), not an `Option` in every thing. That is the case where
+  an archetype ECS was faster.
+- No systems, scheduler or queries: a tick is the game's own functions
+  in the order it writes them. That is what kiln already does, and the
+  order is visible in the code.
+- `T: Copy` (no heap inside a stored thing). Snapshots are then a
+  `memcpy` (D113), and a tick that touches stores can't allocate
+  through them. Room is reserved up front (`with_capacity`); growing
+  past it is counted, like the arena (D70).
+- Cross-kind references are typed handles (`Handle<Enemy>`). Code that
+  must refer to "any thing" (physics bodies, Phase 13) holds a small
+  `(kind, handle)` value the game defines.
+
+**Costs accepted:** an archetype ECS's flexibility of adding behaviour
+to any entity at run time, its automatic parallel scheduling and its
+change detection. kiln's games know their kinds of things when they are
+written; change tracking happens where it pays, per 256-instance block
+in the renderer (D84).
+
+---
+
+## D110. Timed effects: one flat list per kind of effect, naming its target, with an end tick
+
+*2026-12-09, Phase 12 research.* The action RPG's core loop: poison,
+slows and drains, many at once on many monsters, stacking.
+
+**Evidence** (scratch `world`, `x86-64-v3`; steady state after 600
+ticks; effects land at random (seeded) and last 2–6 s; about 10 alive
+per monster. Kinds: two damage-over-time kinds summed, slows take the
+strongest. ns per live effect per tick, then µs per tick):
+
+| Layout | 1,000 monsters (~10,000 effects) | 10,000 | 100,000 | Allocations |
+|---|---|---|---|---|
+| `[Effect; 16]` inline per monster, countdown | 2.14 (21.6 µs) | 3.36 | 3.40 | 0; **3% of new effects dropped** (full) |
+| One flat list of all effects, target index, countdown, `retain` | 1.23 (12.4 µs) | 2.71 | 2.81 | 0 |
+| **A flat list per kind, target index, end tick, one `retain` pass** | **0.71 (7.1 µs)** | **0.76** | **0.85** | 0 |
+| `Vec<Effect>` per monster | 2.14 (21.6 µs) | 3.76 | 3.95 | yes (92 per 60 ticks at 10,000) |
+| bevy_ecs: effect entities with a `Target` | 4.35 (43.9 µs) | 5.35 | 6.30 | 0 |
+
+`native` gave the same order (0.68 / 0.74 / 0.85 for the list per
+kind). The flat lists and the per-kind lists give bit-identical health
+totals: same maths, same order per target.
+
+- **Per kind** removes the `match` on the effect's kind, a branch on
+  random data that mispredicts. The **end tick** (`ends: u32`, against
+  the tick number) means the list is only read each tick; a countdown
+  writes every effect every tick. Together they are 4× faster than the
+  usual layouts.
+- **Inline arrays need a cap:** with a mean of 10 effects, 16 slots
+  overflowed for 3% of new effects (a Poisson tail). Unity's dynamic
+  buffers spill to the heap and never come back.
+- Effects as entities (the Bevy way, e.g. `bevy_alchemy`) pay for a
+  random lookup of the target and an entity spawn/despawn per effect.
+
+**Decision:**
+- **`Effects<E>`** in `kiln-world`: a flat, dense list per kind of
+  effect, each entry `{ target: Handle<T>, value, ends: tick, source }`.
+  Ticking is one pass that applies each live effect to a per-target
+  accumulator the game reads (a sum or a max), and drops the expired
+  ones in place (`retain`, order kept: deterministic). New effects push
+  to the end. No allocation once reserved.
+- **Stacking rules per kind**, after Unreal GAS's three axes: separate
+  instances (each poison ticks on its own; PoE 2's rule of only the
+  strongest N counting is a rule on top), or one per target refreshed
+  or merged. Merging needs a find by target: a per-target "has one at
+  index i" array, kept by the list, not a search.
+- A target that dies: its effects are dropped on the next pass (the
+  handle no longer resolves), not searched for.
+- Effects tick on the fixed tick only (D45), so replays match. The
+  accumulators are per-target arrays indexed by store position, filled
+  in list order. That stays deterministic on any thread count when the
+  game splits the work by kind or by chunks of targets (D69).
+- 1,000 monsters × 10 effects: **7 µs a tick** on one thread. The
+  roadmap's "Measure it" asked for that.
+
+---
+
+## D111. Transforms: position-rotation-scale, roots never propagate, hierarchies in level order with dirty flags
+
+*2026-12-09, Phase 12 research.*
+
+**Evidence** (scratch `world`; 100,000 nodes: 10,000 lone roots,
+10,000 "ships" with 4 turrets each, and a barrel on each turret, so
+three levels; ns per node, `x86-64-v3`; `native` within ±20%):
+
+| Method | ns/node | 100,000 nodes |
+|---|---|---|
+| **Level order (parents before children), TRS compose**, all nodes | **4.3** | 430 µs |
+| Level order, `Mat4` (build + multiply) | 5.2 | 520 µs (native: 384) |
+| Level order, TRS, parents scattered in memory | 6.5 | 648 µs |
+| **Level order, TRS, dirty flags, 1% of ships moved** | **0.53** | 53 µs |
+| Tree walk from roots, child lists, nodes stored in random order | 12.2 | 1,219 µs |
+| Rebuilding the level order from parent links (depth, counting sort) | 1.2 | 122 µs |
+
+- Level order is a straight loop: `world[i] = world[parent[i]] ∘
+  local[i]`, the parent always already done. The tree walk chases
+  pointers: 2.8× slower.
+- TRS (position, quaternion, scale) composes about as fast as a matrix
+  under v3, and it is what the renderer's instance holds already (D75):
+  no conversion at hand-off. A rotated child of a non-uniformly scaled
+  parent picks up shear that TRS can't hold. Unity calls this "lossy
+  scale" and accepts it; Unity Entities restricts `LocalTransform` to
+  uniform scale.
+- Bevy runs parentless entities on a separate path
+  (`sync_simple_transforms`) and marks dirty trees so propagation skips
+  whole clean subtrees. Bitsquid kept chains short (n ≤ 5) and updated
+  immediately (survey: <https://docs.rs/crate/bevy_transform/0.19.0/source/src/systems.rs>,
+  <https://bitsquid.blogspot.com/2014/10/building-data-oriented-entity-system.html>).
+
+**Decision:**
+- **`Transform` = position `Vec3`, rotation `Quat`, scale `Vec3`**,
+  composed as TRS (`parent ∘ child`); non-uniform scale under rotation
+  is lossy, documented. Matrices only at the GPU.
+- **Most things are roots and never propagate:** bullets and monsters
+  keep their own transform in their own struct and hand it straight to
+  the renderer.
+- **`Hierarchy`** in `kiln-world`, for the few things that are
+  attached (a boss's turrets, a weapon on a ship, a loaded scene's
+  nodes): nodes `{ parent, local, world }` in level order with dirty
+  flags. A propagation pass costs ~0.5 ns a node when little moved. The
+  order is rebuilt only when links change, never per tick. A node's
+  owner (a game struct) holds its handle; parents may be any node.
+- Deterministic: one serial pass in a fixed order. A level is a
+  natural parallel chunk if a game ever needs it.
+
+---
+
+## D112. The render hand-off: instances written per tick, interpolated on the GPU by the cull pass
+
+*2026-12-09, Phase 12 research.* D75 left this for Phase 12: "upload
+per tick, interpolate on the GPU".
+
+**Question:** the simulation ticks 60 times a second; frames come at
+144 (or 240). Between ticks the picture should move smoothly
+(interpolation between the last two ticks, alpha from D45). Who does
+the blending, and when are instances sent?
+
+**Evidence, CPU** (scratch `world`, 100,000 instances, one thread,
+`x86-64-v3`):
+
+| Per frame | µs |
+|---|---|
+| Copy the current state into 48-byte instances | 90 |
+| Interpolate previous → current (lerp position and scale, nlerp rotation) | 307 (native: 632) |
+| Upload all 100,000 changed instances (D88, "all changed", CPU) | +160 |
+
+**Evidence, GPU** (`cargo bench -p kiln-render --bench meshes` on
+Windows, RTX 5070 Ti, Vulkan, 1080p, MSAA 4×, in a scratch copy of the
+repository whose cull pass reads a *previous* buffer beside the
+instances, blends them by alpha, culls the blended instance, and writes
+it to a third buffer the vertex shader reads):
+
+| Camera | Today | Interpolated in the cull pass | + a 4.8 MB GPU copy current → previous every frame |
+|---|---|---|---|
+| forward (23,000 visible) | 220.9 µs | 224.6 µs | 225.3 µs |
+| overview (100,000 visible) | 578.5 µs | 594.8 µs | 597.3 µs |
+| sky (757 visible) | 106.9 µs | 111.1 µs | 110.4 µs |
+| overview, no MSAA | 497.0 µs | 514.0 µs | — |
+| CPU per frame | 47–52 µs | 47–48 µs | 49–50 µs (+4–7 wgpu allocations) |
+
+(The bench's "cull only" timings read 1.4 µs in both builds, so they
+don't see the extra work. The totals do.)
+
+- **On the GPU interpolation costs 4–17 µs a frame at 100,000
+  instances.** On the CPU it costs ~470 µs a frame on one thread (blend
+  + upload), or about 200 µs spread over the jobs, at every frame rate.
+  Moving things also need no upload on frames without a tick: at
+  144 Hz, 58% of frames send nothing.
+- The survey found no shipped engine that interpolates instances in a
+  shader. Godot's MultiMesh keeps a previous buffer and blends on the
+  CPU; its maintainers said two GPU buffers "should scale better"
+  (<https://github.com/godotengine/godot/pull/91818>). Unreal's
+  `StateStream` hands closed ticks to the render side, which
+  interpolates (<https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/StateStream>).
+
+**Decision:**
+- **The game writes instances on the tick**, from its stores (D109),
+  usually as one chunked job per kind of thing (`map_into` into a run,
+  D88). `render` doesn't touch them for moving things.
+- **`MeshRenderer` keeps a previous and a current GPU copy.** When a
+  frame follows one or more ticks, the renderer first copies current →
+  previous on the GPU (≤3 µs for 4.8 MB), then uploads the blocks
+  changed since the last upload (D84). **The cull pass blends by the
+  frame's alpha** (`RenderCtx` has it, D45). It culls the blended
+  instance and writes it for the vertex shader.
+- **Teleports:** `instances.snap(handle)` (spawned, respawned, warped)
+  makes that slot draw its current value at any alpha. Without it, a
+  respawn would slide across the map for one tick.
+- Two ticks in one frame (under 60 fps) blend the last uploaded tick to
+  the newest, which is a small visual skip at a frame rate where
+  smoothness is already gone. Keeping the previous blocks on the CPU
+  too would fix it; the build decides if it shows.
+- What isn't instanced (2D, debug lines, the camera) is blended on the
+  CPU by the game with `alpha`, as the sandbox's camera is now. A
+  helper `Transform::lerp(prev, cur, alpha)` makes that one line.
+- Rendering on its own thread later (the roadmap's hand-off) is easier
+  this way: the tick's instances are already the closed state handed
+  over.
+
+---
+
+## D113. Snapshots, save games, scene files and the state hash
+
+*2026-12-09, Phase 12 research.*
+
+**Evidence** (scratch `world`, 100,000 monsters of 64 bytes + the
+store's index, 7.6 MB):
+
+| | `x86-64-v3` | `native` |
+|---|---|---|
+| Copy the stores into a kept buffer (a snapshot) | 104 µs | 90 µs |
+| XXH3-64 of the snapshot | 133 µs | 48 µs |
+| Copy back (restore) | 87 µs | 76 µs |
+| Hash through `StateHasher::write_f32s` (D92: ~0.9 ns per 36 bytes) | ~190 µs one thread; the sandbox splits it into chunks | |
+
+**What others do** (the survey):
+- **Factorio:** replays can't seek or rewind and break across versions
+  (<https://wiki.factorio.com/Replay_system>). Saves write an ID mapping
+  first, then the migrations applied, then the data; references become
+  IDs assigned at save time
+  (<https://gist.github.com/Rseding91/a309cf0a30782a2e96ef081c39326f42>).
+- **Protobuf's rule** for formats that must outlive versions: field
+  numbers are never reused, and adding fields is safe
+  (<https://protobuf.dev/programming-guides/proto3/>).
+- **Rollback netcode** (GGPO, GGRS) saves raw state every frame through
+  callbacks and never across builds.
+- **Bevy's scenes** go through reflection and a type registry; its new
+  BSN format can't load files yet. **Godot's `.tscn`** has a format
+  version, a `uid` per file, references by id, and leaves out
+  properties at their defaults
+  (<https://docs.godotengine.org/en/stable/engine_details/file_formats/tscn.html>).
+
+**Decision:**
+- **Snapshots** (for replays, D57): a copy of every store (`T: Copy`,
+  so a `memcpy`, ~0.1 ms for 100,000 monsters) and its index, so
+  handles stay valid after a restore. They are valid only for the same
+  build (`Config::build_id`, as replays are) and never versioned. The
+  replay keeps one every few seconds in a bounded ring (memory budget
+  first: 7.6 MB × a snapshot every 10 s is 2.7 GB an hour, so the
+  interval follows the world's size). F6 and seeking then start from
+  the nearest snapshot before the wanted tick, not from tick 0.
+  `Game::save_snapshot` / `load_snapshot` (provided as "can't", like
+  `hash_state`) let the runtime ask.
+- **Save games** must survive a new build, so they are a different
+  format: **tagged fields**, protobuf's rule (a field number is never
+  reused; unknown fields are skipped; missing ones get defaults),
+  written by the game for the state worth keeping (the player, the
+  unlocks, the run), not a dump of every store. References between
+  saved things are saved as IDs assigned at save time, never as slot
+  numbers. A format version and a migration list in the header, after
+  Factorio. Saved through the asset writer's atomic temp + rename
+  (D105).
+- **Scene files are baked** like any asset (D99–D101). Source: a glTF
+  scene from Blender, where a node's custom properties (glTF `extras`;
+  the `gltf` crate's `extras` feature) say what it is (`kind =
+  "turret"`, `hp = 40`), or a small text file listing the same. Baked:
+  records `{ kind: Name, parent, local Transform, model: Name, params }`
+  in level order (D111), read in place. Loading calls the game's
+  spawner for each record: a sorted table of `(Name, fn)` the game
+  registers, searched at load only (D101). There is no reflection. A
+  `kind` the game doesn't know is an error in the problems list (D106).
+  The shoot-'em-up's waves are timed lists of spawns: the same records
+  plus a tick.
+- **The state hash** stays the game's `hash_state` (D59). Stores make
+  it short: `store.hash_into(h)` for `T: bytemuck::Pod` writes the
+  slice as words through `write_f32s` (−0.0 and NaNs canonicalized,
+  D61). That can only make two different states look equal, never
+  equal ones differ. A store of non-`Pod` things hashes through a
+  per-thing function the game gives. Chunked on the jobs, as the
+  sandbox does (D69, D92).
