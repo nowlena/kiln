@@ -7711,3 +7711,454 @@ Doppler (D129), gamepads' rumble (Phase 15's gamepad work), per-file
 bake overrides (PCM against QOA by length only), loop points inside a
 file (a looping voice loops the whole sound; MP3 and Vorbis pad their
 ends, so loops should be WAV or FLAC).
+
+---
+
+## D131. The shoot-'em-up's look: low-poly shapes built in code, one colour per part, and the colour rules the user set
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** there is no artist. What are the ship, the enemies, the
+bullets and the ground drawn as, and what does that cost? The user
+asked about `sculta` (wrong-nebula/sculta), a pure-Rust modeller that
+builds solids from a text language and exports glTF.
+
+**sculta:** a CAD tool (its examples are flanges, nuts, pipe tees,
+gears). It is **GPL-3.0**, so it can never be a library inside kiln (an
+MIT/Apache licence stays possible, D29's open question). As a separate
+program it would be fine, since the baker already reads glTF. It is
+also very young: v0.4.1 to v0.4.6 in about a week. It isn't used. If
+shapes made in code ever look too plain, it can be tried outside the
+repo.
+
+**Evidence:** a scratch program (`shapes`) builds the models from five
+helpers and renders them through kiln's own `MeshRenderer` (offscreen,
+MSAA 4×, PBR Neutral) into PNGs the user looked at on Windows. The
+helpers are a bevelled plate from a 2D outline (ear-clipped caps), a
+faceted 7-sided fuselage through stations, a tapered tube, a two-pyramid
+gem and a capsule. They come to about 250 lines, every face flat-shaded.
+
+| Model | Parts (one colour each) | Triangles |
+|---|---|---|
+| Player ship (hull, wings + canards + canted fins, canopy, engines, glow) | 5 | 384 |
+| Dart (arrowhead, spine, eye) | 3 | 84 |
+| Gunship (hull, wings, pods, barrels + engine, eye) | 5 | 272 |
+| Ground turret (base, dome, barrels, eye) | 4 | 120 |
+| Bomber, the mid-boss (wing, hull, engines, glow, turrets) | 5 | 454 |
+| Enemy bullet (core + flat ring) | 2 | 156 |
+| Player shot (capsule) | 1 | 216 |
+| Pickup (gem + six plates) | 2 | 80 |
+
+**What the user decided, render by render (2026-12-10):**
+- **Low-poly, faceted, made in code:** yes, with shapes to be tuned
+  later.
+- **"It must be very obvious that this is an enemy":** every enemy is
+  bright red (`#E82226`) on a charcoal body (`#38373E`), with a yellow
+  eye (`#FFD632`). The player's ship is white and blue, the only
+  white-and-blue thing on screen.
+- **The world must step back.** A sharp, blocky, high-contrast ground
+  made depth hard to read. The user then asked for a pale, dull ground,
+  "like we're really high up and seeing ground through clouds": every
+  ground colour is blended **48% toward a pale blue-grey haze**
+  (`#A8B2BE`). 62% was "slightly too pale". There are few, low
+  buildings. "The contrast between the ground and my level feels
+  better."
+- **Flyers cast shadows; bullets don't.** Bullet shadows read as extra
+  black dots to dodge. A shadow is the model's parts again at ground
+  height: scale 0.01 vertically, moved along the sunlight by the flying
+  height, tinted `#4E565E`. A rolled ship flattens its local Y before
+  the roll, so shadows take the yaw only. Real shadows come with
+  Phase 16.
+- **Enemy bullets are yellow**, matching the enemies' eyes, drawn as a
+  small deep-yellow core inside a thin **pale** ring (0.58 m across;
+  the core is 0.26 m). Plain balls were "too big and goofy". The ring is
+  for seeing the bullet; **the core is what hits**.
+- **The player's shots are violet** (`#A854FF`) slim capsules (radius
+  0.065 m, 0.48 m long): rounded, never the stretched diamonds that
+  were tried first.
+- **The pickup is a bright green gem in a ring of blue plates** (the
+  player's wing blue), "feeling more natural to be something we want to
+  run into". An all-green ring and a hexagonal badge were tried first.
+
+**Genre conventions this departs from** (research summary in D134's
+sources): shoot-'em-ups usually keep enemy bullets red, pink or purple
+and avoid yellow and orange, which clash with explosions and gold
+items. The user chose yellow for consistency with the enemies' eyes.
+So **explosions must not be yellow or orange**: white-hot to red and
+smoke-grey. No item is gold.
+
+**Cost:** about 300 objects on screen at the worst moment, at 1–5 parts
+each plus shadows, is 1,500–3,000 instances. Writing every instance
+each tick costs 1.65 ns per instance (D88: +165 µs for all 100,000
+changed), so 2.5–5 µs a tick. On the GPU, D88 drew 100,000 instances
+in 0.54 ms, so this is noise. One mesh per model with per-face colours
+(a palette texture read through the UVs) would cut the instances to
+~600, but kiln has no way to make a texture in code yet, and the saving
+is a few microseconds. **Parts stay instances.** A model's parts are
+runs of equal length (part *k* of object *i* is slot *i* of run *k*),
+so objects of one kind move together (D88's block rule).
+
+**Decision:**
+- **Models are built in the game's code** from the five helpers, flat
+  shaded, one `Meshes` entry and one tint per part. Hit flashes use the
+  shader's existing `values.z` (flash) on every part, at most 0.5 on
+  bosses (a full white flash "hurts the eyes"). Engines and bullets get
+  `values.y` (glow) once Phase 16's bloom makes it worth it.
+- **The shape helpers stay in the game.** The sandbox uses only
+  `MeshData::cube/sphere/plane`, and the project's rule is to move
+  engine code down once it has been needed twice. The tower defense's
+  generated terrain is the likely second use.
+- The colour rules above are part of the game's design. Changing them
+  is the user's call, not a build detail.
+
+---
+
+## D132. The camera: a shift lens over a fixed play area
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** the mock screens used a perspective camera tilted 24°
+from straight down, which shows the planes' sides and lets the ground
+move slower than the planes. Where are the edges of play, and what does
+a wider or narrower window change?
+
+**Evidence:** the same scene with the play area (36 × 20.25 m on the
+flight plane, 16:9) outlined in white, rendered with both cameras at
+1600 × 900:
+
+| Camera | The play area on screen |
+|---|---|
+| Tilted 24°, `look_at_rh` | A trapezoid: the top edge spans x = 105–1495 px, and the sides run off the bottom corners, so play would reach places the player can't see |
+| **Shift lens:** straight down from 12.2 m behind the play area's centre, 27.4 m above it, picture shifted to centre it | **Exactly the screen's rectangle**, edge to edge; the planes' sides still show, and the ground still moves slower than the flight plane (perspective) |
+
+A shift lens is a perspective projection whose image plane stays
+parallel to the flight plane while the camera sits off-centre, the way
+an architect's lens keeps walls upright. In clip space only column 2
+changes: `y` gains `fy · b / d`, where `b` is how far the camera sits
+behind the centre and `d` its height above the flight plane, with
+`fx = 2d / width` and `fy = 2d / height`. kiln's GPU cull uses the
+planes `Frustum::from_view_proj` reads off any projection matrix, and
+it drew the shifted scene correctly.
+
+**Decision:**
+- **kiln-math gains an off-centre version of
+  `perspective_infinite_reverse_rh`** (reversed depth, infinite far
+  plane, D5) that frames a given rectangle at a given distance. Its
+  frustum test is added to `Frustum`'s tests.
+- **The play area is fixed: 36 × 20.25 m** at flight height, for every
+  window. Replays and patterns can't depend on the monitor. A window
+  wider than 16:9 shows more ground at the sides, a narrower one more
+  above and below, and the camera always fits the whole play area. Only
+  the play area holds play: nothing spawns, shoots or is hit outside
+  it.
+
+---
+
+## D133. Scrolling: everything that flies lives in play-area coordinates; the camera moves over the ground
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** a level scrolls for 3–4 minutes. Does the world move
+under a still camera, or the camera over a still world? What happens to
+float precision and to replays?
+
+**Evidence (by arithmetic):** at 3 m/s, 4 minutes is 720 m. The gap
+between neighbouring `f32` values at 1,024 m is 0.06 mm, so either way
+is precise enough. Moving the ground every tick means rewriting every
+ground instance's block (D88: 220 µs to resend scattered changes).
+Moving the camera costs nothing.
+
+**Decision:**
+- **The scroll distance is `tick × speed`**, computed from the tick
+  count, not added up tick by tick. It is the same bits everywhere, and
+  a section's distance can be found without simulating the ticks before
+  it.
+- **Flyers (the player, enemies, bullets, pickups) live in play-area
+  coordinates**: x across, z down the screen, the origin at the play
+  area's centre. That is the space patterns are written in, and it
+  doesn't change as the level scrolls. They become world positions only
+  when written into instances (world z = play z − scroll).
+- **Ground things (turrets, ground targets, the ground itself) live in
+  world coordinates** and scroll past with the camera. A turret's
+  screen position is world z + scroll, and its bullets join the flyers
+  in play-area coordinates.
+- **Ground is built in chunks from the level's seed** as the camera
+  approaches, and chunks behind are reused. A chunk's instances are one
+  run added together (D88's block rule).
+
+---
+
+## D134. Waves as data on the scroll; bullet patterns as small op lists run by an interpreter whose state is `Copy`
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** how are enemy waves and bullet patterns written? As Rust
+code, as data files, or in a script language? The need: deterministic
+on every OS (Phase 8), snapshot-able as raw store copies (D113), quick
+to change (D28: under 2 s), and cheap.
+
+**Research:** classic tools are BulletML (Kenta Cho's XML: `fire`,
+`wait`, `repeat`, `changeDirection`/`changeSpeed` over N frames, aim /
+absolute / relative / sequence directions, `$rank` for difficulty) and
+Danmakufu's per-frame coroutine `task`s. Enter the Gungeon writes
+BulletML's model as C# coroutines. The usual advice is **waves as data
+or a schedule, patterns as code** (composable functions, or state
+advanced each frame). Waves are timed by **scroll position**, so ground
+enemies sit in the world and an editor can show the spawn points.
+Coroutines and VM state can't be copied raw or hashed, which kiln's
+snapshots and state hash need. The building blocks everyone shares: an
+aimed shot, an n-way spread, a ring, a spiral (the angle advances each
+shot), speed or angle sequences, speed and direction changes over time,
+child bullets. The Rust `bulletml` crate (0.2.1, Feb 2020) is
+unfinished.
+
+**Script languages:** **rhai** 1.27's built-in `sin` and `**` call
+Rust's platform `f64` functions (registered functions can override
+them). **Lua 5.x** calls the C library's maths (glibc on Linux,
+mingw/UCRT on Windows). **Luau** compiles `math.sin` to a fast call
+that ignores a replaced `math.sin` unless it is listed in
+`disabledBuiltins`. In script-bench-rs (2026-10) rhai is 41× slower
+than wasmtime and 9.5× slower than Luau.
+
+**Evidence** (scratch program `shmup-bench`, `x86-64-v3`, best of 5,
+machine idle. Four patterns, each on a quarter of the emitters: an
+aimed 3-way spread every 40 ticks, a ring of 16 every 60, a spiral shot
+every 4 ticks turning 13°, and a burst of 5 aimed shots then a 96-tick
+pause. Bullets are struct-of-arrays, swap-removed off screen; enemies
+drift and the player sweeps. µs per tick over 3,600 ticks; rhai over
+600):
+
+| Case | Rust code (`match` on a `Copy` enum) | **Data: op list + interpreter** | rhai (one call per emitter per tick) |
+|---|---|---|---|
+| 40 emitters, up to 946 bullets | 0.8 | **0.9** (same bits) | 37 |
+| 400 emitters, up to 9,461 bullets | 7.3 | **8.1** (same bits) | 372 |
+
+- **The interpreter costs what hand-written code costs** (+10%), and
+  its bullets are bit-identical to the Rust version's. Its state is
+  `{pc, wait, count, angle}`, `Copy`, 12 bytes: snapshots, hashing and
+  replays need nothing new.
+- **rhai is 41–46× slower** and would need every maths function
+  replaced to be deterministic. Its per-emitter state lives in its own
+  values, which kiln can't copy raw.
+- **Aiming needs no `atan2`** (banned until kiln-math has one, D30):
+  take the unit vector toward the player and rotate it by the spread
+  offsets with `sin_cos`.
+
+**Iteration speed:** a game edit rebuilds in 0.45 s (D130). A data file
+reloads in the running game in about 250 ms, with no restart: the
+journal poll (D105) delivers a new `data_version` (D107).
+
+**Decision:**
+- **The level is a text file of spawn records keyed by scroll
+  distance:** the enemy kind, where across, its path, its pattern, and
+  options as `key=value`. It is baked as data (D107) and parsed at
+  load. A reload restarts the current section, from its start distance
+  (D133). Applying new data mid-section would make the run unreplayable.
+  The file's hash goes into the replay header with the build id.
+- **Bullet patterns are op lists** in a data file, run by a small
+  interpreter: `wait`, `fire n spread speed [aim]` (a ring when the
+  spread is 360°), `turn`, `repeat`, `jump`, at most 32 ops per tick (a
+  pattern without a wait can't hang the game). Later, from BulletML as
+  needed: speed and direction changes over N ticks, child bullets,
+  difficulty rank.
+- **Enemy movement paths and behaviours are Rust code** (a few kinds:
+  fly in, hover and fire, leave; dive; circle), chosen by name from the
+  level file.
+- **No script language.** It is slower, isn't deterministic without
+  replacing its maths, and its state can't be snapshotted.
+- The interpreter lives in the game first; it moves into the engine
+  when a second game needs it (the tower defense's waves).
+
+**Sources:** BulletML reference:
+<https://www.asahi-net.or.jp/~cs8k-cyu/bulletml/bulletml_ref_e.html>;
+Danmakufu ph3 tutorial: <https://sparen.github.io/ph3tutorials/ph3u1l7.html>;
+HN on Firedancer / BulletML (Aug 2024):
+<https://news.ycombinator.com/item?id=41221186>; wave timing devlogs:
+<https://forum.godotengine.org/t/best-way-to-define-the-entrance-time-and-position-of-enemies-in-a-shootem-up/23826>,
+<https://zub-zob.itch.io/protostar/devlog/901738/spawning-enemies>;
+script-bench-rs: <https://github.com/khvzak/script-bench-rs>; rhai
+performance and overriding built-ins:
+<https://rhai.rs/book/about/benchmarks.html>,
+<https://rhai.rs/book/rust/override.html>; Lua's maths library:
+<https://github.com/lua/lua/blob/master/lmathlib.c>; Luau's fast calls:
+<https://github.com/luau-lang/luau/blob/master/VM/src/lvmexecute.cpp>;
+the Rust bulletml crate: <https://docs.rs/crate/bulletml/latest>.
+
+---
+
+## D135. Hit tests: brute force at this game's counts; small hitboxes; bullets hit with their core
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** D116 measured the shoot-'em-up at 200–1,000 enemies and
+2,000–50,000 bullets, where gridding the bullets wins 18–90×. The
+user's game has classic density (D131). What wins at its counts?
+
+**Evidence** (`shmup-bench`, `x86-64-v3`, best of 5 over 20,000 ticks.
+The player's shots are tested against enemy circles of 0.5–1.6 m, and
+enemy bullets against the player's hitbox. The grid holds the shots,
+enemies ask `in_reach`, and a second grid holds the enemy bullets for
+the player's query. µs per tick):
+
+| Enemies, shots, enemy bullets | Brute force | Grid (kiln-physics) |
+|---|---|---|
+| 40, 100, 300 | **1.9** | 7.1 |
+| 60, 200, 600 | **5.9** | 11.5 |
+| 200, 1,000, 3,000 | 65 | **21** |
+
+The crossover is near 100 enemies and 500 shots. Below it, building
+the grid costs more than it saves.
+
+**Genre conventions** (sources below): the player's hitbox is a small
+centred circle, shown as a glowing dot. Touhou's is 3 px radius on a
+384 px field; DoDonPachi's is 6 × 7 px; a 2026 devlog uses 3 px inside
+a 28 × 32 sprite. Bullets hit with their core. Enemies wait about a
+second after appearing before they fire. Enemy bullets are cancelled
+when the player dies or bombs. The player is invulnerable for "a couple
+of seconds" after respawning, and while bombing plus about 0.1–0.3 s.
+Autofire is 30 Hz on older boards; some players prefer 7–10 Hz.
+
+**Decision:**
+- **Brute force** for shots against enemies and enemy bullets against
+  the player, in fixed order, so results are the same everywhere. If a
+  level grows past ~100 enemies on screen, switch to kiln-physics'
+  grid (D116).
+- **The player's hitbox is a circle of 0.15 m** at the ship's centre
+  (the ship is 2.6 m wide: about Touhou's ratio), shown as a small
+  bright dot. **Enemy bullets hit with their 0.13 m core**, not the
+  ring. Enemies are circles of about their body.
+- **No swept tests needed** at the planned speeds: 12 m/s is 0.2 m a
+  tick, under the 0.28 m that core and hitbox add up to. A faster
+  bullet uses D116's segment test.
+- Starting values for tuning: 2 s of invulnerability after a respawn,
+  the first shot a second after appearing, the player's gun every 4
+  ticks (15 a second per stream), bullet cancel on bomb and death.
+
+**Sources:** <https://en.touhouwiki.net/wiki/Hitbox>;
+<https://shmups.wiki/library/DoDonPachi>;
+<https://flukz.org/devlog/hitbox-design-shmup/>;
+<https://shmups.wiki/library/Boghog's_bullet_hell_shmup_101>;
+Molinari, "The Anatomy of a Shmup" (2010):
+<https://gamedeveloper.com/design/the-anatomy-of-a-shmup>;
+autofire rates: <https://shmups.system11.org/viewtopic.php?p=1512979>.
+
+---
+
+## D136. Sound effects made in code: a port of sfxr
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** there is no sound designer either. Can shots,
+explosions, hits and pickups be generated, at what cost, and without
+the banned float functions (D30)?
+
+**Research:** **sfxr** (Tomas Pettersson, 2007, **MIT**) is the
+standard for retro effects. jsfxr (Unlicense) and bfxr (Apache-2.0)
+follow it. ChipTone is closed source. It has a wave (square, saw,
+sine, noise) and 22 sliders: envelope (attack, sustain with punch,
+decay), frequency with slide and delta slide, vibrato, a one-shot
+arpeggio, duty sweep, repeat, phaser, low-pass with resonance and
+sweep, high-pass with sweep. It renders 8× oversampled and averages.
+Every `pow` in it has an integer exponent (², ³), so multiplication
+replaces it, and its slides are repeated multiplications. Only the sine
+wave and vibrato need `sin`, which kiln-math has. jsfxr's presets
+(pickup, laser, explosion, powerup, hit, jump, blip) are random ranges
+over the sliders.
+
+**Evidence** (`shmup-bench` module `synth`: sfxr's per-sample loop
+ported from the original `main.cpp` and checked against jsfxr, plus
+jsfxr's presets, seeded with kiln's `Rng`. `x86-64-v3`, best of 5).
+Eighteen samples (3 per preset) are in
+`%TEMP%\kiln-sounds` for the user to hear.
+
+| Preset | Length | Time to make |
+|---|---|---|
+| laser | 139 ms | 0.30 ms |
+| explosion | 530 ms | 0.51 ms |
+| hit | 180 ms | 0.15 ms |
+| pickup | 267 ms | 0.23 ms |
+| powerup | 388 ms | 0.33 ms |
+| blip | 63 ms | 0.06 ms |
+
+- **About 1 ms of CPU per second of sound.** A game's few dozen effects
+  take a few milliseconds at start-up.
+- **sfxr's raw levels swing about 10× between presets and clip** (the
+  first port clipped every file: punch × 3 plus the phaser doubling).
+  Each sound is normalised to a 0.7 peak, and the game sets loudness
+  per sound (`SoundSettings`).
+- sfxr's timing assumes 44.1 kHz. Run as-is at kiln's 48 kHz, a sound
+  is 9% higher and shorter, which only matters when matching a sound
+  made in jsfxr. Sounds are tuned by ear here.
+
+**Decision:**
+- **The game makes its effects at start-up** with an sfxr port (MIT
+  notice kept in the source and `THIRD-PARTY.md`), using only
+  `+ − × ÷` and kiln-math's `sin`, into its `Sounds` store with
+  `SoundData::from_f32` (D130). Each effect is a fixed parameter set
+  with a seed, written in code and tuned by ear, not random at each
+  start.
+- It lives in the game until a second game needs it, then moves into
+  `kiln-audio`.
+- Music: the sandbox's generator (`games/sandbox/tests/sounds.rs`)
+  shows a loop can be made in code too. The user chose effects only
+  for this phase (2026-12-10).
+
+**Sources:** <https://www.drpetter.se/project_sfxr.html>;
+<https://github.com/grimfang4/sfxr/blob/master/sfxr/source/main.cpp>;
+<https://github.com/chr15m/jsfxr/blob/master/sfxr.js>;
+<https://github.com/increpare/bfxr>.
+
+---
+
+## D137. Runs, menus and replays: menus outside the simulation; the game asks the runtime to start a run or play one back
+
+*2026-12-10, Phase 15 research.*
+
+**Question:** the game needs a title screen, a pause menu, game over,
+"watch how you died". Today a game can't reset itself through the
+runtime: the runtime records from the last reset (`Runner::new`), and
+only F-keys play or seek.
+
+**What exists:** `Runner::play(Recording)`, `Runner::seek(tick)` (from
+the snapshot ring, D113), F9 pause, `Game::reset(seed)`. `UpdateCtx`
+offers only `quit` and `capture_mouse`.
+
+**Decision:**
+- **Menus aren't simulation.** The title, pause and game-over screens
+  run in `render` on the frame's input (D47: `render` gets the frame's
+  input, ticks get theirs). They don't touch tick state, so they are
+  never recorded and can't break a replay.
+- **A run is a recording.** The engine gains requests a game makes from
+  `RenderCtx` (and `UpdateCtx`, for a game over decided on a tick):
+  - **start a run with a seed:** the runtime calls `Game::reset(seed)`
+    and starts a new recording at tick 0;
+  - **pause or resume ticks** (the pause menu: F9's pause, asked for
+    by the game);
+  - **play the last run back,** optionally from a tick (game over →
+    "watch the last 10 seconds" seeks to it from a snapshot).
+
+  The runtime reports when a replay ends, so the game returns to its
+  menu.
+- Between runs, ticks keep running with the game idle (the title
+  screen's background can still animate from `render`). Only the run is
+  recorded and replayable.
+
+---
+
+## D138. Input, budgets and how the build will check them
+
+*2026-12-10, Phase 15 research.*
+
+- **Keyboard only.** The user has no gamepad (D48 stands: gamepads wait
+  until one is at hand). The keys are arrows or WASD to move, Z or Space
+  to shoot (hold), X to bomb, Esc or P to pause, and Enter for menus.
+  They are actions (D47), so they can be rebound later and replays
+  record them.
+- **Budgets, from ROADMAP's Phase 15:** 0 kiln allocations per frame
+  after loading (a `zero_alloc` test like the sandbox's, run through a
+  scripted run); CPU frame time under 4 ms at p99 on an `x86-64-v3`
+  build (expected well under: patterns ~1 µs, hit tests ~2–6 µs,
+  instances ~5 µs a tick); replays matching on Linux and Windows (a
+  recorded run in `tests/data`, the sandbox's cross-OS test pattern);
+  edit-to-run under 2 s (0.45 s measured for a game edit, D130; data
+  reloads ~250 ms).

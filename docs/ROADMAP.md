@@ -1077,6 +1077,44 @@ action RPG.
 Engine code you find yourself writing inside the game is a sign of what
 belongs in the engine. Move it down a layer when it has been needed twice.
 
+**Strike Flight** (`games/strike-flight`), **as the user shaped it
+(2026-12-10):** effects but no music this phase; one level of 3–4
+minutes over hazy countryside, then a boss. Arrows/WASD to move, Z/Space
+to shoot, X for a bomb that clears enemy bullets. Green-and-blue
+pickups step the gun up, and a death drops a step. Dart swarms,
+gunships, ground turrets, a bomber mid-boss, a boss with phases. Three
+lives, extra lives from score, saved high scores. Title, pause,
+game-over and level-complete screens, and a replay of every run.
+Keyboard only (no gamepad at hand). Classic bullet density, not bullet
+hell. The play area fills the 16:9 window.
+
+**Research decided** (D131–D138):
+- **Look** (D131): low-poly faceted shapes built in the game's code,
+  one colour per part. Red-and-charcoal enemies with yellow eyes,
+  yellow enemy bullets (deep core, pale ring), violet rounded shots,
+  green-gem pickups ringed in blue. Pale hazy ground (48% haze),
+  shadows under flyers.
+- **Camera** (D132): a shift lens (off-centre perspective, straight
+  down) framing a fixed 36 × 20.25 m play area; kiln-math gains the
+  off-centre projection.
+- **Scrolling** (D133): flyers in play-area coordinates, the camera
+  moving over world-space ground; scroll = tick × speed.
+- **Waves and patterns** (D134): the level is a data file of spawn
+  records keyed by scroll distance; patterns are op lists run by a
+  `Copy`-state interpreter, as fast as hand-written code (0.9 µs a tick
+  for 40 emitters). Hot reload restarts the section. No script
+  language (rhai: 41–46× slower and not deterministic).
+- **Hits** (D135): brute force at these counts (1.9 µs a tick); a
+  0.15 m hitbox shown as a dot; bullets hit with their core.
+- **Sound** (D136): effects generated at start-up by an sfxr port
+  (MIT), about 1 ms of CPU per second of sound.
+- **Runs** (D137): menus live in `render`, outside the simulation; the
+  game asks the runtime to start a run (reset + new recording), pause,
+  and play the last run back.
+- **Budgets** (D138): as above, checked by a `zero_alloc` run, an
+  `x86-64-v3` frame-time run, a cross-OS replay test and edit-to-run
+  timings.
+
 ---
 
 ## Phase 16: lighting, materials, shadows and effects
