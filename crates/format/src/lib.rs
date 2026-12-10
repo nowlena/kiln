@@ -30,7 +30,8 @@
 //! - [`BakedFile`]: a checked view of one file. [`Writer`]: builds one.
 //! - The asset kinds' records: [`texture`], [`mesh`] (with [`Vertex`]),
 //!   [`material`], [`model`], [`scene`] (things to spawn, D113), [`level`]
-//!   (a static level's collision tree, D117), and plain
+//!   (a static level's collision tree, D117), [`sound`] (48 kHz PCM or
+//!   [`qoa`], D126), and plain
 //!   [`AssetKind::Data`] for the simulation's own files.
 //! - [`pack`]: many baked files in one, with a sorted table of contents,
 //!   for shipping (D99).
@@ -52,7 +53,9 @@ pub mod material;
 pub mod mesh;
 pub mod model;
 pub mod pack;
+pub mod qoa;
 pub mod scene;
+pub mod sound;
 pub mod texture;
 
 pub use file::{

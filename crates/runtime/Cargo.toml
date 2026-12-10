@@ -15,6 +15,10 @@ kiln-platform.workspace = true
 kiln-debug.workspace = true
 kiln-replay.workspace = true
 kiln-jobs.workspace = true
+kiln-audio.workspace = true
+
+[dev-dependencies]
+kiln-core.workspace = true
 
 [lints]
 workspace = true

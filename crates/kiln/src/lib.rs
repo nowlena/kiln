@@ -63,6 +63,13 @@
 //! (`physics::Mover`: sweep and slide, steps, slopes, never through a
 //! wall). There is no physics world to keep in step.
 //!
+//! **Sound** is `kiln::audio` (Phase 14, D124–D130): `ctx.audio.play(
+//! sound, Play::at(position))` in a tick starts the sound at that tick's
+//! own time (so rhythms stay even at any frame rate), placed in the world
+//! around the camera; the mixing runs on the sound device's own thread.
+//! Sounds are baked (48 kHz PCM, or QOA for long ones) and loaded with
+//! `assets.load_sound(name!("sounds/x.wav"))`.
+//!
 //! ## Features
 //! - `trace` (on): profiling zones and counters, and the job workers' rows.
 //! - `debug-draw` (on): the `kiln::debug` drawing calls, and
@@ -74,6 +81,7 @@
 
 pub use kiln_alloc as alloc;
 pub use kiln_assets as assets;
+pub use kiln_audio as audio;
 pub use kiln_debug as debug;
 pub use kiln_input as input;
 pub use kiln_jobs as jobs;

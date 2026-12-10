@@ -80,6 +80,7 @@ pub use snapshot::Snapshot;
 
 pub use kiln_alloc::Arena;
 use kiln_alloc::ScopedStats;
+pub use kiln_audio::{Audio, AudioConfig, Sounds};
 use kiln_debug::{FrameInfo, Overlay};
 use kiln_input::{ActionMap, ActionState, InputState, Key};
 use kiln_jobs::JobStats;
@@ -190,6 +191,16 @@ pub trait Game {
     /// Runs a different number of times per tick on each machine, so it
     /// must not change simulation state: only what is drawn (D61).
     fn render(&mut self, ctx: &mut RenderCtx<'_>);
+
+    /// The game's sound store, if it has one (`Assets::sounds_mut`, or
+    /// its own [`Sounds`]): the runtime sends what changed in it (sounds
+    /// loaded, reloaded, removed, their settings) to the audio thread at
+    /// the start of each frame, before the ticks, so a sound loaded
+    /// before tick 0 can be played on tick 0 (D130). The default has
+    /// none.
+    fn sounds(&mut self) -> Option<&mut Sounds> {
+        None
+    }
 }
 
 /// The two kinds of target a game draws into (D82). A renderer is built
@@ -254,6 +265,9 @@ pub struct Config {
     /// has to start from tick 0. Each holds a copy of the game's state:
     /// a world of 10 MB keeps 240 MB.
     pub snapshots: usize,
+    /// Sound (D124–D130): voices, ring sizes, and whether to open the
+    /// output device at all (`KILN_AUDIO=0` doesn't).
+    pub audio: AudioConfig,
 }
 
 impl Default for Config {
@@ -276,6 +290,7 @@ impl Default for Config {
             frame_arena: 4 << 20,
             snapshot_every: 300,
             snapshots: 24,
+            audio: AudioConfig::default(),
         }
     }
 }
@@ -390,7 +405,9 @@ impl Config {
     /// - `KILN_SEED=n`: the seed [`Game::reset`] gets;
     /// - `KILN_REPLAY=path`: play a replay file from the start;
     /// - `KILN_WORKERS=n`: `n` job workers (0: everything on the main
-    ///   thread).
+    ///   thread);
+    /// - `KILN_AUDIO=0`: no sound device (everything else about sound
+    ///   still runs, silently).
     #[must_use]
     pub fn with_env(mut self) -> Config {
         let number = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
@@ -421,6 +438,9 @@ impl Config {
             #[allow(clippy::cast_possible_truncation, reason = "a thread count")]
             let n = n as usize;
             self.jobs.workers = Some(n);
+        }
+        if std::env::var_os("KILN_AUDIO").is_some_and(|v| v == "0") {
+            self.audio.device = false;
         }
         self
     }
@@ -462,6 +482,11 @@ pub struct UpdateCtx<'a> {
     /// `ctx.arena.vec()`. Emptied at the start of the next frame, so
     /// nothing in it can be kept: the borrow checker refuses.
     pub arena: &'a Arena,
+    /// Sound: `ctx.audio.play(sound, Play::at(position))`. A tick's sounds
+    /// start at the tick's own time plus a steady delay, so a rhythm in
+    /// the ticks stays a rhythm whatever the frame rate (D128, D130).
+    /// Replays play them too; F9 pauses them; a rewind stops them.
+    pub audio: &'a mut Audio,
     requests: &'a mut Requests,
 }
 
@@ -527,6 +552,12 @@ pub struct RenderCtx<'a> {
     /// The frame's scratch memory, as in [`UpdateCtx::arena`]: the same
     /// arena, so what the frame's ticks put there is still there.
     pub arena: &'a Arena,
+    /// Sound, as in [`UpdateCtx::audio`], but what `render` plays starts
+    /// at once: menus, the UI, anything not part of the simulation. The
+    /// listener follows the camera given to
+    /// [`set_camera`](RenderCtx::set_camera) unless the game sets one
+    /// (`audio.set_listener`).
+    pub audio: &'a mut Audio,
     requests: &'a mut Requests,
 }
 
@@ -734,6 +765,12 @@ pub struct Runner<'g> {
     snapshot_count: usize,
     /// The game saves no snapshots.
     snapshots_off: bool,
+    /// Sound: the game's side ([`UpdateCtx::audio`]).
+    audio: Audio,
+    /// The trace time the frame started (its ticks' times count back
+    /// from it, D130), and trace ticks per simulation tick.
+    frame_start: u64,
+    tick_length: f64,
 }
 
 /// A snapshot and what the runtime needs to carry on from it.
@@ -877,7 +914,11 @@ impl<'g> Runner<'g> {
             snapshot_every: u64::from(config.snapshot_every),
             snapshot_count: config.snapshots,
             snapshots_off: config.snapshot_every == 0 || config.snapshots == 0,
+            audio: Audio::new(&config.audio),
+            frame_start: 0,
+            tick_length: 0.0,
         });
+        runner.sync_sounds();
         if let Some(path) = &config.replay {
             let played = std::fs::read(path)
                 .map_err(|e| e.to_string())
@@ -925,6 +966,8 @@ impl<'g> Runner<'g> {
         self.hashed_any = false;
         self.drop_snapshots_after(0);
         self.game.reset(self.seed);
+        // The simulation starts over: its sounds stop (D129).
+        self.audio.stop_ticks();
         self.replay = Some(Replay {
             source: rec,
             cursor: ReplayCursor::new(),
@@ -989,12 +1032,16 @@ impl<'g> Runner<'g> {
             cursor,
             diverged: diverged.filter(|&d| d < from),
         });
-        // The ticks between run now, from the recording.
+        // The ticks between run now, from the recording, in silence: their
+        // sounds would all start at once (D129).
+        self.audio.stop_ticks();
+        self.audio.set_muted(true);
         let window = window_state(&TickWindow::default());
         let mut ignored = Requests::default();
         while self.sim_tick < target && self.replay.is_some() {
-            self.tick(window, &mut ignored);
+            self.tick(window, &mut ignored, 0);
         }
+        self.audio.set_muted(false);
         from
     }
 
@@ -1127,6 +1174,26 @@ impl<'g> Runner<'g> {
     /// Pauses or resumes the ticks; frames go on drawing (D62).
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.audio.pause_ticks(paused);
+        self.audio.flush();
+    }
+
+    /// Sound: the game's side, as the ticks and `render` get it.
+    #[must_use]
+    pub fn audio(&self) -> &Audio {
+        &self.audio
+    }
+
+    /// Sound, to change: [`audio`](Runner::audio).
+    pub fn audio_mut(&mut self) -> &mut Audio {
+        &mut self.audio
+    }
+
+    /// Sends what changed in the game's sound store to the audio thread.
+    fn sync_sounds(&mut self) {
+        if let Some(sounds) = self.game.sounds() {
+            self.audio.sync(sounds);
+        }
     }
 
     /// F5: hands the recording to the export thread to write.
@@ -1142,8 +1209,9 @@ impl<'g> Runner<'g> {
     }
 
     /// One tick: its input (the player's or the replay's), the game's
-    /// update and state hash, the record, the replay's check.
-    fn tick(&mut self, window: WindowState, requests: &mut Requests) {
+    /// update and state hash, the record, the replay's check. Its sounds
+    /// are stamped with `at`, the tick's trace time (0: at once, D130).
+    fn tick(&mut self, window: WindowState, requests: &mut Requests, at: u64) {
         zone!("update");
         let mut tick = TickInput {
             input: self.input,
@@ -1174,12 +1242,15 @@ impl<'g> Runner<'g> {
             replaying,
             jobs: &self.jobs,
             arena: &self.arena,
+            audio: &mut self.audio,
             requests: if replaying { &mut ignored } else { requests },
         };
+        ctx.audio.set_time(if at == 0 { None } else { Some(at) });
         // Debug shapes queued in a tick last until the next (D53).
         kiln_debug::begin_tick();
         self.game.update(&mut ctx);
         kiln_debug::end_tick();
+        self.audio.flush();
         let hash = {
             zone!("hash_state");
             self.hasher.reset();
@@ -1351,7 +1422,13 @@ impl FrameHandler for Runner<'_> {
     }
 
     fn frame(&mut self, frame: &mut Frame<'_>) {
+        self.frame_start = kiln_trace::now();
         self.start_frame();
+        {
+            zone!("audio::begin_frame");
+            self.audio.begin_frame();
+            self.sync_sounds();
+        }
         let mut requests = Requests::default();
         // The debug keys are the runtime's: the game never sees them.
         let mut input = *frame.input;
@@ -1384,7 +1461,7 @@ impl FrameHandler for Runner<'_> {
             self.rewind();
         }
         if keys.pause {
-            self.paused = !self.paused;
+            self.set_paused(!self.paused);
         }
         self.input.accumulate(&input);
         self.elapsed += frame.dt;
@@ -1398,8 +1475,26 @@ impl FrameHandler for Runner<'_> {
         } else {
             self.clock.advance(frame.dt)
         };
-        for _ in 0..n {
-            self.tick(frame.window, &mut requests);
+        // Each tick's time (D130): the last ends `alpha` ticks before the
+        // frame's start, the others one tick apart before it. A step while
+        // paused plays at once.
+        self.tick_length =
+            1e9 / f64::from(self.clock.ticks_per_second()) / kiln_trace::ns_per_tick();
+        let alpha = f64::from(self.clock.alpha());
+        for i in 0..n {
+            let at = if self.paused {
+                0
+            } else {
+                let back = (alpha + f64::from(n - 1 - i)) * self.tick_length;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "trace ticks, positive"
+                )]
+                let back = back as u64;
+                self.frame_start.saturating_sub(back).max(1)
+            };
+            self.tick(frame.window, &mut requests, at);
         }
         if self.paused && n == 0 {
             // Keys pressed or released while paused reach the next tick
@@ -1458,8 +1553,10 @@ impl FrameHandler for Runner<'_> {
                 allocs: frame.allocs,
                 jobs: &self.jobs,
                 arena: &self.arena,
+                audio: &mut self.audio,
                 requests: &mut requests,
             };
+            ctx.audio.set_time(None);
             self.game.render(&mut ctx);
             // A scene no screen pass followed still has to reach the
             // window.
@@ -1468,10 +1565,12 @@ impl FrameHandler for Runner<'_> {
                 mut encoder,
                 camera,
                 overlay,
+                audio,
                 ..
             } = ctx;
             if let Some((view, proj)) = &camera {
                 overlay.set_camera(view, proj);
+                audio.follow_camera(view);
             }
             overlay.draw(&mut encoder, target, frame.window.scale_factor);
             self.last_draws = encoder.submit();
@@ -1479,6 +1578,7 @@ impl FrameHandler for Runner<'_> {
         } else {
             self.overlay.end_frame();
         }
+        self.audio.flush();
         self.frames += 1;
         if requests.quit || self.max_frames.is_some_and(|m| self.frames >= m) {
             frame.quit();
@@ -2395,5 +2495,99 @@ mod tests {
             Some(from),
             "the first tick after the snapshot"
         );
+    }
+
+    /// D130: each tick's sounds carry the tick's own time, one tick
+    /// apart within a frame; a step while paused plays at once; a seek's
+    /// catch-up ticks are silent; sounds loaded before tick 0 play on it.
+    #[test]
+    fn ticks_stamp_their_sounds_with_their_own_time() {
+        use kiln_audio::{Play, SoundData};
+        struct Drummer {
+            sounds: Sounds,
+            click: kiln_core::Handle<kiln_audio::Sound>,
+            /// Per tick: (tick, time stamped, played).
+            times: Vec<(u64, Option<u64>, bool)>,
+        }
+        impl Game for Drummer {
+            fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
+            fn reset(&mut self, _seed: u64) {}
+            fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+                let v = ctx.audio.play(self.click, Play::default());
+                self.times.push((ctx.tick, ctx.audio.time(), !v.is_none()));
+            }
+            fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+                assert_eq!(ctx.audio.time(), None, "render plays at once");
+            }
+            fn hash_state(&self, h: &mut StateHasher) {
+                h.write_u64(self.times.len() as u64);
+            }
+            fn sounds(&mut self) -> Option<&mut Sounds> {
+                Some(&mut self.sounds)
+            }
+        }
+        let mut sounds = Sounds::new();
+        let click = sounds.add(SoundData::pcm(1, vec![1_000; 48]));
+        let mut game = Drummer {
+            sounds,
+            click,
+            times: Vec::new(),
+        };
+        let mut c = config();
+        c.audio.device = false;
+        c.snapshot_every = 0;
+        let mut runner = Runner::new(&c, &mut game);
+        let mut input = InputState::default();
+        // 50 ms frames: three ticks each.
+        for i in 0..20 {
+            let mut f = Frame::headless(
+                &input,
+                None,
+                None,
+                WindowState::new(640, 360),
+                Duration::from_millis(50),
+                i,
+            );
+            runner.frame(&mut f);
+            input.end_tick();
+        }
+        assert_eq!(
+            runner.audio().stats().silent_plays,
+            0,
+            "the click was loaded before tick 0"
+        );
+        let length = 1e9 / 60.0 / kiln_trace::ns_per_tick();
+        drop(runner);
+        let times = std::mem::take(&mut game.times);
+        assert!(times.len() >= 57, "{} ticks", times.len());
+        assert!(times.iter().all(|t| t.1.is_some() && t.2));
+        // 50 ms is exactly three ticks: each frame runs three. (Across
+        // frames nothing holds here: these frames run microseconds apart
+        // while each says 50 ms passed.)
+        for (i, w) in times.windows(2).enumerate() {
+            if i % 3 != 2 {
+                let gap = (w[1].1.unwrap() - w[0].1.unwrap()) as f64;
+                assert!(
+                    (gap - length).abs() <= 2.0,
+                    "one tick apart: {gap} vs {length}"
+                );
+            }
+        }
+        // Paused, F10 plays at once; a seek's ticks are silent.
+        let mut runner = Runner::new(&c, &mut game);
+        drive(&mut runner, 10, Duration::from_millis(50), &mut input);
+        runner.set_paused(true);
+        input.key_event(Key::F10, true);
+        drive(&mut runner, 1, Duration::from_millis(50), &mut input);
+        let tick = runner.sim_tick();
+        runner.seek(tick - 10);
+        drop(runner);
+        let n = game.times.len();
+        assert_eq!(
+            game.times[n - 10..].iter().filter(|t| t.2).count(),
+            0,
+            "the seek's ticks are muted"
+        );
+        assert_eq!(game.times[n - 11].1, None, "the step plays at once");
     }
 }

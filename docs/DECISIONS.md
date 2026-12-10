@@ -7545,3 +7545,169 @@ what kiln already has:
   music keep playing. A reset or seek (F7, `Runner::seek`) stops the
   game's voices, because their state isn't in a snapshot. Music keeps
   playing unless the game stops it. Audio state is never hashed.
+
+---
+
+## D130. Phase 14 as built: `kiln-audio`, sounds in the baker and the store, `ctx.audio`
+
+*2026-12-10, Phase 14 build.*
+
+**What was built** (D124–D129 as decided, with the changes below):
+- **`kiln-audio`** (layer 2): `Audio`, the game's side (`ctx.audio`):
+  `play(sound, Play) → Voice`, `stop`, `set_volume`/`set_pitch`/
+  `set_position`, `set_listener` (else the camera), buses and master,
+  `pause_ticks`, `stop_ticks`, `sync(&mut Sounds)`, `begin_frame`,
+  `stats()`. `Sounds`, a store of samples (`SoundData`: 16-bit PCM or
+  QOA, mono or stereo, 48 kHz) and `SoundSettings` per sound (volume,
+  instance limit, priority, distances, rolloff). `Mixer`, run by the
+  device's callback, or by hand (`Audio::headless`) in tests and tools.
+  The device thread (cpal 0.18.2) opens 48 kHz stereo, or the device's
+  own rate through a 32-tap sinc (512 phases, Blackman), and reopens or
+  retries each second.
+- **`kiln-format`** holds the sound file (`AssetKind::Sound`: an info
+  section, then PCM or QOA's per-frame filter states and slices) and
+  **the whole QOA codec**, encoder and decoder. That is one
+  implementation, tested once, which the baker encodes with and
+  `kiln-audio` decodes with. Its round trip and its tolerance of
+  garbage slices are tested.
+- **`kiln-bake`** bakes `.wav`, `.flac`, `.ogg` and `.mp3` (symphonia
+  0.6.1, `mp3` feature): it folds more than 2 channels to stereo and
+  converts to 48 kHz with a 128-tap Blackman-windowed sinc (1,024 phases,
+  interpolated; cutoff at 95% of the lower Nyquist frequency). It writes
+  PCM up to 10 s and QOA beyond. Sounds bake in parallel. Tested: tones
+  at 100 Hz, 1 kHz and 8 kHz from 22.05, 32, 44.1 and 96 kHz sources
+  come out over 80 dB clean, and 30 kHz in a 96 kHz file is over 70 dB
+  down, with no alias at 18 kHz.
+- **`kiln-assets`**: `load_sound(name) → Handle<Sound>`. The handle plays
+  silently until the sound arrives; a reload swaps the samples (voices
+  of the old ones stop); `sounds()` / `sounds_mut()`. A failed sound
+  stays silent and is listed with the other problems.
+- **`kiln-runtime`**: `Config::audio` (`KILN_AUDIO=0`: no device),
+  `ctx.audio` in `UpdateCtx` and `RenderCtx`, `Runner::audio()`, and
+  **`Game::sounds()`**: the runtime sends what changed in the game's
+  store at each frame's start, before the ticks, so a sound loaded
+  before tick 0 plays on tick 0. Each tick's commands carry its time:
+  for tick *i* of *n* this frame, the frame's start minus
+  (alpha + *n* − 1 − *i*) ticks. A step while paused (F10) and `render`
+  play at once. F9 pauses the buses that follow the ticks. `play`,
+  `seek` and F7 stop their voices, and a seek's catch-up ticks are
+  muted. The listener follows the camera given to `set_camera`.
+- **`kiln-trace`**: `audio_zone` and an "audio" track in the Perfetto
+  export. **`kiln-alloc`**: `Scope::Audio`, the device thread (opening
+  and reopening). The callback stays `Scope::Kiln` and must make 0.
+
+**Changed from the research:**
+1. **The start delay holds the largest lag of the last 4 seconds**
+   (16 buckets of 250 ms) + 0.5 ms, not D128's "jump up, fall 0.2 ms a
+   second". Lags over 60 ms (a stalled frame) don't count, and their
+   commands start at once. The scratch simulation `sched` (D128's model
+   of the callbacks, re-run with both rules, 2 minutes a row; "p99 jump"
+   is the 99th percentile of the change in start delay between one
+   tick's sound and the next, which is what makes a rhythm uneven) gave:
+
+   | Frames | Fall 0.2 ms/s: delay p50, spread, late, p99 jump | **Max of 4 s:** delay p50, spread, late, p99 jump |
+   |---|---|---|
+   | 144 Hz, steady | 16.8, 0.28, 0.1%, 0.08 | **16.9, 0.12, 0.1%, 0.00** |
+   | 60 Hz, steady | 25.7, 3.42, 0.1%, 0.02 | 23.6, 16.72, 0.1%, 0.01 |
+   | Uncapped, steady | 13.2, 3.30, 0.2%, 0.00 | 13.5, 3.34, 0.2%, 0.01 |
+   | Swinging 4–40 ms | 46.1, 7.06, 0.2%, 0.00 | 43.5, 13.30, 0.3%, 0.04 |
+   | 144 Hz, a 250 ms frame every 20 s | **245.0**, 230, 0.1%, 0.00 | **16.9**, 230, 0.1%, 0.00 |
+   | 60 Hz, the same | **254.4**, 232, 0.1%, 0.00 | **23.6**, 247, 0.1%, 0.01 |
+
+   The two rules match while frames are steady. A rhythm's jumps are
+   the same or smaller with the window, and its wider spread at 60 Hz
+   is the delay drifting slowly, which a listener doesn't hear. **One
+   long frame ruins D128's rule:** a quarter-second load hitch kept
+   every sound ~¼ s late for the next 20 minutes of the decay. The
+   window forgets it in 4 s, and the 60 ms cut (not in the simulation)
+   stops it counting at all.
+   The trace clock is mapped to samples by the *low envelope* of
+   (callback time − samples played × ticks per sample), which may creep
+   up at most 2 ms a second. A late callback can't move the mapping;
+   clock drift still can.
+2. **Sound-table changes travel in their own ring, in order** (load,
+   settings, unload: `Change`), apart from voice commands: a sound's
+   samples must land before a play of it, and its old samples must be
+   cut before they come back to be freed. Without a device, the mixer
+   waits in a parked slot and each frame drains its rings
+   (`Mixer::idle`): loads land, voices end, handles come back.
+3. **The same sound played twice in one tick plays once** (not placed,
+   not looping, same bus, pitch and pan): the volumes add as powers, at
+   most twice the louder, and both calls get one voice. A shotgun of 12
+   pellets is then one voice, not 12 in the same sample.
+4. **On Linux the device thread first checks for a sound card**
+   (`/proc/asound/cards`, or an ALSA config that routes elsewhere):
+   ALSA prints a screen of errors on every failed open, every second, in
+   WSL and on CI. Silencing them needs `unsafe` FFI.
+
+**Measured** (`cargo bench -p kiln-audio`; mix of one 10 ms block of
+480 frames; best of 7; "ns" a voice-frame; 0 allocations in every
+case):
+
+| Voices of one kind | `native` 16 / 64 / 256 voices (µs a block) | **`x86-64-v3`** 16 / 64 / 256 (µs) | ns a voice-frame (v3) |
+|---|---|---|---|
+| PCM mono, speed 1 | 6.2 / 22.4 / 87.6 | 6.2 / 22.9 / 90.8 | 0.74 |
+| PCM stereo, speed 1 | 4.9 / 17.3 / 66.8 | 4.9 / 17.4 / 67.7 | 0.55 |
+| PCM mono, pitched (Hermite) | 16.7 / 64.8 / 258 | 17.0 / 65.6 / 263 | 2.14 |
+| QOA mono, speed 1 | 51.4 / 206 / 821 | 28.1 / 111 / 445 | **3.62** |
+| QOA mono, pitched | 64.3 / 251 / 1,007 | 40.3 / 157 / 636 | 5.18 |
+| PCM mono, placed (distance + pan) | 6.3 / 23.0 / 89.4 | 6.4 / 23.3 / 91.5 | 0.74 |
+
+- 512 voices, 128 mixed, 384 virtual: 54 µs a block (choosing included).
+- A 44.1 kHz device: 64 voices + the sinc, 28 µs a block, of which the
+  conversion takes 5.5 µs.
+- QOA decoding alone: v3 2.66 ns a sample mono, 2.57 stereo; native
+  5.90 / 4.07. **AVX-512 (`native`) slows the QOA loop ~2×**, as with
+  D86's matrices. By D80's rule v3 decides: a QOA voice costs about 5×
+  a PCM one, within D126's 5–7 ns a frame. Encoding 10 s of stereo
+  (the baker's job) takes 40 ms.
+- 64 plain voices take 0.23% of the 10 ms; the worst case above (256
+  pitched QOA voices) 6.4% (v3).
+
+**On the device** (`KILN_AUDIO_DEVICE=1 cargo wtest -p kiln-audio --test
+device`: Windows, the default output, opened at 48 kHz stereo; master
+volume 0, so silent. 16 looping stereo QOA voices pitched ±10% and a
+click every tick; frames run the way the runtime runs them; 5 s per
+row; all four rows ran one after another in one program):
+
+| Frames | Callbacks | Mix (mean, worst µs) | Delay p50 (simulated, D128) | Late after the first second | Allocations: callback, frame, device thread |
+|---|---|---|---|---|---|
+| 144 Hz | 100/s | 79.5, 336 | 18.5 ms (16.8) | 1 | 0, 0, 0 |
+| 60 Hz | 100/s | 100.5, 333 | 24.4 ms (25.0) | 0 | 0, 0, 0 |
+| Uncapped | 100/s | 78.2, 252 | 24.4 ms (12.8): the 60 Hz row's, still in the 4 s window | 0 | 0, 0, 0 |
+| Swinging 4–40 ms | 100/s | 88.1, 257 | 46.2 ms (45.4) | 1 | 0, 0, 0 |
+
+- The delays match the simulation. Late commands come in the first
+  second of a new pacing, while the window learns it.
+- **0 allocations** on the callback's thread, the frame's and the
+  device thread's, in every row. The zero-alloc tests agree:
+  `kiln-audio`'s (a mixer thread taking every command kind, 3,000–3,900
+  blocks, on Linux and Windows) and the sandbox's (200 frames with fire,
+  jumps, pops and the towers' hums).
+- **The loop:** `Runner::frame` costs ~40 ns more than in Phase 9
+  (`cargo bench -p kiln-runtime`: 124 ns at 144 Hz, 157 at 60 Hz, 206
+  at 30 Hz; it was 84.5 / 117 / 146). That is the audio bookkeeping:
+  reports, the store sync, a flush per tick.
+
+**The sandbox:** B fires (held, a shot every 6 ticks: ten a second, the
+shmup's case for D128), M toggles the music (`assets/sounds/music.wav`:
+12 s, generated by `tests/sounds.rs`, baked to QOA). Each tower hums,
+placed where it stands (carry one with G). The walker's jumps chirp and
+its landings thump, and monsters dying within 30 m pop (3 a tick at
+most). None of it changes the simulation: `flight.replay` still
+matches.
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.45 s | 0.45 s | 0.49 s | 0.46 s | 2 s |
+| Engine (`crates/audio/src/mixer.rs`) | 0.57 s | 0.60 s | 0.60 s | 0.60 s | 5 s |
+| Engine (`crates/audio/src/lib.rs`) | 0.57 s | 0.58 s | 0.61 s | 0.59 s | 5 s |
+| Engine (`crates/format/src/sound.rs`) | 0.83 s | 0.84 s | 0.86 s | 0.84 s | 5 s |
+
+**Not done, on purpose:** streaming (D126: none needed), HRTF and
+Doppler (D129), gamepads' rumble (Phase 15's gamepad work), per-file
+bake overrides (PCM against QOA by length only), loop points inside a
+file (a looping voice loops the whole sound; MP3 and Vorbis pad their
+ends, so loops should be WAV or FLAC).

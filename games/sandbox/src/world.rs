@@ -142,6 +142,9 @@ pub struct CrowdScratch {
     /// Store places whose monster changed (died, or moved by a
     /// swap-remove) since the instances were last written: they snap.
     pub moved: Vec<u32>,
+    /// Where the last tick's dead were, for their sound (Phase 14). Read
+    /// only by the sound: not simulation state.
+    pub died_at: Vec<Vec3>,
 }
 
 impl CrowdScratch {
@@ -154,6 +157,7 @@ impl CrowdScratch {
             drain: Vec::with_capacity(MONSTERS),
             dead: Vec::with_capacity(MAX_DEATHS),
             moved: Vec::with_capacity(2 * MAX_DEATHS),
+            died_at: Vec::with_capacity(MAX_DEATHS),
         }
     }
 }
@@ -291,8 +295,11 @@ impl Crowd {
         }
         // The dead leave (the last monster moves into their place) and a
         // new one arrives at the end: both places snap (D112).
+        s.died_at.clear();
         for (k, &h) in s.dead.iter().enumerate() {
             let at = self.monsters.index_of(h).expect("alive until now");
+            let m = self.monsters.as_slice()[at];
+            s.died_at.push(Vec3::new(m.x, 0.5, m.z));
             self.monsters.remove(h);
             let mut rng = Rng::new(hash64(seed ^ hash64(tick ^ ((k as u64) << 32))));
             self.monsters.add(Monster::spawn(&mut rng));

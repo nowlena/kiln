@@ -249,11 +249,15 @@ pub enum Scope {
     /// Loading is expected to allocate; a frame with nothing arriving
     /// allocates nothing in any scope.
     Assets = 4,
+    /// The audio device's own thread (D124): opening, reopening and
+    /// closing the sound device. The audio callback itself stays in
+    /// [`Scope::Kiln`] and must allocate nothing (D129).
+    Audio = 5,
 }
 
 impl Scope {
     /// How many scopes there are.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
     /// Every scope, in order.
     pub const ALL: [Scope; Scope::COUNT] = [
         Scope::Kiln,
@@ -261,6 +265,7 @@ impl Scope {
         Scope::Platform,
         Scope::Dev,
         Scope::Assets,
+        Scope::Audio,
     ];
 
     /// A short lower-case name, for reports and trace counters.
@@ -272,6 +277,7 @@ impl Scope {
             Scope::Platform => "platform",
             Scope::Dev => "dev",
             Scope::Assets => "assets",
+            Scope::Audio => "audio",
         }
     }
 
@@ -281,6 +287,7 @@ impl Scope {
             2 => Scope::Platform,
             3 => Scope::Dev,
             4 => Scope::Assets,
+            5 => Scope::Audio,
             _ => Scope::Kiln,
         }
     }

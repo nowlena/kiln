@@ -144,6 +144,8 @@ fn record_read_back_and_export() {
     let us = (1_000.0 / rate) as u64;
     kiln_trace::gpu_zone("gpu scene", t, t + 50 * us);
     kiln_trace::gpu_zone("gpu overlay", t + 50 * us, t + 60 * us);
+    // The audio callback's runs, as kiln-audio reports them (D129).
+    kiln_trace::audio_zone("audio mix", t, t + 20 * us);
 
     // --- Export, then decode the protobuf and check its contents.
     let mut bytes = Vec::new();
@@ -165,8 +167,8 @@ fn record_read_back_and_export() {
     let summary = decode(&bytes);
     assert_eq!(summary.slice_begins, summary.slice_ends);
     // 4 zones (outer, inner, main work, work), 50 more "work", 23 frames,
-    // 2 GPU zones.
-    assert_eq!(summary.slice_begins, 4 + 50 + 23 + 2);
+    // 2 GPU zones, 1 audio zone.
+    assert_eq!(summary.slice_begins, 4 + 50 + 23 + 2 + 1);
     assert_eq!(summary.counters, 1);
     for n in ["outer", "inner", "work", "main work", "things"] {
         assert!(summary.strings.iter().any(|s| s == n), "missing name {n}");
@@ -178,6 +180,8 @@ fn record_read_back_and_export() {
         "GPU",
         "gpu scene",
         "gpu overlay",
+        "audio",
+        "audio mix",
     ] {
         assert!(summary.strings.iter().any(|s| s == n), "missing track {n}");
     }

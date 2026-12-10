@@ -20,6 +20,8 @@
 //!   or `"only"` for shapes that aren't drawn), or whose scene has
 //!   `"collision": "all"` → a collision level as `file.gltf#level`: the
 //!   marked meshes' triangles in world space, in a BVH (D117).
+//! - `.wav`, `.flac`, `.ogg` (Vorbis), `.mp3` → sounds at 48 kHz: 16-bit
+//!   PCM up to 10 seconds, QOA beyond (D126, the [`sound`] module).
 //! - Any other file → a data asset holding its bytes (levels, tuning
 //!   tables: D106's simulation data).
 //!
@@ -45,6 +47,7 @@ pub mod gltf;
 pub mod image;
 pub mod out;
 pub mod scene;
+pub mod sound;
 pub mod watch;
 
 use crate::image::Usage;
@@ -190,6 +193,7 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
     used.sort();
     let mut data = Vec::new();
     let mut scenes = Vec::new();
+    let mut sounds = Vec::new();
     for label in &files {
         let ext = extension(label);
         if matches!(ext.as_str(), "gltf" | "glb") || used.binary_search(label).is_ok() {
@@ -197,6 +201,8 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
         }
         if ext == "scene" {
             scenes.push(label.clone());
+        } else if sound::EXTENSIONS.contains(&ext.as_str()) {
+            sounds.push(label.clone());
         } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
             if !textures.iter().any(|t| t.label == *label) {
                 let stem = label
@@ -239,6 +245,11 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
     names.extend(
         data.iter()
             .map(|l| (Name::new(l), l.clone(), AssetKind::Data)),
+    );
+    names.extend(
+        sounds
+            .iter()
+            .map(|l| (Name::new(l), l.clone(), AssetKind::Sound)),
     );
     // glTF files with `kind` nodes make a scene each, beside their model.
     let mut gltf_scenes = Vec::new();
@@ -348,6 +359,32 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
             Ok(Some(w)) => written.push(w),
             Ok(None) => {}
             Err(e) => report.errors.push((label.clone(), e)),
+        }
+    }
+
+    // Sounds, in parallel: a long one takes a while to convert.
+    let next = AtomicUsize::new(0);
+    let baked_sounds = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..opts.threads.max(1).min(sounds.len().max(1)) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(label) = sounds.get(i) else { break };
+                    let r = bake_sound(src, out, label);
+                    baked_sounds
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((label.clone(), r));
+                }
+            });
+        }
+    });
+    for (label, r) in baked_sounds.into_inner().unwrap_or_default() {
+        match r {
+            Ok(Some(w)) => written.push(w),
+            Ok(None) => {}
+            Err(e) => report.errors.push((label, e)),
         }
     }
 
@@ -519,6 +556,19 @@ fn bake_data(src: &Path, out: &Path, label: &str) -> Result<Option<(Name, String
     let file = w.finish();
     out::write_atomic(&out::path_of(out, name), &file).map_err(|e| e.to_string())?;
     Ok(Some((name, label.to_string(), file.len() as u64)))
+}
+
+/// Bakes one sound, unless its baked file is up to date.
+fn bake_sound(src: &Path, out: &Path, label: &str) -> Result<Option<(Name, String, u64)>, String> {
+    let bytes = std::fs::read(src.join(label)).map_err(|e| e.to_string())?;
+    let name = Name::new(label);
+    let key = key_of(&[&bytes, b"sound"]);
+    if out::existing_key(out, name) == Some(key) {
+        return Ok(None);
+    }
+    let file = sound::bake(name, BAKER_VERSION, key, &bytes, &extension(label))?;
+    out::write_atomic(&out::path_of(out, name), &file).map_err(|e| e.to_string())?;
+    Ok(Some((name, label.to_owned(), file.len() as u64)))
 }
 
 fn write_scene(

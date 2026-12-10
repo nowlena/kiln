@@ -43,6 +43,7 @@
 mod loader;
 
 use kiln_alloc::Scope;
+pub use kiln_audio::{Sound, Sounds};
 pub use kiln_core::Name;
 use kiln_core::{Handle, Pool};
 pub use kiln_format::AssetKind;
@@ -110,6 +111,10 @@ pub struct LevelTag {
 /// Refers to a collision level (`kiln_physics::Level`, D117): a glTF's
 /// collision triangles, baked as `<file>.gltf#level`.
 pub type LevelHandle = Handle<LevelTag>;
+
+/// Refers to a sound in [`Assets::sounds`] (D126): give it to
+/// `ctx.audio.play`. Silent until loaded, or if it failed.
+pub type SoundHandle = Handle<Sound>;
 
 /// A set of assets unloaded together: a level's, say. Assets asked for
 /// join the store's current group ([`Assets::set_group`]).
@@ -258,6 +263,9 @@ pub struct Assets {
     data: Pool<Data>,
     scenes: Pool<SceneEntry>,
     levels: Pool<LevelEntry>,
+    /// Sounds: loaded ones and the game's own. The runtime sends their
+    /// changes to the audio thread (`Game::sounds`).
+    sounds: Sounds,
     /// Sorted by (name, kind).
     entries: Vec<Entry>,
     to_loader: Option<Sender<ToLoader>>,
@@ -383,6 +391,7 @@ impl Assets {
             data: Pool::new(),
             scenes: Pool::new(),
             levels: Pool::new(),
+            sounds: Sounds::new(),
             entries: Vec::new(),
             to_loader,
             from_loader,
@@ -587,6 +596,25 @@ impl Assets {
             })
             .cast();
         self.request(name, AssetKind::Level, h.to_bits());
+        h
+    }
+
+    /// Asks for a sound (D126): a `.wav`, `.flac`, `.ogg` or `.mp3` the
+    /// baker made 48 kHz PCM or QOA. The handle plays at once: silently
+    /// until the sound arrives (a few ms from a local disk). A changed
+    /// file arrives again: the voices playing the old version stop, the
+    /// next plays use the new one. Its [`SoundSettings`] (volume, instance
+    /// limit, distances) are kept through reloads: set them with
+    /// [`sounds_mut`](Assets::sounds_mut).
+    ///
+    /// [`SoundSettings`]: kiln_audio::SoundSettings
+    pub fn load_sound(&mut self, name: Name) -> SoundHandle {
+        if let Some(i) = self.index(name, AssetKind::Sound) {
+            return SoundHandle::from_bits(self.entries[i].handle).expect("a stored handle");
+        }
+        let _scope = kiln_alloc::enter(Scope::Assets);
+        let h = self.sounds.reserve();
+        self.request(name, AssetKind::Sound, h.to_bits());
         h
     }
 
@@ -829,6 +857,14 @@ impl Assets {
                 }
                 bytes
             }
+            Payload::Sound(new) => {
+                let h = SoundHandle::from_bits(entry.handle).expect("a stored handle");
+                let bytes = new.bytes() as u64;
+                if self.sounds.contains(h) {
+                    self.sounds.set_data(h, *new);
+                }
+                bytes
+            }
         };
         // Dependencies asked for above may have moved it.
         let i = self.index(name, kind).expect("still there");
@@ -924,7 +960,9 @@ impl Assets {
                     m.version += 1;
                 }
             }
-            AssetKind::Data | AssetKind::Scene | AssetKind::Level => {}
+            // A sound that failed stays silent; plays of it are counted
+            // (`AudioStats::silent_plays`).
+            AssetKind::Data | AssetKind::Scene | AssetKind::Level | AssetKind::Sound => {}
         }
     }
 
@@ -991,6 +1029,10 @@ impl Assets {
                         .expect("a stored handle")
                         .cast(),
                 );
+            }
+            AssetKind::Sound => {
+                self.sounds
+                    .remove(SoundHandle::from_bits(e.handle).expect("a stored handle"));
             }
             AssetKind::Level => {
                 self.levels.remove(
@@ -1097,6 +1139,20 @@ impl Assets {
     /// The meshes, to add the game's own (generated) ones.
     pub fn meshes_mut(&mut self) -> &mut Meshes {
         &mut self.meshes
+    }
+
+    /// The sounds: loaded ones and the game's own. Whether one has
+    /// arrived: `sounds().is_ready(handle)`.
+    #[must_use]
+    pub fn sounds(&self) -> &Sounds {
+        &self.sounds
+    }
+
+    /// The sounds, to set their settings or add the game's own
+    /// (generated) ones. The runtime sends what changed here to the
+    /// audio thread each frame: return it from `Game::sounds`.
+    pub fn sounds_mut(&mut self) -> &mut Sounds {
+        &mut self.sounds
     }
 
     /// The materials: loaded ones and the game's own.

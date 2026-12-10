@@ -40,8 +40,9 @@ fn the_sandbox_scene_bakes_and_loads() {
     let out = dir("e2e-baked");
     let report = bake(&sources(), &out, &Options::default()).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    // 13, and Phase 13's course: its (empty) model and its level.
-    assert_eq!(report.assets, 15);
+    // 13, Phase 13's course (its empty model and its level) and Phase
+    // 14's music.
+    assert_eq!(report.assets, 16);
 
     let mut assets = Assets::open(&out).unwrap();
     let crate_ = assets.load_model(Name::new("models/crate.gltf"));
@@ -103,6 +104,15 @@ fn the_sandbox_scene_bakes_and_loads() {
         .map(|t| kiln_physics::Triangle::new(v(t * 9), v(t * 9 + 3), v(t * 9 + 6)))
         .collect();
     assert_eq!(*baked, kiln_physics::Level::build(&tris));
+    // Phase 14: the music, 12 s at 16 kHz, is 48 kHz QOA (over 10 s).
+    let music = assets.load_sound(Name::new("sounds/music.wav"));
+    assets.wait();
+    assert!(assets.sounds().is_ready(music));
+    assert!((assets.sounds().seconds(music) - 12.0).abs() < 1e-3);
+    let baked = std::fs::metadata(kiln_bake::out::path_of(&out, Name::new("sounds/music.wav")))
+        .unwrap()
+        .len();
+    assert!(baked < 12 * 48_000 * 2 / 4, "QOA: {baked} bytes");
     let mesh = Name::new("levels/course.gltf#mesh/0/0");
     assert!(
         !kiln_bake::out::path_of(&out, mesh).exists(),
@@ -125,7 +135,8 @@ fn the_sandbox_scene_bakes_and_loads() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let st = assets.stats();
-    assert_eq!((st.loading, st.ready, st.failed), (0, 13, 0), "{st:?}");
+    // 13, and the music.
+    assert_eq!((st.loading, st.ready, st.failed), (0, 14, 0), "{st:?}");
     for t in [
         "textures/crate.png",
         "textures/crate_n.png",

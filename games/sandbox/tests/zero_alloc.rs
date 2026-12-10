@@ -67,6 +67,9 @@ fn main() {
     config.seed = Some(0x5EED);
     assert!(config.overlay);
     let mut runner = Runner::new(&config, &mut sandbox);
+    // Where there is a sound device (Windows) its callback runs too, and
+    // is counted, but nothing is heard.
+    runner.audio_mut().set_master_volume(0.0);
     let export_dir: PathBuf = std::env::temp_dir();
     runner.overlay_mut().set_export_dir(&export_dir);
     if let (Some(g), Some(t)) = (&gpu, &target) {
@@ -102,6 +105,12 @@ fn main() {
         // V: the character walks (Phase 13: the mover against the course
         // and the crowd's grid, and their debug shapes) from early on.
         input.key_event(Key::V, i == 2);
+        // Sound (Phase 14): B fires ten shots a second from early on;
+        // Space jumps now and then (a chirp, then a thump); M toggles the
+        // music. Every tick plays or moves something (the towers' hums).
+        input.key_event(Key::B, i >= 3);
+        input.key_event(Key::Space, i % 90 < 3);
+        input.key_event(Key::M, i == 40);
         {
             let t = target.as_ref().map(Offscreen::target);
             let mut frame = Frame::headless(&input, gpu.as_ref(), t, window, dt, i);
@@ -136,6 +145,12 @@ fn main() {
         );
     }
     let ticks = runner.clock().ticks();
+    let audio = runner.audio().stats();
+    assert_eq!(
+        (audio.dropped, audio.silent_plays),
+        (0, 0),
+        "every sound command arrived: {audio:?}"
+    );
     // The overlay's graph has every frame (each frame records the one
     // before it), and where the GPU can time itself, GPU times reached
     // their frames.

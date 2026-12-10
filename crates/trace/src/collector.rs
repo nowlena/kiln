@@ -65,6 +65,8 @@ pub(crate) struct Collector {
     pub frames: Ring<FrameRecord>,
     /// Spans of GPU work, already in CPU ticks, on the "GPU" track.
     pub gpu_zones: Ring<ZoneEvent>,
+    /// The audio callback's runs, on the "audio" track (D129).
+    pub audio_zones: Ring<ZoneEvent>,
     /// Recent frames' GPU times in ms, as the renderer reports them (a
     /// frame or two late).
     gpu_frames: Ring<f32>,
@@ -95,6 +97,7 @@ impl Collector {
             threads: Vec::with_capacity(64),
             frames: Ring::new(FRAME_HISTORY),
             gpu_zones: Ring::new(GPU_ZONE_HISTORY),
+            audio_zones: Ring::new(GPU_ZONE_HISTORY),
             gpu_frames: Ring::new(STATS_WINDOW),
             frame_count: 0,
             frame_start: ticks(),
@@ -193,6 +196,13 @@ impl Collector {
     pub(crate) fn gpu_zone(&mut self, name: &'static str, start: u64, end: u64) {
         let name = self.intern(name);
         self.gpu_zones.push(ZoneEvent::new(start, end, name, 0));
+    }
+
+    /// Records a run of the audio callback. Allocates only the first time
+    /// a name is seen.
+    pub(crate) fn audio_zone(&mut self, name: &'static str, start: u64, end: u64) {
+        let name = self.intern(name);
+        self.audio_zones.push(ZoneEvent::new(start, end, name, 0));
     }
 
     /// Closes the current frame at tick `now`, `wait` ticks of which were
@@ -331,6 +341,7 @@ impl Collector {
         }
         copy_ring(&self.frames, &mut s.frames);
         copy_ring(&self.gpu_zones, &mut s.gpu_zones);
+        copy_ring(&self.audio_zones, &mut s.audio_zones);
         s.calib = Some(self.calib);
     }
 

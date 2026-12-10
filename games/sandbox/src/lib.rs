@@ -23,6 +23,9 @@
 //!   to run; stairs, ramps, ledges, thin walls and a low tunnel. The
 //!   crowd pushes apart every tick and blocks the character (and steps
 //!   out of its way); its debug shapes show what the character touches.
+//! - B fires (held: ten shots a second, each on its own tick's time), M
+//!   starts and stops the music; the towers hum where they stand, the
+//!   walker's jumps and landings thump (Phase 14, [`sound`]).
 //!
 //! With `KILN_ASSETS=<baked folder>` (bake `games/sandbox/assets/` with
 //! `kiln-bake`), textured crates and potted plants stand where
@@ -70,6 +73,7 @@
 use kiln::Name;
 use kiln::alloc::{Scope, ScopedStats};
 use kiln::assets::{Assets, DataHandle, ModelHandle, SceneHandle};
+use kiln::audio::Sounds;
 use kiln::debug;
 use kiln::input::{Action, ActionMap, Axis, Key, MouseButton};
 use kiln::jobs::JobName;
@@ -86,6 +90,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 
 pub mod course;
+pub mod sound;
 mod world;
 use course::{Course, Player};
 use world::{Arena, ArenaScratch, Crowd, CrowdScratch, Saved};
@@ -237,6 +242,8 @@ pub mod actions {
     pub const LOAD: Action = Action(9);
     /// Walk the course (a third-person character), or fly again.
     pub const WALK: Action = Action(10);
+    /// Fire (held: ten shots a second). Only a sound.
+    pub const FIRE: Action = Action(11);
 }
 use actions::*;
 
@@ -258,6 +265,7 @@ pub fn bindings() -> ActionMap {
         .bind(SAVE, Key::F3)
         .bind(LOAD, Key::F4)
         .bind(WALK, Key::V)
+        .bind(FIRE, Key::B)
         .bind_axis(MOVE_X, Key::A, Key::D)
         .bind_axis(MOVE_Y, Key::Q, Key::E)
         .bind_axis(MOVE_Y, Key::ControlLeft, Key::Space)
@@ -451,6 +459,8 @@ pub struct Sandbox {
     pub lose_gpu_at: Option<u64>,
     /// GPU setups so far: 1, plus one per rebuild after a loss.
     pub gpu_setups: u32,
+    /// What's playing (Phase 14): never simulation state.
+    sound: sound::SoundState,
 }
 
 /// The GPU side, made in [`Game::setup_gpu`].
@@ -479,6 +489,8 @@ impl Sandbox {
         let orbits = (0..MAX_TRIANGLES).map(|_| random_orbit(&mut rng)).collect();
 
         let camera = start_camera();
+        let mut assets = Assets::new();
+        let sound = sound::SoundState::new(assets.sounds_mut());
         let mut sandbox = Sandbox {
             camera,
             prev_camera: camera,
@@ -515,7 +527,7 @@ impl Sandbox {
             label: String::with_capacity(64),
             tick_rate: (0.0, 0.0, 0),
             renderers: None,
-            assets: Assets::new(),
+            assets,
             showcase: None,
             scene: None,
             field: FIELD,
@@ -523,6 +535,7 @@ impl Sandbox {
             allocs: AllocSummary::default(),
             lose_gpu_at: None,
             gpu_setups: 0,
+            sound,
         };
         sandbox.crowd.reset(0);
         sandbox
@@ -608,6 +621,9 @@ impl Sandbox {
         self.level = Some(assets.load_scene(kiln::name!("levels/arena.scene")));
         self.course.load(&mut assets);
         assets.wait();
+        // The effects go in the new store; the music arrives when it does.
+        self.sound = sound::SoundState::new(assets.sounds_mut());
+        self.sound.load_music(&mut assets);
         self.assets = assets;
         self.showcase = Some(Showcase {
             file,
@@ -970,7 +986,7 @@ impl Sandbox {
         let stats = self.mesh_stats();
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 13: physics)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 14: sound)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -1062,8 +1078,14 @@ impl Sandbox {
             "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles  C crowd\n\
              V walk the course / fly  (walking: Space jumps, Shift runs)\n\
              G carry a tower  R restart  F3 save game  F4 load it\n\
+             B fire  M music{}\n\
              F1 overlay  F2 freeze flame chart  F12 write trace\n\
              F5 save replay  F6 replay it  F7 rewind 5 s  F9 pause  F10 step\n{}",
+            match self.sound.music(self.assets.sounds()) {
+                (_, false) => " (no KILN_ASSETS: no music)",
+                (true, true) => " (on)",
+                (false, true) => " (off)",
+            },
             if ctx.window.mouse_captured {
                 "mouse looks around   Esc: free the mouse"
             } else {
@@ -1258,6 +1280,7 @@ impl Game for Sandbox {
                 &mut self.crowd_scratch,
             );
         }
+        let grounded = self.player.grounded;
         {
             // Phase 13: the crowd parts, the character walks (D116–D120).
             zone!("sandbox::physics");
@@ -1270,6 +1293,20 @@ impl Game for Sandbox {
                 ctx.dt,
             );
         }
+        // Phase 14: sounds from what the tick did, on its own time.
+        let p = self.player;
+        self.sound.tick(
+            ctx.audio,
+            &self.arena,
+            &self.crowd_scratch.died_at,
+            sound::Events {
+                fire: a.is_down(FIRE) && (a.was_pressed(FIRE) || ctx.tick.is_multiple_of(6)),
+                jumped: self.walking && grounded && !p.grounded && p.vy > 0.0,
+                landed: self.walking && !grounded && p.grounded,
+                at: p.position,
+                ear: self.camera.position,
+            },
+        );
         if self.walking {
             // Third person: behind the character, along the look.
             let target = self.player.position + Vec3::new(0.0, 0.7, 0.0);
@@ -1280,6 +1317,12 @@ impl Game for Sandbox {
         self.write_crowd(ctx.jobs);
         self.fake_work(ctx.jobs, ctx.tick);
         self.debug_shapes();
+    }
+
+    /// The effects and the loaded sounds, for the runtime to send to the
+    /// audio thread (D130).
+    fn sounds(&mut self) -> Option<&mut Sounds> {
+        Some(self.assets.sounds_mut())
     }
 
     /// Everything the ticks change.
@@ -1361,6 +1404,11 @@ impl Game for Sandbox {
 
         // View only, so read in `render`, not from the ticks' actions
         // (which replays record).
+        self.sound.frame(
+            ctx.audio,
+            self.assets.sounds(),
+            ctx.input.was_pressed(Key::M),
+        );
         if ctx.input.was_pressed(Key::C) {
             self.show_crowd = !self.show_crowd;
             if self.show_crowd {

@@ -9,6 +9,7 @@ publish.workspace = true
 kiln-math.workspace = true
 kiln-core.workspace = true
 kiln-assets.workspace = true
+kiln-audio.workspace = true
 kiln-trace.workspace = true
 kiln-alloc.workspace = true
 kiln-input.workspace = true

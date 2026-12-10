@@ -69,6 +69,8 @@ pub(crate) enum Payload {
     Scene(kiln_format::scene::Scene),
     /// Checked and built on the loader thread.
     Level(kiln_physics::Level),
+    /// Boxed: it goes to the audio thread as it is (D125).
+    Sound(Box<kiln_audio::SoundData>),
 }
 
 /// To the main thread.
@@ -339,6 +341,10 @@ impl Loader {
             AssetKind::Level => {
                 let (nodes, tris) = kiln_format::level::read(&file).map_err(e)?;
                 Payload::Level(kiln_physics::Level::from_records(nodes, tris).map_err(e)?)
+            }
+            AssetKind::Sound => {
+                let records = kiln_format::sound::read(&file).map_err(e)?;
+                Payload::Sound(Box::new(kiln_audio::SoundData::from_records(&records)))
             }
         })
     }

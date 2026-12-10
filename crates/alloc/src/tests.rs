@@ -305,7 +305,7 @@ fn scopes_nest_and_restore() {
     }
     assert_eq!(current_scope(), Scope::Kiln);
     let d = scoped_since(&before);
-    assert_eq!(d.map(|s| s.allocs), [1, 1, 2, 1, 0]);
+    assert_eq!(d.map(|s| s.allocs), [1, 1, 2, 1, 0, 0]);
 }
 
 #[test]

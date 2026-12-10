@@ -55,6 +55,8 @@ pub enum AssetKind {
     /// A static level's collision: a tree of boxes over its triangles
     /// ([`crate::level`], D117).
     Level = 7,
+    /// A sound at 48 kHz, as 16-bit PCM or QOA ([`crate::sound`], D126).
+    Sound = 8,
 }
 
 impl AssetKind {
@@ -69,6 +71,7 @@ impl AssetKind {
             5 => Some(AssetKind::Data),
             6 => Some(AssetKind::Scene),
             7 => Some(AssetKind::Level),
+            8 => Some(AssetKind::Sound),
             _ => None,
         }
     }
@@ -84,6 +87,7 @@ impl AssetKind {
             AssetKind::Data => "data",
             AssetKind::Scene => "scene",
             AssetKind::Level => "level",
+            AssetKind::Sound => "sound",
         }
     }
 }
@@ -129,6 +133,15 @@ impl SectionKind {
     /// [`LevelTriangle`](crate::level::LevelTriangle) records, in leaf
     /// order.
     pub const LEVEL_TRIANGLES: SectionKind = SectionKind(16);
+    /// One [`SoundInfo`](crate::sound::SoundInfo).
+    pub const SOUND_INFO: SectionKind = SectionKind(17);
+    /// A PCM sound's interleaved `i16` samples.
+    pub const SOUND_PCM: SectionKind = SectionKind(18);
+    /// A QOA sound's [`QoaState`](crate::qoa::QoaState)s: one per channel
+    /// per frame.
+    pub const QOA_STATES: SectionKind = SectionKind(19);
+    /// A QOA sound's `u64` slices.
+    pub const QOA_SLICES: SectionKind = SectionKind(20);
 }
 
 /// The first 64 bytes of a baked file.

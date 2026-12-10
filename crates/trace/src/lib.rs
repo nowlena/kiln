@@ -224,6 +224,18 @@ pub fn gpu_zone(name: &'static str, start: u64, end: u64) {
     collector().gpu_zone(name, start, end);
 }
 
+/// Records one run of the audio callback, from `start` to `end` in trace
+/// ticks (see [`now`]), on the "audio" track of the Perfetto export
+/// (D129). The callback can't take the collector's lock (it may never
+/// wait), so it reads [`now`] at its start and end and sends the pair to
+/// the main thread, which calls this; `kiln-audio` does it each frame.
+///
+/// Takes the collector's lock: meant for a handful of calls per frame. It
+/// allocates only the first time it sees a `name`.
+pub fn audio_zone(name: &'static str, start: u64, end: u64) {
+    collector().audio_zone(name, start, end);
+}
+
 /// Names the calling thread in exported traces (e.g. "main", "render 3").
 /// Without it, the thread's own name is used, or "thread N".
 pub fn set_thread_name(name: &str) {

@@ -73,6 +73,9 @@ cargo test -p sandbox --release --test world -- --ignored --nocapture   # the sa
 cargo bench -p kiln-physics                     # grid pairs, level rays, the mover, crowds on 1-8 threads (D123)
 cargo test -p sandbox --test course -- --ignored write_the_course   # after changing course.rs: rewrites course.gltf
 cargo bench -p kiln-jobs                        # per-job cost, scaling 1-8 threads, wakes, frame-like test
+cargo bench -p kiln-audio                       # the mixer per voice kind, QOA decoding, the 44.1 kHz converter
+KILN_AUDIO_DEVICE=1 cargo wtest -p kiln-audio --test device   # the real sound device, silent (D130)
+cargo test -p sandbox --test sounds -- --ignored write_the_music   # after changing the music generator
 cargo bench -p kiln-bake                        # encode per texture kind, whole bakes (KILN_BENCH_SOURCES=<dir> adds one)
 cargo bench --target x86_64-pc-windows-gnullvm -p kiln-assets   # loading under budgets, paced at 144 Hz
                                                 # (KILN_BENCH_ASSETS=<Windows path of a baked folder>)
@@ -101,7 +104,8 @@ the GPU after frame n, D46); `KILN_SHADER_RELOAD=0` stops the shader
 watcher; `KILN_NO_FIRST_INSTANCE=1` makes `Gpu` skip
 `INDIRECT_FIRST_INSTANCE`, so meshes draw batch by batch (D85);
 `KILN_ASSETS=<baked folder>` (a Windows path for the `.exe`) shows the
-sandbox's demo models; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
+sandbox's demo models (and gives it its music); `KILN_AUDIO=0` opens no
+sound device; wgpu reads `WGPU_BACKEND=vulkan|dx12|gl`. Under zsh, expand a
 variable holding several `A=1 B=2` with `env ${=v}`, not `env $v`.
 **Running the sandbox opens a window on the user's desktop:** always set
 `KILN_FRAMES` when running it yourself, and don't run it repeatedly
@@ -136,7 +140,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D129)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D130)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -162,7 +166,9 @@ bindless textures, hot reload** (research D99–D106, build D107–D108),
 snapshots and seeking, save games** (research D109–D113, build
 D114–D115), **Phase 13 `kiln-physics`: the grid, baked levels, the
 character mover, crowds that part** (research D116–D121, build
-D122–D123).
+D122–D123), **Phase 14 `kiln-audio`: the device, the mixer, sounds on
+their tick's time, positional sound, baked sounds** (research
+D124–D129, build D130).
 ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
@@ -780,8 +786,8 @@ Windows `.exe` ran from the Windows temp folder):
   changes. Open at **48 kHz**: Windows converts (+1.4 ms).
   `IAudioClient3` only reaches 7 ms periods here: not worth it. No
   device = run silently, retry each second. **cpal on Linux needs
-  `libasound2-dev` + `pkg-config`** (not on this machine yet; CI must
-  `apt-get install libasound2-dev`); WSL has no ALSA device anyway.
+  `libasound2-dev` + `pkg-config`** (installed here; CI's Linux job
+  installs them); WSL has no ALSA device anyway.
 - D125: `rtrb` rings game → audio (40-byte `Copy` commands) and audio →
   game (reports, freed sound data: the audio thread never frees). 64
   commands a frame cost <1 µs.
@@ -803,9 +809,48 @@ Windows `.exe` ran from the Windows temp folder):
   an "audio" trace track via the report ring + `audio_zone` (like
   `gpu_zone`); F9 pauses game buses, seek/reset stops game voices.
 
-**Next: the Phase 14 build** (ROADMAP's Phase 14 steps). Before it,
-this WSL machine needs `sudo apt install libasound2-dev pkg-config`
-(the user runs it; ask if not done).
+**Phase 14, as built** (D130; details in DECISIONS):
+- **A game plays sounds like this:** keep the sounds in `Assets`
+  (`assets.load_sound(name!("sounds/x.wav"))`, or your own via
+  `assets.sounds_mut().add(SoundData::from_f32(..))`) and return
+  `Some(self.assets.sounds_mut())` from **`Game::sounds`**: the runtime
+  sends what changed to the audio thread each frame, before the ticks.
+  Then `ctx.audio.play(handle, Play::at(pos))` in `update` (starts at
+  the tick's own time + the adaptive delay) or in `render` (at once).
+  Keep the `Voice` to stop / move / re-pitch it (`is_playing`).
+- **Sound never changes the simulation:** ticks only read state to
+  decide what to play; audio isn't hashed or snapshotted. The runtime
+  stops tick sounds on replay/seek/rewind (a game's own restart must
+  stop its looping voices itself: the sandbox's hums watch
+  `arena.epoch`).
+- `SoundSettings` (instance limit, priority, distances) live in the
+  store and survive reloads. `Play::music()` / `Play::ui()` buses don't
+  follow the ticks (F9 leaves them).
+- The callback (cpal's thread) is `Scope::Kiln` and allocates 0; the
+  device thread is `Scope::Audio` (`Scope::COUNT` is 6). With no device
+  the mixer is parked and `begin_frame` drains it.
+- **On Linux the device thread checks `/proc/asound/cards` (or an ALSA
+  config) before opening**: ALSA spams stderr on every failed open. WSL
+  and CI have no card: one "no sound" line, then silence.
+- The QOA codec (encoder and decoder) is in `kiln-format`; the baker's
+  `sound` module decodes with symphonia and converts with a 128-tap
+  sinc. **QOA under `native` is ~2× slower than `x86-64-v3`** (AVX-512
+  again, D86).
+- The sandbox: B fires, M toggles music (`assets/sounds/music.wav`,
+  generated by `tests/sounds.rs`), towers hum, jumps/landings/deaths
+  sound. `flight.replay` was untouched.
+- Not yet heard by the user: the sound itself (the device test runs
+  silent). **Ask the user to play the sandbox with sound** (`cargo win
+  -p sandbox --profile fast` with `KILN_ASSETS` for the music) and
+  report clicks, dropouts or uneven rapid fire.
+
+- **`.gitattributes` keeps LF everywhere and assets byte for byte**:
+  GitHub's Windows runner checked `course.gltf` out with CRLF and the
+  sandbox's `course` test failed there; `cargo wtest` can't catch that
+  (it runs on the WSL checkout).
+
+**Next: Phase 15's research** (the first real game, a vertical
+shoot-'em-up; ROADMAP's Phase 15).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

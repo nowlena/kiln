@@ -1,0 +1,10 @@
+# Every checkout gets the repository's bytes, with Unix line endings, on
+# every OS. GitHub's Windows machines otherwise turn LF into CRLF in text
+# files, and tests that compare files byte for byte fail there
+# (`games/sandbox/tests/course.rs` compares course.gltf with the code that
+# writes it). Assets are never touched: the baker's cache keys hash their
+# bytes (D100).
+* text=auto eol=lf
+games/sandbox/assets/** -text
+*.replay binary
+*.wav binary

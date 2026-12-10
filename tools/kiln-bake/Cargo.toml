@@ -33,6 +33,9 @@ meshopt = "0.7.0"
 notify = { version = "8.2.0", default-features = false }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 bytemuck = "1.25"
+# Sound decoding (D126): WAV, FLAC, Ogg Vorbis (its defaults) and MP3.
+# Only here: the game reads the baked PCM / QOA (D32).
+symphonia = { version = "0.6.1", features = ["mp3"] }
 
 [lints]
 workspace = true

@@ -20,6 +20,7 @@ pub struct TraceSnapshot {
     pub(crate) threads: Vec<ThreadSnapshot>,
     pub(crate) frames: Vec<FrameRecord>,
     pub(crate) gpu_zones: Vec<ZoneEvent>,
+    pub(crate) audio_zones: Vec<ZoneEvent>,
     /// `None` until filled.
     pub(crate) calib: Option<Calibration>,
 }

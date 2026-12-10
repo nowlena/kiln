@@ -1,0 +1,47 @@
+[package]
+name = "kiln-audio"
+description = "Sound: the device (cpal), a lock-free command ring, the mixer (voices, buses, limiter), tick-timed starts, positional sound, QOA playback (Phase 14, D124-D129)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiln-core.workspace = true
+kiln-math.workspace = true
+# The baked sound records and the QOA codec (D126).
+kiln-format.workspace = true
+# The trace clock that stamps commands (D128), the "audio" track (D129).
+kiln-trace.workspace = true
+# The device thread's scope (D124).
+kiln-alloc.workspace = true
+# The output device: WASAPI on Windows, ALSA on Linux (D124). No cpal
+# type appears in any public signature (D28).
+cpal = "0.18.2"
+# Lock-free single-producer rings, game <-> audio thread (D125).
+rtrb = "0.4.1"
+
+[dev-dependencies]
+kiln-alloc = { workspace = true, features = ["mimalloc"] }
+
+[lib]
+bench = false
+
+# `cargo bench -p kiln-audio`: the mixer per voice kind, 16/64/256
+# voices, QOA decoding, a whole callback (Phase 14's "Measure it").
+[[bench]]
+name = "audio"
+harness = false
+
+# Counts every allocation the mixer makes while driven through every
+# command kind: 0 (D129). Its own program: libtest's threads allocate.
+[[test]]
+name = "zero_alloc"
+harness = false
+
+# The real device, silent (master volume 0): KILN_AUDIO_DEVICE=1.
+[[test]]
+name = "device"
+harness = false
+
+[lints]
+workspace = true

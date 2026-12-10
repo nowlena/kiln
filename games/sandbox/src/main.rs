@@ -36,7 +36,9 @@
 //! - `KILN_ASSETS=<folder or pack>`: show the demo models baked from
 //!   `games/sandbox/assets/` (`kiln-bake games/sandbox/assets <folder>`;
 //!   on Windows give a Windows path). With `kiln-bake --watch`, saving a
-//!   source file changes the running sandbox (D105);
+//!   source file changes the running sandbox (D105), and gives it its
+//!   music (M);
+//! - `KILN_AUDIO=0`: open no sound device (everything runs silently);
 //! - `WGPU_BACKEND=vulkan` (or `dx12`, `gl`): pick the graphics API.
 //!
 //! With `--features backtraces`, it also prints which call stacks allocated

@@ -39,6 +39,7 @@ kiln-replay = { path = "crates/replay" }
 kiln-jobs = { path = "crates/jobs" }
 kiln-world = { path = "crates/world" }
 kiln-physics = { path = "crates/physics" }
+kiln-audio = { path = "crates/audio" }
 kiln-runtime = { path = "crates/runtime" }
 kiln = { path = "crates/kiln" }
 

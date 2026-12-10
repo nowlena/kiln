@@ -447,3 +447,65 @@ fn a_scene_loads_with_its_models() {
     assert!(a.unload(level));
     assert!(a.scene(h).is_none());
 }
+
+#[test]
+fn sounds_load_play_silently_until_then_and_reload() {
+    let dir = folder("sound");
+    let click = Name::new("sounds/click.wav");
+    let music = Name::new("sounds/music.ogg");
+    let missing = Name::new("sounds/missing.wav");
+    let pcm: Vec<i16> = (0..960).map(|i| i as i16).collect();
+    put(
+        &dir,
+        click,
+        &kiln_format::sound::write_pcm(click, 1, 0, 1, &pcm),
+    );
+    let long: Vec<i16> = (0..20_000).map(|i| (i % 300) as i16 * 50).collect();
+    let enc = kiln_format::qoa::encode(&long, 2);
+    put(
+        &dir,
+        music,
+        &kiln_format::sound::write_qoa(music, 1, 0, 2, 10_000, &enc),
+    );
+    let mut a = Assets::open(&dir).unwrap();
+    let c = a.load_sound(click);
+    assert_eq!(a.load_sound(click), c, "asked twice: one handle");
+    let m = a.load_sound(music);
+    let x = a.load_sound(missing);
+    assert!(!a.sounds().is_ready(c), "nothing has arrived yet");
+    a.wait();
+    assert!(a.sounds().is_ready(c) && a.sounds().is_ready(m));
+    assert!(!a.sounds().is_ready(x));
+    assert_eq!(a.errors().len(), 1);
+    assert!((a.sounds().seconds(c) - 0.02).abs() < 1e-6);
+    assert!((a.sounds().seconds(m) - 10_000.0 / 48_000.0).abs() < 1e-6);
+
+    // What the audio thread hears: the samples, through a mixer.
+    let (mut audio, mut mixer) = kiln_audio::Audio::headless(&kiln_audio::AudioConfig::default());
+    audio.sync(a.sounds_mut());
+    audio.play(c, kiln_audio::Play::default().pan(-1.0));
+    audio.flush();
+    let mut out = vec![0.0f32; 960 * 2];
+    mixer.mix(&mut out, None);
+    assert_eq!(out[500 * 2], 500.0 / 32768.0);
+
+    // A rewrite arrives behind the handle; unloading removes it.
+    let mut journal_bytes = journal::header(1).to_vec();
+    put(
+        &dir,
+        click,
+        &kiln_format::sound::write_pcm(click, 1, 0, 1, &pcm[..480]),
+    );
+    journal_bytes.extend_from_slice(&journal::entry(1, click));
+    std::fs::write(dir.join(journal::JOURNAL_FILE), &journal_bytes).unwrap();
+    for _ in 0..200 {
+        a.poll();
+        if (a.sounds().seconds(c) - 0.01).abs() < 1e-6 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!((a.sounds().seconds(c) - 0.01).abs() < 1e-6, "reloaded");
+    assert!(a.unload(click));
+    assert!(!a.sounds().contains(c));
+}

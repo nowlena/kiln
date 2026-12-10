@@ -12,19 +12,20 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 0 | `kiln-core` | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes, materials and instances (D79); `Name`, an asset path hashed at compile time (D101) | nothing | `xxhash-rust` (D59) |
-| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data, scenes, collision levels (D100, D113, D117) | core, math | `bytemuck`, `xxhash-rust` |
+| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data, scenes, collision levels, sounds and the QOA codec (D100, D113, D117, D126) | core, math | `bytemuck`, `xxhash-rust` |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, the HDR scene targets and tonemap, meshes and GPU-resident instances culled by a compute pass (D74–D88), materials and the bindless texture array (D103, D107), `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). | math, core, format, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` | The job pool: worker threads (cores − 1) and the caller; ranges cut into chunks claimed with one atomic add, tree wake, results by chunk number, a scratch arena per thread; `unsafe` fenced in `pool.rs` (D66–D72) | trace, alloc, math | none |
-| tool | `tools/kiln-bake` | Offline, Linux (WSL): glTF scenes and images into the baked format, collision levels from glTF `collision` nodes (D117), `--watch`, `--pack`. Never linked into a game (D32, D104) | core, math, format, physics (without `debug-draw`) | `gltf`, `zune-jpeg`, `png`, `ctt` (bc7e, Intel's BC5/BC4), `meshopt`, `notify` |
+| tool | `tools/kiln-bake` | Offline, Linux (WSL): glTF scenes and images into the baked format, collision levels from glTF `collision` nodes (D117), sounds (WAV, FLAC, Vorbis, MP3 → 48 kHz PCM or QOA, D126, D130), `--watch`, `--pack`. Never linked into a game (D32, D104) | core, math, format, physics (without `debug-draw`) | `gltf`, `zune-jpeg`, `png`, `ctt` (bc7e, Intel's BC5/BC4), `meshopt`, `notify`, `symphonia` |
+| 2 | `kiln-audio` | Sound (D124–D130): the device on its own thread (cpal, 48 kHz, silent and retrying without one), the mixer in its callback (copy at speed 1, cubic Hermite when pitched, QOA decoded as it plays, gain ramps, fades, buses, a limiter, virtual voices), commands through lock-free rings, sounds started at their tick's time plus an adaptive delay, a listener and placed voices | core, math, format, trace, alloc | `cpal` (WASAPI, ALSA), `rtrb` |
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
 | 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
 | 3 | `kiln-world` | A game's things: `Store<T>` per kind (D109), effect lists (D110), `Hierarchy` (D111), `Spawners` for baked scenes and save games with numbered fields (D113, D114) | core, math, format, replay | `bytemuck`, `xxhash-rust` |
 | 3 | `kiln-physics` | Collision and movement with no physics world (D116): `Grid` (moving things over the ground, rebuilt each tick: pairs, queries, crowd `separate`), `Level` (a BVH over static triangles: rays, sweeps, contacts), shapes and exact sweeps, the character `Mover` (D116–D122); `draw` (debug shapes) under the `debug-draw` feature | math, jobs, format; debug (optional) | none |
-| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step, snapshots and seeking (D113, D114); the job pool and the frame arena, lent as `ctx.jobs` and `ctx.arena` (D44, D45, D51, D57, D62, D72) | everything above | none |
-| 4 | `kiln-assets` | The asset store: one loader thread reading baked files (loose or packed), handles at once with placeholders, installs at frame boundaries within an upload budget, groups, hot reload from the baker's journal, the problems list (D99–D107); collision levels checked and built on the loader thread (D122) | core, math, format, render, physics, trace, alloc | none |
+| 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step, snapshots and seeking (D113, D114); the job pool and the frame arena, lent as `ctx.jobs` and `ctx.arena` (D44, D45, D51, D57, D62, D72); sound, lent as `ctx.audio`, each tick's commands stamped with its time (D130) | everything above | none |
+| 4 | `kiln-assets` | The asset store: one loader thread reading baked files (loose or packed), handles at once with placeholders, installs at frame boundaries within an upload budget, groups, hot reload from the baker's journal, the problems list (D99–D107); collision levels checked and built on the loader thread (D122); sounds into its `Sounds` store (D130) | core, math, format, render, physics, audio, trace, alloc | none |
 | 5 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
@@ -50,7 +51,10 @@ discipline:
 - `kiln-input` does not know winit exists, so input can be recorded,
   replayed and tested with no window. `kiln-replay` doesn't know windows
   exist either: it records its own copy of the window state a tick sees.
-- Only `kiln-platform` touches OS or windowing crates.
+- Only `kiln-platform` touches OS or windowing crates, and only
+  `kiln-audio` the sound device (cpal). The device's callback runs
+  kiln's mixer on the OS's audio thread: it never locks, allocates or
+  frees (D125); the game talks to it only through rings.
 - The renderer is the GPU (docs/DECISIONS.md D21). Game, debug and runtime
   code submit drawing as **commands** (meshes, lines, rects, text) and never
   touch wgpu, so the renderer can change without touching them.
@@ -66,6 +70,9 @@ runtime    reset the frame arena; counters: its use, the pool's jobs, chunks and
                (D70, D71); check denormals still work, here and on the workers (D61, D69)
 runtime    take the debug keys out of the input (DebugKeys): F1/F2/F12 toggle, freeze,
                export (D52, D54); F5 save the recording, F6 replay, F9 pause (D57, D62)
+runtime    audio.begin_frame: the audio thread's reports (voices ended, each mix as a
+               zone on the "audio" track), its freed samples dropped, counters;
+               the game's Sounds store synced to the audio thread    (D129, D130)
 runtime    fold the frame's input into the ticks' input
 runtime    clock.advance(frame time) → 0 to 8 ticks (60 a second, exact)      (D45)
                (paused: 0, or 1 on F10; alpha holds still)                     (D62)
@@ -77,6 +84,9 @@ runtime    each tick:                              zone "update"
                    ctx.jobs.for_each(..) etc.        every core: chunks claimed by number;
                                                      a zone per job on each "job N" row (D66–D72)
                    ctx.arena                         scratch until the next frame (D70)
+                   ctx.audio.play(..)                stamped with the tick's own time: it
+                                                     starts at that time + the delay (D130)
+               audio.flush (the tick's commands to the audio thread's ring)
                game.hash_state(hasher)               zone "hash_state"        (D59)
                recording.push(input, window, hash); replaying: compare hashes
                clear pressed/released/motion
@@ -100,6 +110,7 @@ game           ctx.scene_pass("scene"): HDR + depth + MSAA 4x                  (
                    (batched: one instanced draw each; D21, D37; each Pass counts its draws)
                on drop: the debug shapes, depth-tested    zone "debug shapes"  (D53)
 game           ctx.pass("hud"): the tonemap first ("render::tonemap"), then 2D on the screen
+runtime    the listener follows the camera set_camera got; audio.flush        (D129)
 debug      overlay.draw: pass "debug overlay"      zone "debug overlay"
                (the tonemap, if no screen pass ran it); graph, panel, flame chart, gizmo
 render     submit uploads + passes at once         zone "render::submit"
@@ -136,6 +147,8 @@ engine design more than anything else, so it is decided up front:
 | Debug-draw queues | each thread (thread-local, reserved at startup; D53, D55) | free functions `kiln::debug::line(..)` from anywhere; workers hand theirs over with `flush_thread` (job workers when they go idle, D71); the overlay draws them |
 | Job pool | `runtime` (a `Jobs`: 7 workers on 8 cores, D67) | `&Jobs` in `UpdateCtx` and `RenderCtx`; each chunk gets `&mut [T]` of the caller's slice and a `Job` (its number, its thread's scratch arena) |
 | Frame arena | `runtime` (an `Arena`, 4 MB, reset each frame; D70) | `&Arena` in both contexts; allocations borrow it, so none outlives the frame |
+| Sound device and mixer | `kiln-audio`: the mixer moves into the device's callback (the OS's audio thread) and back when the device closes | nothing shared: commands through rings (D125) |
+| Sounds (samples) | the game's `Sounds` store (in `Assets`, or its own); each sound's samples are moved to the audio thread once, and come back through a ring to be freed on the main thread | `Handle<Sound>`; `ctx.audio.play(handle, ..)` returns a `Voice` |
 | Frame encoder, GPU timer, overlay | `runtime` | the encoder lent through `RenderCtx` during render (D51) |
 | The recording, a replay, the seed | `runtime` (a `Recording` of every tick since the last reset, D57) | `&mut StateHasher` during `hash_state`; the seed during `reset` |
 | The game's own state | the game (`impl Game`) | nothing |
