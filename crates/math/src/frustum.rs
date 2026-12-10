@@ -28,7 +28,8 @@ pub struct Frustum {
 
 impl Frustum {
     /// The frustum of a view-projection matrix (`proj * view`) built with
-    /// [`Mat4::perspective_infinite_reverse_rh`].
+    /// [`Mat4::perspective_infinite_reverse_rh`] or
+    /// [`Mat4::frustum_infinite_reverse_rh`] (off centre).
     ///
     /// How: a point is on screen when its clip-space position has
     /// `-w <= x <= w`, `-w <= y <= w` and `z <= w` (not nearer than the
@@ -131,6 +132,25 @@ mod tests {
         assert!(!f.contains_point(Vec3::new(0.0, 0.0, 3.0)), "behind");
         // No far plane.
         assert!(f.contains_point(Vec3::new(0.0, 0.0, -1.0e9)));
+    }
+
+    /// An off-centre frustum (D132's shift lens) culls by its own edges:
+    /// a 4 × 2 window 3 above the line of sight, 10 away.
+    #[test]
+    fn off_centre_planes() {
+        let n = 1.0;
+        let proj = Mat4::frustum_infinite_reverse_rh(-0.2, 0.2, 0.2, 0.4, n);
+        let f = Frustum::from_view_proj(&proj);
+        assert!(f.contains_point(Vec3::new(0.0, 3.0, -10.0)));
+        assert!(f.contains_point(Vec3::new(1.9, 3.9, -10.0)));
+        assert!(
+            !f.contains_point(Vec3::new(0.0, 0.0, -10.0)),
+            "the line of sight is below it"
+        );
+        assert!(!f.contains_point(Vec3::new(0.0, 4.1, -10.0)), "top");
+        assert!(!f.contains_point(Vec3::new(0.0, 1.9, -10.0)), "bottom");
+        assert!(!f.contains_point(Vec3::new(2.1, 3.0, -10.0)), "right");
+        assert!(!f.contains_point(Vec3::new(0.0, 0.3, -0.5)), "near");
     }
 
     #[test]

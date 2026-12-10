@@ -1,0 +1,115 @@
+# Strike Flight's bullet patterns (D134). Speeds in m/s, angles in
+# degrees, times in ticks (60 a second). See src/pattern.rs for the ops.
+# Edited while the game runs with `kiln-bake --watch`, the run restarts
+# with the new patterns.
+
+# Darts: one aimed shot now and then.
+pattern aim1
+  wait 20
+  fire 1 0 6.5 aim
+  wait 90
+  restart
+
+# Gunships: aimed fans, then a short burst.
+pattern fan3
+  wait 10
+  fire 3 26 6.5 aim
+  wait 45
+  fire 3 26 6.5 aim
+  wait 45
+  repeat 4
+    fire 1 0 9 aim
+    wait 6
+  end
+  wait 60
+  restart
+
+pattern ring12
+  wait 20
+  fire 12 360 4.5
+  wait 70
+  turn 15
+  restart
+
+# Turrets: a pair of aimed shots.
+pattern turret
+  wait 30
+  fire 1 0 6 aim
+  wait 14
+  fire 1 0 6 aim
+  wait 110
+  restart
+
+pattern turret3
+  wait 40
+  fire 3 30 5.5 aim
+  wait 120
+  restart
+
+# The bomber (mid-boss): fans and rings, then a spiral below half hp.
+pattern bomber1
+  repeat 3
+    fire 5 60 6 aim
+    wait 24
+  end
+  wait 30
+  fire 18 360 4.5
+  wait 30
+  turn 10
+  fire 18 360 4.5
+  wait 70
+  restart
+
+pattern bomber2
+  repeat 80
+    fire 3 360 4.5
+    turn 7
+    wait 3
+  end
+  wait 20
+  repeat 4
+    fire 7 70 7 aim
+    wait 14
+  end
+  wait 40
+  restart
+
+# The boss: three stages.
+pattern boss1
+  repeat 4
+    fire 7 80 6 aim
+    wait 20
+  end
+  wait 20
+  repeat 3
+    fire 24 360 4.2
+    turn 7.5
+    wait 18
+  end
+  wait 50
+  restart
+
+pattern boss2
+  repeat 100
+    fire 4 360 4.8
+    turn 9
+    wait 3
+  end
+  repeat 5
+    fire 5 40 8 aim
+    wait 10
+  end
+  wait 40
+  restart
+
+pattern boss3
+  repeat 120
+    fire 5 360 5
+    turn -6.5
+    wait 3
+  end
+  fire 32 360 3.8
+  wait 20
+  fire 32 360 3.8
+  wait 40
+  restart

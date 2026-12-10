@@ -76,6 +76,10 @@ cargo bench -p kiln-jobs                        # per-job cost, scaling 1-8 thre
 cargo bench -p kiln-audio                       # the mixer per voice kind, QOA decoding, the 44.1 kHz converter
 KILN_AUDIO_DEVICE=1 cargo wtest -p kiln-audio --test device   # the real sound device, silent (D130)
 cargo test -p sandbox --test sounds -- --ignored write_the_music   # after changing the music generator
+cargo win -p strike-flight --release            # Strike Flight, the first game (Phase 15)
+cargo bench -p strike-flight                    # a tick, the view, snapshot, hash (run under x86-64-v3 too)
+cargo test -p strike-flight --release --test zero_alloc   # every screen, 0 allocations (~50 s on llvmpipe)
+cargo wtest -p strike-flight --test replay -- --ignored record_the_run --nocapture   # after changing its simulation
 cargo bench -p kiln-bake                        # encode per texture kind, whole bakes (KILN_BENCH_SOURCES=<dir> adds one)
 cargo bench --target x86_64-pc-windows-gnullvm -p kiln-assets   # loading under budgets, paced at 144 Hz
                                                 # (KILN_BENCH_ASSETS=<Windows path of a baked folder>)
@@ -140,7 +144,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D138)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D139)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -168,7 +172,8 @@ D114–D115), **Phase 13 `kiln-physics`: the grid, baked levels, the
 character mover, crowds that part** (research D116–D121, build
 D122–D123), **Phase 14 `kiln-audio`: the device, the mixer, sounds on
 their tick's time, positional sound, baked sounds** (research
-D124–D129, build D130).
+D124–D129, build D130), **Phase 15 Strike Flight: the first game, runs
+the game asks for, the shift lens** (research D131–D138, build D139).
 ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
@@ -874,10 +879,42 @@ were in the session scratchpad):
   resume", "play the last run" requests.
 - D138: keyboard only; the budgets and how the build checks them.
 
-**Next: Phase 15's build.** The game is called **Strike Flight**
-(`games/strike-flight`, the user's choice, 2026-12-10). Effects only
-this phase, no music. CI passed for the Phase 14 build push (10810ec;
-confirmed 2026-12-10).
+**Phase 15, as built** (D139; details in DECISIONS):
+- **Strike Flight** (`games/strike-flight`): `sim` (everything that
+  decides a run, one `Clone` struct, hashed every tick), `level` +
+  `pattern` (`assets/data/level.txt`, `patterns.txt`: built in with
+  `include_str!`, reloadable via `KILN_ASSETS`; a reload restarts the
+  run), `view` (instances, camera, ground chunks, shadows), `models`,
+  `synth` (sfxr port, MIT) + `sounds`, the screens and HUD in `lib.rs`.
+- **Things that fly live in fixed `Slots`**, not `Store`s: a slot is
+  also the thing's instance in every run of its kind, so the GPU's
+  tick blend never slides one bullet into another's place; new slots
+  are snapped (`born + 1 >= tick`).
+- **Ground things are seen through the camera's perspective**:
+  `ground_to_play` / `play_to_ground` (×0.873 toward the line of
+  sight), so turrets are hit where they're seen.
+- **The game asks the runtime for runs** (D137): `ctx.start_run()`,
+  `set_paused`, `play_run_from(tick)`, `skip_replay()`, `ctx.replay`.
+  The menus pause the ticks; a game pause shows no "PAUSED" banner.
+  **Headless runs (no GPU) never call `render`**: tests start with the
+  run `Runner::new` began, and screens only change with a GPU.
+- **Any change to the simulation or the level files breaks
+  `tests/data/run.replay`**: re-record it on Windows (command above;
+  the test file's docs say where to copy it from).
+- `Mat4::frustum_infinite_reverse_rh` (off-centre projection);
+  `Instances::reserve_snaps` (the game reserves 16,384).
+- High scores: `%LOCALAPPDATA%\kiln\strike-flight\scores.save`
+  (`KILN_SCORES` moves it; forwarded by `scripts/win-runner.sh`).
+- Measured: a tick ~1 µs, writing instances ~8 µs; the window
+  uncapped at ~4,000 fps, CPU p99 0.40 ms (budget 4 ms).
+- To see the game without a window: a scratch program running it
+  through `Runner` + `Frame::headless` into an `Offscreen`, then
+  `read_pixels` → PNG (the session's `strike-shots`; not kept).
+
+**Next:** the user plays Strike Flight on Windows (the hand check),
+then the next phase: ROADMAP puts Phase 13b (`kiln-nav`) before the
+maze tower defense; ask the user. CI passed for the Phase 14 build
+push (10810ec; confirmed 2026-12-10).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

@@ -6,5 +6,6 @@
 # bytes (D100).
 * text=auto eol=lf
 games/sandbox/assets/** -text
+games/strike-flight/assets/** -text
 *.replay binary
 *.wav binary

@@ -184,6 +184,47 @@ impl Mat4 {
         )
     }
 
+    /// [`Self::perspective_infinite_reverse_rh`] with the picture off
+    /// centre: the view through the rectangle `left..right` ×
+    /// `bottom..top` on the near plane (view space, at distance `near`
+    /// in front of the camera), which needn't be centred on the line of
+    /// sight. Reversed depth, infinite far plane, as kiln always draws.
+    ///
+    /// The use is a **shift lens** (D132): a camera that looks straight
+    /// down from behind a play area, framing exactly its rectangle (no
+    /// trapezoid) while still showing the sides of what stands in it. To
+    /// frame a rectangle `w` × `h` whose centre sits `(cx, cy)` from the
+    /// line of sight at distance `d`, scale everything by `near / d`:
+    /// `left = near * (cx - w / 2) / d`, and so on.
+    ///
+    /// ```
+    /// use kiln_math::{Mat4, Vec3};
+    /// // A 4 × 2 window whose centre is 3 above the line of sight, 10 away.
+    /// let n = 0.1;
+    /// let proj = Mat4::frustum_infinite_reverse_rh(-2.0 * n / 10.0, 2.0 * n / 10.0,
+    ///     (3.0 - 1.0) * n / 10.0, (3.0 + 1.0) * n / 10.0, n);
+    /// // Its top-right corner lands on the screen's top-right corner.
+    /// let p = proj.project_point3(Vec3::new(2.0, 4.0, -10.0));
+    /// assert!((p.x - 1.0).abs() < 1e-5 && (p.y - 1.0).abs() < 1e-5);
+    /// ```
+    #[must_use]
+    pub fn frustum_infinite_reverse_rh(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+    ) -> Mat4 {
+        debug_assert!(near > 0.0 && right > left && top > bottom);
+        let (w, h) = (right - left, top - bottom);
+        Mat4::from_cols(
+            Vec4::new(2.0 * near / w, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 * near / h, 0.0, 0.0),
+            Vec4::new((right + left) / w, (top + bottom) / h, 0.0, -1.0),
+            Vec4::new(0.0, 0.0, near, 0.0),
+        )
+    }
+
     /// Transforms a 4D vector.
     #[inline]
     #[must_use]
@@ -383,6 +424,41 @@ mod tests {
         let y = 10.0 * tan(fov / 2.0);
         let p = proj.project_point3(Vec3::new(0.0, y, -10.0));
         assert!((p.y - 1.0).abs() < EPS, "{p:?}");
+    }
+
+    /// A centred frustum is the symmetric projection; an off-centre one
+    /// maps its rectangle's corners to the screen's, keeps depth, and
+    /// inverts.
+    #[test]
+    fn off_centre_frustum() {
+        let (fov, aspect, n) = (1.1f32, 16.0 / 9.0, 0.1);
+        let t = n * tan(fov / 2.0);
+        let sym = Mat4::frustum_infinite_reverse_rh(-t * aspect, t * aspect, -t, t, n);
+        assert!(sym.abs_diff_eq(&Mat4::perspective_infinite_reverse_rh(fov, aspect, n), 1e-6));
+        // A 36 × 20.25 rectangle 27.4 below, its centre 12.2 up the screen
+        // from the line of sight (D132's shift lens).
+        let (w, h, d, cy) = (36.0f32, 20.25f32, 27.4f32, 12.2f32);
+        let s = n / d;
+        let p = Mat4::frustum_infinite_reverse_rh(
+            -w / 2.0 * s,
+            w / 2.0 * s,
+            (cy - h / 2.0) * s,
+            (cy + h / 2.0) * s,
+            n,
+        );
+        for (x, y, want) in [
+            (w / 2.0, cy + h / 2.0, (1.0, 1.0)),
+            (-w / 2.0, cy - h / 2.0, (-1.0, -1.0)),
+            (0.0, cy, (0.0, 0.0)),
+        ] {
+            let q = p.project_point3(Vec3::new(x, y, -d));
+            assert!(
+                (q.x - want.0).abs() < 1e-5 && (q.y - want.1).abs() < 1e-5,
+                "{q:?}"
+            );
+            assert!((q.z - n / d).abs() < 1e-7, "depth is near / distance");
+        }
+        assert!((p.inverse() * p).abs_diff_eq(&Mat4::IDENTITY, EPS));
     }
 
     #[test]

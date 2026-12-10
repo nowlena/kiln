@@ -8162,3 +8162,142 @@ offers only `quit` and `capture_mouse`.
   recorded run in `tests/data`, the sandbox's cross-OS test pattern);
   edit-to-run under 2 s (0.45 s measured for a game edit, D130; data
   reloads ~250 ms).
+
+---
+
+## D139. Phase 15 as built: Strike Flight, runs the game asks for, the shift lens
+
+*2026-12-10, Phase 15 build.*
+
+**What was built** (D131–D138 as decided, with the changes below):
+- **`games/strike-flight`**, depending only on `kiln`:
+  - `sim`: the whole simulation in one `Clone` struct (`Sim`). The
+    player; enemies on five paths (`dive`, `sweep`, `hover`, `boss`,
+    `ground`); enemy bullets; the player's shots (four gun levels:
+    two, four, six, eight streams); pickups; explosion shards; bombs;
+    score (10 a hit, per kind a kill, a bonus for lives and bombs left
+    at the clear); three lives and extends at 30,000 / 80,000 /
+    150,000; game over and the clear. `step(&Script, Controls)`, then
+    `events` (fire, hit, destroyed, died, powerup, bomb, boss down,
+    extend) for sound. `hash_into` writes every value that decides the
+    run; a snapshot is `s.save(&sim)`.
+  - `level` and `pattern`: the two data files (`assets/data/level.txt`,
+    `patterns.txt`, built in with `include_str!` and reloadable from
+    baked assets) and their parsers, which name the line and the
+    problem. The level holds 161 spawns (groups expanded at load); the
+    patterns file 11 patterns.
+  - `view`: the simulation into instances, the camera, the ground (six
+    16 m chunks built from the seed as the camera reaches them: fields,
+    building clusters, the river), shadows.
+  - `models` (the shapes, D131), `synth` (the sfxr port, D136) and
+    `sounds` (the five effects the user picked, played from `events`;
+    the menus blip on the UI bus).
+  - The screens (title, playing, paused, game over / mission complete,
+    watching) and the HUD in `render`; high scores (the best five) in a
+    save file (`kiln_world::save`) under `%LOCALAPPDATA%` (or
+    `~/.local/share`), `KILN_SCORES` to move it.
+- **`kiln-runtime`**: `RenderCtx::{start_run, start_run_with_seed,
+  set_paused, play_run_from, skip_replay}`, the same on `UpdateCtx`
+  except `skip_replay` (a replay's own ticks asking to skip it would
+  end it from inside), and `RenderCtx::replay` (`(tick, of)` while a
+  replay plays). The requests apply after the frame, in that order.
+  `Runner::start_run(seed)` ends any replay, restarts the recording at
+  tick 0 and resets the game; `Runner::skip_replay` seeks to the
+  replay's end. A pause the game asked for shows no "PAUSED" status
+  line (F9's still does).
+- **`kiln-math`**: `Mat4::frustum_infinite_reverse_rh(left, right,
+  bottom, top, near)`, the off-centre projection (glam's `frustum_rh`
+  naming), with tests that it equals `perspective_infinite_reverse_rh`
+  when centred, maps the shift lens's corners to the screen's, and that
+  `Frustum::from_view_proj` culls by its edges.
+- **`kiln-render`**: `Instances::reserve_snaps(n)`.
+- `THIRD-PARTY.md`: sfxr's MIT notice.
+
+**Changed from the research:**
+1. **Fixed slots instead of `Store`s** (D109) for everything that
+   flies. A `Store` swap-removes, so a removed bullet's slot would hold
+   another bullet next tick, and the GPU's blend between ticks (D112)
+   would draw one sliding into the other's place. `Slots<T>` keeps a
+   thing in its slot for life (a free list, most recently freed first:
+   deterministic), the slot number is its instance in every run of its
+   kind, and a slot that holds something new is snapped. Spawning and
+   dying never allocate. Iterating 1,024 bullet slots, most of them
+   empty, costs less than the hit tests did in D135.
+2. **Ground things are placed through the camera's perspective.** D133
+   put a turret's play-area position at world z + scroll, but the
+   ground is 4 m below the flight plane: at the play area's edge that
+   is 2.3 m from where the turret is seen. `ground_to_play` projects the
+   ground point along the camera's ray onto the flight plane (×0.873,
+   about the camera's line of sight), so shots hit what the player
+   sees.
+3. **The menus pause the ticks** rather than letting them run idle
+   (D137). The title, game-over and pause screens ask for a pause; the
+   title's ground drifts on the frame's clock instead. A run's
+   recording then ends where the run did, so "watch" ends there too
+   and nothing records while a menu is up.
+4. **A data reload restarts the run** with the same seed, not the
+   section (D134): the level has no sections yet. The level and
+   patterns files go into `Config::build_id` as a hash, so a replay
+   recorded with other data warns.
+5. **`UpdateCtx` has the run requests too** (D137 wanted it for a game
+   over decided on a tick); Strike Flight decides its screens in
+   `render` from `sim.phase`, so it doesn't use them.
+6. **Extra lives and "watch the whole run"** came from the roadmap's
+   description, not the research.
+
+**Measured** (`cargo bench -p strike-flight`; each tick's time is the best of 5
+identical runs, since the run is deterministic; idle machine; the bot
+flies the whole level kept safe, then the boss's third stage alone):
+
+| Case | `native`: mean, p99, worst | **`x86-64-v3`**: mean, p99, worst |
+|---|---|---|
+| `Sim::step`, the level (12,000 ticks; 47 kills, up to 93 bullets) | 1.00, 1.38, 2.73 µs | **0.89, 1.28, 2.56 µs** |
+| `View::write` after it | 8.00, 8.45, 9.79 µs | **7.94, 8.47, 9.22 µs** |
+| `Sim::step`, boss stage 3 (up to 339 bullets) | 1.08, 1.41, 2.53 µs | **1.00, 1.29, 2.42 µs** |
+| `View::write` after it | 8.82, 9.39, 9.79 µs | **8.82, 9.46, 9.85 µs** |
+| `View::ground`, all 6 chunks built | 3.73 µs | 3.97 µs |
+| `View::ground`, steady | 0.02 µs | 0.02 µs |
+| Snapshot (`clone_from` into a kept copy) | 0.74 µs | 0.76 µs |
+| State hash | 0.38 µs | 0.38 µs |
+| Making the 5 sound effects (start-up) | 1.86 ms | 1.83 ms |
+
+- A tick is ~1 µs, as D134/D135 expected (patterns 0.9 µs, hits
+  1.9 µs, measured apart). Writing instances (~8 µs) is the biggest cost:
+  every part of every slot of every kind, and the flyers' shadows, each
+  tick (an empty slot stays hidden at scale 0).
+  No AVX-512 slowdown this time: native and v3 agree within noise.
+- Snapshots every 300 ticks cost nothing visible; hashing every tick
+  costs 0.4 µs.
+
+**The window** (`x86-64-v3` release build, `cargo win`; Windows on the RTX
+5070 Ti, Vulkan, uncapped, playing `tests/data/run.replay` and its
+title, 120,000 frames, the default window, MSAA 4×):
+
+| | p50 | p99 | worst |
+|---|---|---|---|
+| Frame | 0.213 ms | 0.408 ms | 0.683 ms |
+| CPU | 0.205 ms | **0.399 ms** (budget 4 ms, D138) | 0.672 ms |
+| GPU | 0.071 ms | 0.223 ms | 0.398 ms |
+
+4,039 frames a second; 1,782 ticks, 0 dropped; live heap 51 MB.
+**0 kiln allocations per frame** through every screen (`zero_alloc`:
+title, playing, pause, back, game over, watching the last 10 seconds,
+skipping, and the boss to mission complete; on llvmpipe and on the
+RTX). The replay recorded on Windows replays on Linux bit for bit, on
+1, 2, 4 and 8 workers.
+
+**Edit-to-run** (D28; touch a file and rebuild Strike Flight, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/strike-flight/src/sim.rs`) | 0.47 s | 0.45 s | 0.48 s | 0.48 s | 2 s |
+| Engine (`crates/runtime/src/lib.rs`) | 0.53 s | 0.53 s | 0.53 s | 0.53 s | 5 s |
+| Engine (`crates/math/src/mat4.rs`) | 0.84 s | 0.90 s | 0.90 s | 0.90 s | 5 s |
+
+Data edits (the level or patterns file, with `kiln-bake --watch` and
+`KILN_ASSETS`) take the journal's ~250 ms and restart the run.
+
+**Not done, on purpose:** gamepads (no gamepad at hand, D48), music
+(the user's choice), more than one level, a high-score name entry
+(scores are kept by value only), rebinding keys in the game
+(they are actions, so it is possible later).

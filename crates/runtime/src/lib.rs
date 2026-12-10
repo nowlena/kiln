@@ -451,6 +451,14 @@ impl Config {
 struct Requests {
     quit: bool,
     capture: Option<bool>,
+    /// Start a run: reset with this seed (`None`: a new one), D137.
+    run: Option<Option<u64>>,
+    /// Pause or resume the ticks.
+    pause: Option<bool>,
+    /// Play the run back from this tick.
+    replay_from: Option<u64>,
+    /// Finish the replay at once.
+    skip_replay: bool,
 }
 
 /// The camera the debug shapes are seen through: view, projection.
@@ -500,6 +508,27 @@ impl UpdateCtx<'_> {
     /// [`Frame::capture_mouse`].
     pub fn capture_mouse(&mut self, capture: bool) {
         self.requests.capture = Some(capture);
+    }
+
+    /// [`RenderCtx::start_run`], asked from a tick (ignored in a replay's
+    /// ticks, so a replay can't restart itself).
+    pub fn start_run(&mut self) {
+        self.requests.run = Some(None);
+    }
+
+    /// [`RenderCtx::start_run_with_seed`], asked from a tick.
+    pub fn start_run_with_seed(&mut self, seed: u64) {
+        self.requests.run = Some(Some(seed));
+    }
+
+    /// [`RenderCtx::set_paused`], asked from a tick.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.requests.pause = Some(paused);
+    }
+
+    /// [`RenderCtx::play_run_from`], asked from a tick.
+    pub fn play_run_from(&mut self, tick: u64) {
+        self.requests.replay_from = Some(tick);
     }
 }
 
@@ -552,6 +581,9 @@ pub struct RenderCtx<'a> {
     /// The frame's scratch memory, as in [`UpdateCtx::arena`]: the same
     /// arena, so what the frame's ticks put there is still there.
     pub arena: &'a Arena,
+    /// A replay in progress: (ticks played, ticks in the run). The ticks
+    /// this frame were the replay's.
+    pub replay: Option<(u64, u64)>,
     /// Sound, as in [`UpdateCtx::audio`], but what `render` plays starts
     /// at once: menus, the UI, anything not part of the simulation. The
     /// listener follows the camera given to
@@ -702,6 +734,46 @@ impl<'a> RenderCtx<'a> {
     pub fn capture_mouse(&mut self, capture: bool) {
         self.requests.capture = Some(capture);
     }
+
+    /// Starts a new run after this frame (D137): the game is reset
+    /// ([`Game::reset`]) and recording starts again from tick 0, so the
+    /// run is what a replay plays. The seed is [`Config::seed`] if one was
+    /// given (tests), else a new one each run. A replay in progress ends.
+    ///
+    /// A menu between runs belongs in `render`, which no replay records;
+    /// the ticks go on running meanwhile with the game idle.
+    pub fn start_run(&mut self) {
+        self.requests.run = Some(None);
+    }
+
+    /// [`start_run`](RenderCtx::start_run) with this seed.
+    pub fn start_run_with_seed(&mut self, seed: u64) {
+        self.requests.run = Some(Some(seed));
+    }
+
+    /// Pauses (`true`) or resumes the ticks after this frame, as F9 does:
+    /// frames go on drawing, `alpha` holds still, the sounds that follow
+    /// the ticks pause (D62, D129). For a pause menu.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.requests.pause = Some(paused);
+    }
+
+    /// Plays the run back from tick `tick` after this frame (0: from its
+    /// start), checking every tick against the recording (D57, D113): the
+    /// state goes back to the nearest snapshot at or before `tick`, the
+    /// ticks from there run at once in silence, and the replay goes on in
+    /// real time to the run's end, where the game is as it was. For "watch
+    /// how you died". [`replay`](RenderCtx::replay) says how far it is.
+    pub fn play_run_from(&mut self, tick: u64) {
+        self.requests.replay_from = Some(tick);
+    }
+
+    /// Runs the rest of a replay at once (in silence) after this frame,
+    /// ending where the run had got to. Stopping halfway isn't offered: the
+    /// run's later ticks exist only in the replay.
+    pub fn skip_replay(&mut self) {
+        self.requests.skip_replay = true;
+    }
 }
 
 /// The loop: owns the clock and the input state and calls the game. It is
@@ -733,6 +805,8 @@ pub struct Runner<'g> {
     last_draws: DrawCounts,
     /// The seed the game was last reset with.
     seed: u64,
+    /// [`Config::seed`]: every run's seed when given.
+    fixed_seed: Option<u64>,
     /// Ticks since the last reset: [`UpdateCtx::tick`].
     sim_tick: u64,
     hasher: StateHasher,
@@ -741,6 +815,9 @@ pub struct Runner<'g> {
     replay: Option<Replay>,
     last_replay: Option<ReplayReport>,
     paused: bool,
+    /// The pause is the game's own (its menu, D137), not F9's: no
+    /// "PAUSED" status line over the game's screen.
+    paused_by_game: bool,
     /// The build id replays are checked against.
     build_id: String,
     /// Some tick of this replay hashed some state: the replay was checked.
@@ -890,12 +967,14 @@ impl<'g> Runner<'g> {
             last_encoder: None,
             last_draws: DrawCounts::default(),
             seed,
+            fixed_seed: config.seed,
             sim_tick: 0,
             hasher: StateHasher::new(),
             recording: Recording::new(header),
             replay: None,
             last_replay: None,
             paused: false,
+            paused_by_game: false,
             build_id: config.build_id.clone(),
             hashed_any: false,
             denormals_warned: false,
@@ -1043,6 +1122,49 @@ impl<'g> Runner<'g> {
         }
         self.audio.set_muted(false);
         from
+    }
+
+    /// Starts a new run with `seed` (D137): a replay in progress ends, the
+    /// game is reset and recording starts again from tick 0.
+    pub fn start_run(&mut self, seed: u64) {
+        zone!("runtime::start_run");
+        self.end_replay();
+        let _dev = kiln_alloc::enter(kiln_alloc::Scope::Dev);
+        self.seed = seed;
+        self.recording.restart(seed);
+        self.actions = ActionState::default();
+        self.sim_tick = 0;
+        self.hashed_any = false;
+        self.drop_snapshots_after(0);
+        self.game.reset(seed);
+        self.audio.stop_ticks();
+    }
+
+    /// Carries out what the game asked for this frame, in order: a new
+    /// run, pause, a replay, skipping one (D137).
+    fn apply(&mut self, r: &Requests) {
+        if let Some(seed) = r.run {
+            let seed = seed.or(self.fixed_seed).unwrap_or_else(clock_seed);
+            self.start_run(seed);
+        }
+        if let Some(p) = r.pause {
+            self.set_paused(p);
+            self.paused_by_game = p;
+        }
+        if let Some(t) = r.replay_from {
+            self.seek(t);
+        }
+        if r.skip_replay {
+            self.skip_replay();
+        }
+    }
+
+    /// Runs the rest of the replay in progress at once, in silence, so the
+    /// game ends where the run had got to (D137). Nothing without one.
+    pub fn skip_replay(&mut self) {
+        if let Some((_, end)) = self.replay_progress() {
+            self.seek(end);
+        }
     }
 
     /// F7: back 5 seconds.
@@ -1298,7 +1420,7 @@ impl<'g> Runner<'g> {
                 let _ = write!(s, "  DIVERGED at tick {t}");
             }
         }
-        if self.paused {
+        if self.paused && !self.paused_by_game {
             if !s.is_empty() {
                 s.push_str("   ");
             }
@@ -1462,6 +1584,7 @@ impl FrameHandler for Runner<'_> {
         }
         if keys.pause {
             self.set_paused(!self.paused);
+            self.paused_by_game = false;
         }
         self.input.accumulate(&input);
         self.elapsed += frame.dt;
@@ -1553,6 +1676,10 @@ impl FrameHandler for Runner<'_> {
                 allocs: frame.allocs,
                 jobs: &self.jobs,
                 arena: &self.arena,
+                replay: self
+                    .replay
+                    .as_ref()
+                    .map(|r| (r.cursor.tick(), r.source.ticks())),
                 audio: &mut self.audio,
                 requests: &mut requests,
             };
@@ -1579,6 +1706,7 @@ impl FrameHandler for Runner<'_> {
             self.overlay.end_frame();
         }
         self.audio.flush();
+        self.apply(&requests);
         self.frames += 1;
         if requests.quit || self.max_frames.is_some_and(|m| self.frames >= m) {
             frame.quit();
@@ -2127,6 +2255,171 @@ mod tests {
             assert!(report.checked && report.finished, "{glitch:?}");
             assert_eq!(report.diverged, want, "{glitch:?}");
         }
+    }
+
+    /// A request the [`Arcade`] test game makes from `render`.
+    #[derive(Clone, Copy, Debug)]
+    enum Ask {
+        Run,
+        Pause(bool),
+        ReplayFrom(u64),
+    }
+
+    /// The walker plus a request made from `render` when the test sets one
+    /// (D137), and what `render` saw of replays.
+    struct Arcade {
+        walker: Walker,
+        ask: std::rc::Rc<std::cell::Cell<Option<Ask>>>,
+        replay_seen: Option<(u64, u64)>,
+        resets: u32,
+    }
+
+    impl Game for Arcade {
+        fn setup_gpu(&mut self, _gpu: &Gpu, _formats: Formats) {}
+        fn reset(&mut self, seed: u64) {
+            self.resets += 1;
+            self.walker.reset(seed);
+        }
+        fn update(&mut self, ctx: &mut UpdateCtx<'_>) {
+            self.walker.update(ctx);
+            // No GPU here, so `render` never runs: the requests come from
+            // a tick, the way a headless game's would.
+            match self.ask.take() {
+                Some(Ask::Run) => ctx.start_run(),
+                Some(Ask::Pause(p)) => ctx.set_paused(p),
+                Some(Ask::ReplayFrom(t)) => ctx.play_run_from(t),
+                None => {}
+            }
+        }
+        fn hash_state(&self, h: &mut StateHasher) {
+            self.walker.hash_state(h);
+        }
+        fn save_snapshot(&self, s: &mut Snapshot) -> bool {
+            self.walker.save_snapshot(s)
+        }
+        fn load_snapshot(&mut self, s: &Snapshot) {
+            self.walker.load_snapshot(s);
+        }
+        fn render(&mut self, ctx: &mut RenderCtx<'_>) {
+            self.replay_seen = ctx.replay;
+        }
+    }
+
+    /// Frames of `ms` each with no input.
+    fn idle(runner: &mut Runner<'_>, frames: u64, ms: u64) {
+        let input = InputState::default();
+        for i in 0..frames {
+            let dt = Duration::from_millis(ms);
+            let mut f = Frame::headless(&input, None, None, WindowState::new(64, 64), dt, i);
+            runner.frame(&mut f);
+        }
+    }
+
+    /// D137: a game starts a run (reset, recording from tick 0, the
+    /// configured seed), pauses it, plays it back from a tick (from a
+    /// snapshot, every tick checked, ending where the run was), and skips
+    /// a replay to its end.
+    #[test]
+    fn the_game_starts_pauses_and_replays_runs() {
+        let ask = std::rc::Rc::new(std::cell::Cell::new(None));
+        let mut walker = Walker::new();
+        walker.snapshots = true;
+        let mut game = Arcade {
+            walker,
+            ask: ask.clone(),
+            replay_seen: None,
+            resets: 0,
+        };
+        let mut c = config();
+        c.seed = Some(5);
+        c.snapshot_every = 60;
+        let mut runner = Runner::new(&c, &mut game);
+        // Ticks before the run don't count.
+        idle(&mut runner, 10, 20);
+        assert!(runner.sim_tick() > 0);
+        ask.set(Some(Ask::Run));
+        idle(&mut runner, 1, 17);
+        assert_eq!((runner.sim_tick(), runner.seed()), (0, 5));
+        assert_eq!(runner.recording().ticks(), 0);
+        random_frames(&mut runner, 600, 3);
+        let ticks = runner.sim_tick();
+        assert!(ticks > 600, "{ticks}");
+        assert_eq!(runner.recording().ticks(), ticks);
+        let run = runner.recording().clone();
+        let end_hash = run.hash(ticks - 1);
+
+        // Paused: frames go on, ticks don't.
+        // (The frame that asks runs its own tick first.)
+        ask.set(Some(Ask::Pause(true)));
+        idle(&mut runner, 1, 17);
+        let paused_at = runner.sim_tick();
+        idle(&mut runner, 30, 17);
+        assert!(runner.paused());
+        assert_eq!(runner.sim_tick(), paused_at);
+        assert_eq!(
+            runner.overlay().status(),
+            "",
+            "the game's own pause has no banner"
+        );
+        // Resuming comes from `render` (no ticks run to ask from).
+        runner.set_paused(false);
+        assert!(!runner.paused());
+
+        // The last 2 seconds again: from a snapshot (60-tick spacing), so
+        // at most 59 ticks run at once, then the rest in real time. (The
+        // asking frame runs its own ticks first: the run is a bit longer.)
+        let from = runner.sim_tick() - 120;
+        ask.set(Some(Ask::ReplayFrom(from)));
+        idle(&mut runner, 1, 17);
+        let ticks = runner.recording().ticks().max(runner.sim_tick());
+        assert_eq!(runner.sim_tick(), from, "the seek ran to the tick");
+        let (played, total) = runner.replay_progress().expect("replaying");
+        assert_eq!(played, from);
+        assert!(total > from + 120 && total <= from + 123, "{total}");
+        idle(&mut runner, 30, 17);
+        assert!(matches!(runner.replay_progress(), Some((p, t)) if p > from && t == total));
+        idle(&mut runner, 200, 17);
+        assert!(runner.replay_progress().is_none(), "it ended");
+        let r = runner.last_replay().expect("a report");
+        assert!(r.finished && r.checked && r.diverged.is_none(), "{r:?}");
+        assert!(runner.recording().ticks() >= total);
+        assert!(
+            runner
+                .recording()
+                .hashes()
+                .zip(run.hashes())
+                .all(|(a, b)| a == b),
+            "the replay repeated the run"
+        );
+        let _ = (ticks, end_hash);
+
+        // From the start, skipped at once to the end.
+        let ticks = runner.sim_tick();
+        ask.set(Some(Ask::ReplayFrom(0)));
+        idle(&mut runner, 1, 17);
+        assert_eq!(runner.replay_progress().map(|p| p.0), Some(0));
+        // A replay's ticks can't ask (they'd restart it): `render` does.
+        runner.skip_replay();
+        assert!(runner.replay_progress().is_none());
+        assert!(
+            runner
+                .last_replay()
+                .is_some_and(|r| r.finished && r.diverged.is_none())
+        );
+        assert!(runner.sim_tick() >= ticks);
+        assert!(
+            runner
+                .recording()
+                .hashes()
+                .zip(run.hashes())
+                .all(|(a, b)| a == b),
+            "the run is still the run"
+        );
+        drop(runner);
+        assert!(game.walker.loads >= 1, "the replay started from a snapshot");
+        // Runner::new, the run, the replay from 0, and the skip: replaying
+        // from 0 dropped the later snapshots, so the skip starts at 0 too.
+        assert_eq!(game.resets, 4);
     }
 
     /// A game that hashes nothing can be replayed but not checked.

@@ -119,8 +119,8 @@ edit-to-run time checked against its budget (D28).
 | 12 | `kiln-world` | Entities, scenes, save and load; rewinding replays. **Done** |
 | 13 | `kiln-physics` | Collision, ray casts, a character controller, crowds that part. **Done** |
 | 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move (after Phase 15: the shoot-'em-up doesn't need it, the tower defense does) |
-| 14 | `kiln-audio` | Mixed, positional sound |
-| 15 | First game | A small complete game: a vertical shoot-'em-up |
+| 14 | `kiln-audio` | Mixed, positional sound. **Done** |
+| 15 | First game | Strike Flight, a small complete vertical shoot-'em-up. **Done** |
 | 16 | Lighting, materials, effects | PBR, shadows, post-processing, particles, decals |
 | 17 | `kiln-anim` | Skeletal animation |
 | 18 | UI and fonts | Menus, HUDs, sharp text |
@@ -1056,64 +1056,88 @@ with the ticks. Research and evidence: `docs/DECISIONS.md`, D124–D129
 
 ---
 
-## Phase 15: the first real game
+## Phase 15: the first real game: Strike Flight (done)
 
-`games/<name>`, depending only on `kiln`. Small but complete: a menu, a
-level, win and lose, sound, a gamepad. **The user's choice (2026-12-09):
-a vertical shoot-'em-up** (see "The games it is heading for"): a ship,
-weapon pickups, scrolling levels, waves of enemies and their bullets.
-It stresses the engine where it matters first (thousands of objects at
-a steady frame rate, input latency) and is quick to iterate on, which
-suits exploring game design. Its specifics get explored before the phase
-starts. The maze tower defense comes after it (with Phase 13b), then the
-action RPG.
+`games/strike-flight`, depending only on `kiln`: a vertical
+shoot-'em-up, small but complete. Research and evidence:
+`docs/DECISIONS.md`, D131–D138 (research) and D139 (the build and its
+measurements). Run it on Windows with `cargo win -p strike-flight
+--release`.
 
-**Budgets to hold:**
-- 0 kiln allocations per frame after loading
-- CPU frame time under 4 ms (p99) on an `x86-64-v3` build
-- Deterministic replays pass on Linux and Windows
-- Edit-to-run under 2 s for a game-code change (D28)
+**The game, as the user shaped it (2026-12-10):** one level of about
+three minutes up a hazy river valley, then a boss. Arrows/WASD move,
+Z/Space fire (hold), X bombs (clears enemy bullets), Shift flies
+slowly, Esc pauses, Enter starts. Green-and-blue gems step the gun up
+(four levels) and a death drops a step. Dart swarms, gunships, ground
+turrets, a bomber mid-boss, a boss with three stages. Three lives,
+extra lives at 30,000 / 80,000 / 150,000, the best five scores saved.
+Title, pause, game-over and mission-complete screens; "watch the last
+10 seconds" or the whole run. Keyboard only; classic bullet density;
+the play area fills a 16:9 window. Sound effects, no music.
 
-Engine code you find yourself writing inside the game is a sign of what
-belongs in the engine. Move it down a layer when it has been needed twice.
+**Engine ideas:**
+- **A run is a recording.** The game asks the runtime to start a run
+  (reset with a seed, record from tick 0), to pause or resume the ticks
+  (its menus), and to play the run back from a tick (D137). The menus
+  live in `render`, on the frame's keys, so they never touch the
+  simulation and can't break a replay.
+- **A shift-lens camera** (D132): straight down from behind the play
+  area, its picture shifted (an off-centre projection) so the play
+  area's rectangle fills the screen exactly while the planes still show
+  their sides. The play area is fixed at 36 × 20.25 m: other window
+  shapes see more ground, never more play.
+- **Flyers in play-area coordinates, ground in the world** (D133): the
+  camera moves over the ground; scroll distance is tick × speed. Ground
+  things are placed through the camera's perspective, so a turret is
+  hit where it is seen.
+- **Waves and bullet patterns are data** (D134): a level file of spawn
+  records keyed by scroll distance, and bullet patterns as small op
+  lists (`wait`, `fire n spread speed aim`, `turn`, `repeat`/`end`) run
+  by an interpreter whose state per emitter is 12 copyable bytes, so
+  snapshots and replays need nothing new.
+- **Fixed slots** (D139): every kind of thing has a fixed number of
+  slots, and a slot is also its instance in the GPU's store, so spawning
+  and dying never allocate, and the GPU's blend between ticks (D112)
+  never slides one bullet into another's place.
 
-**Strike Flight** (`games/strike-flight`), **as the user shaped it
-(2026-12-10):** effects but no music this phase; one level of 3–4
-minutes over hazy countryside, then a boss. Arrows/WASD to move, Z/Space
-to shoot, X for a bomb that clears enemy bullets. Green-and-blue
-pickups step the gun up, and a death drops a step. Dart swarms,
-gunships, ground turrets, a bomber mid-boss, a boss with phases. Three
-lives, extra lives from score, saved high scores. Title, pause,
-game-over and level-complete screens, and a replay of every run.
-Keyboard only (no gamepad at hand). Classic bullet density, not bullet
-hell. The play area fills the 16:9 window.
+**Built:**
+- **The game** (`games/strike-flight`): `sim` (the simulation: the
+  player, enemies on five paths, bullets, shots, pickups, explosion
+  shards, bombs, score, lives, extends, game over and the clear;
+  hashed every tick, snapshotted as one clone), `level` and `pattern`
+  (the data files and their parsers, which name the line of any
+  mistake), `view` (instances, shadows, the camera, the ground built in
+  chunks from the seed), `models` (every shape in code, D131), `synth`
+  (an sfxr port, MIT) and `sounds` (five effects tuned by ear), the
+  screens and HUD, high scores in a save file
+  (`%LOCALAPPDATA%\kiln\strike-flight\scores.save`).
+- **Hot data:** with `KILN_ASSETS` pointing at `kiln-bake
+  games/strike-flight/assets <folder>` (and `--watch`), saving the level
+  or patterns file restarts the run with it; a bad file leaves the old
+  one running and says which line is wrong.
+- **The engine:** `RenderCtx`/`UpdateCtx` `start_run`,
+  `start_run_with_seed`, `set_paused`, `play_run_from`, `skip_replay`,
+  and `ctx.replay` (how far a replay is); `Runner::start_run`,
+  `Runner::skip_replay`; a pause the game asks for shows no "PAUSED"
+  banner. `Mat4::frustum_infinite_reverse_rh` (the off-centre
+  projection). `Instances::reserve_snaps`.
+- **Tests:** the simulation (determinism, a clone continuing exactly,
+  reset, hits by core and hitbox, the gun's levels, extends, random
+  controls keeping every rule), the interpreter (loops, rings, fans,
+  turns, the op cap, random op lists), the parsers' errors, the models,
+  the synth, the camera framing the play area, the high scores; the
+  runtime's new requests; a run recorded on Windows replaying
+  bit-identically on Linux and Windows on 1–8 threads; `zero_alloc`
+  through every screen.
 
-**Research decided** (D131–D138):
-- **Look** (D131): low-poly faceted shapes built in the game's code,
-  one colour per part. Red-and-charcoal enemies with yellow eyes,
-  yellow enemy bullets (deep core, pale ring), violet rounded shots,
-  green-gem pickups ringed in blue. Pale hazy ground (48% haze),
-  shadows under flyers.
-- **Camera** (D132): a shift lens (off-centre perspective, straight
-  down) framing a fixed 36 × 20.25 m play area; kiln-math gains the
-  off-centre projection.
-- **Scrolling** (D133): flyers in play-area coordinates, the camera
-  moving over world-space ground; scroll = tick × speed.
-- **Waves and patterns** (D134): the level is a data file of spawn
-  records keyed by scroll distance; patterns are op lists run by a
-  `Copy`-state interpreter, as fast as hand-written code (0.9 µs a tick
-  for 40 emitters). Hot reload restarts the section. No script
-  language (rhai: 41–46× slower and not deterministic).
-- **Hits** (D135): brute force at these counts (1.9 µs a tick); a
-  0.15 m hitbox shown as a dot; bullets hit with their core.
-- **Sound** (D136): effects generated at start-up by an sfxr port
-  (MIT), about 1 ms of CPU per second of sound.
-- **Runs** (D137): menus live in `render`, outside the simulation; the
-  game asks the runtime to start a run (reset + new recording), pause,
-  and play the last run back.
-- **Budgets** (D138): as above, checked by a `zero_alloc` run, an
-  `x86-64-v3` frame-time run, a cross-OS replay test and edit-to-run
-  timings.
+**Measured (D139):**
+- A tick ~1 µs (`x86-64-v3`: 0.89 µs mean over the level, 1.00 µs in
+  the boss's last stage with 339 bullets); writing the instances ~8 µs;
+  a snapshot 0.76 µs; the state hash 0.38 µs.
+- The window on Windows (RTX, uncapped, playing a recorded run): 4,039
+  frames a second, **CPU p99 0.40 ms** against the 4 ms budget, GPU
+  p99 0.22 ms; **0 kiln allocations per frame** through every screen.
+- Edit-to-run 0.45–0.90 s (budgets 2 s and 5 s).
 
 ---
 

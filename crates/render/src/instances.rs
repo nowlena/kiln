@@ -642,6 +642,16 @@ impl Instances {
         true
     }
 
+    /// Makes room to record `n` snaps (one per run of consecutive slots
+    /// snapped in one frame) without growing. The store keeps each frame's
+    /// snaps for 16 frames, starting with room for 256: a game that snaps
+    /// many single slots every tick (bullets spawning into freed slots)
+    /// reserves more once at setup, so a busy moment never allocates
+    /// mid-game.
+    pub fn reserve_snaps(&mut self, n: usize) {
+        self.snaps.reserve(n.saturating_sub(self.snaps.len()));
+    }
+
     /// [`snap`](Instances::snap)s instance `i` of a run. `false` if `i` is
     /// past the end or the run was removed.
     pub fn snap_in_run(&mut self, run: InstanceRun, i: usize) -> bool {
