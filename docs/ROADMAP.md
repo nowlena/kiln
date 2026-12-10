@@ -978,16 +978,69 @@ level, inside the frame budget, identically in a replay.
 
 ---
 
-## Phase 14: `kiln-audio`
+## Phase 14: `kiln-audio` (research done, build next)
 
-**Research first:** the device crate (`cpal` is the standard); a lock-free
-queue from the game to the audio callback (the callback must never
-allocate or lock); mixing and resampling written here; decoding at bake
-time against streaming compressed audio; 3D panning and attenuation.
+Sound effects and music, mixed by kiln, placed in the world, on time
+with the ticks. Research and evidence: `docs/DECISIONS.md`, D124–D129.
 
-**Steps:** the mixer on the audio thread, sound assets through the baker,
-play / stop / loop / volume commands, positional sound from world
-transforms, an audio track in the trace.
+**Engine ideas:**
+- **The device asks, kiln answers.** Every 10 ms Windows' audio engine
+  calls kiln back for the next 480 samples (`cpal`, D124). That callback
+  runs on its own high-priority thread, and it mixes everything right
+  there. It may never wait for a lock or allocate, or the sound breaks
+  up. It's like a `requestAnimationFrame` that must never be late.
+- **The game sends commands, never shares state.** "Play this sound
+  here", "stop that one" go through a lock-free ring (`rtrb`, D125),
+  like `postMessage` to a worker. Sound data reaches the audio thread
+  once, when loaded, and the audio thread never frees memory itself.
+- **Sounds are baked ready to play** (D126): converted to 48 kHz by
+  `kiln-bake`, kept as plain 16-bit samples (effects) or QOA, a simple
+  format 5× smaller that decodes in a few ns a sample (music, long
+  loops). Everything is in memory; nothing streams.
+- **Mixing is cheap:** 64 voices take 0.2% of a core (D127). A voice
+  plays its samples as they are unless the game changes its pitch. Gains
+  glide across each block, so nothing clicks.
+- **On time with the ticks** (D128): a sound fired by tick *k* starts at
+  tick *k*'s time plus a small delay that adapts to the frame rate, at
+  the exact sample. Without that, rapid fire sounds ragged (up to 13 ms
+  off at 144 Hz, 37 ms when frames swing).
+- **In the world** (D129): a listener (the camera) and voices with
+  positions, giving distance fall-off and left/right panning.
+
+**Steps:**
+1. **`kiln-audio`**: the device (cpal, 48 kHz stereo, silent fallback
+   and retry when there's no device), the command and report rings, the
+   voice pool (instance limits, priority, virtual voices), buses
+   (effects, music, UI, game) and a master limiter. Mixing: plain copy
+   at speed 1, cubic Hermite when pitched, gain ramps, fade on stop,
+   one 32-tap sinc for the whole mix if the device runs at another rate.
+2. **Timing:** commands stamped with their tick's time
+   (`kiln_trace::now()` clock), mapped to samples at each callback, and
+   the adaptive peak-hold delay. `render`'s commands play at once.
+3. **Positional sound:** listener, emitters, inverse-distance-clamped
+   gain, equal-power pan (`kiln_math::sin_cos`).
+4. **Assets:** a *sound* baked kind (16-bit PCM or QOA, mono or stereo,
+   48 kHz). `kiln-bake` decodes WAV, FLAC, Vorbis and MP3 with
+   `symphonia` and converts the rate with a long sinc. `assets.load_sound`,
+   hot reload included. The QOA codec lives in kiln: encoder in the
+   baker, decoder in `kiln-audio`.
+5. **The runtime:** `ctx.audio` (play / stop / loop / volume / pitch /
+   position, listener, music). F9 pauses the game's buses, a reset or
+   seek stops the game's voices, replays play the same sounds.
+6. **Seeing it:** an "audio" track in the trace (`kiln_trace::audio_zone`,
+   fed by the report ring, like the GPU track) and overlay counters
+   (voices, callback time, start delay, late and dropped commands).
+7. **The sandbox:** effects on the crowd, a music loop, positional
+   sounds on the towers; a key to fire a rapid sound for listening to
+   the timing.
+8. **CI and Linux:** cpal links ALSA on Linux. CI installs
+   `libasound2-dev`, and this machine needs it once (with
+   `pkg-config`). WSL has no sound device: audio runs silently there.
+
+**Measure it:** the callback's time and allocations (0) under 16, 64 and
+256 voices; the mixer per voice kind under `native` and `x86-64-v3`
+(D80); QOA decoding; start-time spread with real frames at 144 Hz,
+60 Hz, uncapped and swinging; the edit-to-run time (D28).
 
 **Done when:** dozens of sounds play at once with no clicks or dropouts
 while the frame rate swings, and the callback allocates nothing.

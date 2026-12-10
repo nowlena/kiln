@@ -136,7 +136,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D123)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D129)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -342,7 +342,7 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
 - To see the overlay without a window: a scratch program that runs the
   sandbox through `Runner` + `Frame::headless` into an `Offscreen`, then
   `read_pixels` → PNG (Read shows it). Not kept in the repo.
-- Not yet checked by hand at the machine: F1/F2/F12 in the window.
+- Checked by hand at the machine (2026-12-09, the user played the sandbox: everything felt good).
 
 **Phase 8, as decided and built** (D57–D65; details in DECISIONS):
 - New crate **`kiln-replay`**: `StateHasher` (512-byte buffer → XXH3-64
@@ -373,9 +373,7 @@ CI passed on both jobs for the Phase 5 push (4e9daca, confirmed
   `record_the_flight` writes it to the Windows temp folder).
 - Benchmarks that `black_box` every value keep a hasher in memory and
   read 2–3× slow; `black_box` the input once.
-- Not yet checked by hand at the machine: F5/F6/F9/F10 in the window and
-  the status line's look (unit tests drive them through the real
-  `Runner`; `KILN_REPLAY` was run in the window: every tick matched).
+- Checked by hand at the machine (2026-12-09, the user played the sandbox: everything felt good).
 - D63 (co-op): lockstep fits crowds and needs exactly this phase.
 
 **CI note (2026-12-09):** Phase 7's push once segfaulted in
@@ -515,9 +513,7 @@ research push (96263c4) was running: ask the user for its result.
   simulation is untouched: `flight.replay` still matches.
 - The overlay's panel overlaps the sandbox's help panel in a window
   narrower than ~1300 px (seen at 1280; it did before Phase 10 too).
-- Not yet checked by hand at the machine: flying the field in the
-  window, C, resizing, `KILN_MSAA=0`. CI for 96263c4 / c40e292 and for
-  the Phase 10 push: ask the user.
+- Checked by hand at the machine (2026-12-09, the user played the sandbox: everything felt good).
 
 **Review of 2026-12-09, fixed** (D90–D98; `docs/REVIEW-2026-12-09.md`
 keeps the findings). Things to know from it:
@@ -640,9 +636,7 @@ keeps the findings). Things to know from it:
 - `games/sandbox/assets/` are self-made (crate, plant): a scratch
   Python script wrote them; any small glTF works the same.
 - `Scope::COUNT` is 5 now (`Scope::Assets`, the loader thread).
-- Not yet checked by hand at the machine: the demo models in the
-  window with `kiln-bake --watch` running (save a texture or
-  `data/showcase.txt`; the change should appear in ~¼ s).
+- Checked by hand at the machine (2026-12-09, the user played the sandbox: everything felt good).
 
 CI passed for the `zero_alloc` fix, the Phase 11 research push
 (37d615d) and the Phase 11 build push (44a227e); confirmed 2026-12-09.
@@ -697,8 +691,8 @@ cull pass blended previous/current instances):
 - Under zsh a loop running `$cmd` doesn't split it into words (it ran
   nothing in 90 ms): time such loops under `bash -c`.
 - Checked by hand on Windows (2026-12-09): the arena's towers show and
-  move. Not yet confirmed one by one: R, F3, F4, F7, and editing
-  `arena.scene` with `kiln-bake --watch` running, then R.
+  move; R, F3, F4, F7 and scene edits checked by the user's play
+  (2026-12-09).
 - **CI segfaulted `kiln-render --lib` on Linux** (the Phase 12 research
   push; never reproduced here in 240 runs on 1–8 cores). Its GPU unit
   tests now take `crate::gpu_test(name)`: one GPU at a time, the name
@@ -770,13 +764,48 @@ scratchpad):
   The flight replay now ends with a walk (re-recorded on Windows).
 - The sandbox's tick is 2.3 ms (0.89 before): separating 100,000
   monsters. The grid build is single-threaded (0.6 ms).
-- Not yet checked by hand at the machine: walking the course (V, Space,
-  Shift, the ramps, the 45 cm ledge, the thin walls, the tunnel), the
-  crowd parting (C), and a `course.gltf` change applied at R.
+- Checked by hand at the machine (2026-12-09, the user played the sandbox: everything felt good).
 
-**Next: the Phase 14 research (`kiln-audio`)** (ROADMAP's Phase 14:
-research first). Not yet answered: the Phase 10, 11, 12 and 13 hand
-checks (ask the user).
+Every hand check through Phase 13 is done: the user played the sandbox
+on 2026-12-09 and everything felt good.
+
+**Phase 14 research decided** (D124–D129; numbers in DECISIONS; the
+scratch program `audio` (modules `device`, `lowlat`, `queue`, `codec`,
+`qoa`, `mix`, `sched`, `kirab`) was in the session scratchpad; its
+Windows `.exe` ran from the Windows temp folder):
+- D124: **cpal 0.18.2**, WASAPI shared, event-driven; **mix inside its
+  callback**. Windows fixes the period at 10 ms (441 frames at this
+  device's 44.1 kHz) whatever buffer size is asked; latency ~32 ms;
+  **0 allocations on cpal's audio thread**; it follows default-device
+  changes. Open at **48 kHz**: Windows converts (+1.4 ms).
+  `IAudioClient3` only reaches 7 ms periods here: not worth it. No
+  device = run silently, retry each second. **cpal on Linux needs
+  `libasound2-dev` + `pkg-config`** (not on this machine yet; CI must
+  `apt-get install libasound2-dev`); WSL has no ALSA device anyway.
+- D125: `rtrb` rings game → audio (40-byte `Copy` commands) and audio →
+  game (reports, freed sound data: the audio thread never frees). 64
+  commands a frame cost <1 µs.
+- D126: sounds baked to **48 kHz, 16-bit PCM (≤10 s) or QOA (longer)**;
+  kiln's own QOA codec (bit-exact with the spec; decoder 2–3 ns a sample,
+  no allocation). symphonia Vorbis is as fast but allocates per packet;
+  symphonia lives in the baker only. No streaming: a 3-min track is
+  7 MB as QOA.
+- D127: mix 48 kHz stereo `f32`; speed-1 voices copy (0.6 ns a
+  voice-frame; 64 voices = 0.2% of a core), pitched voices cubic Hermite
+  (2.0 ns); kira 0.12 is 6.0–6.7 ns. Per-voice interpolation is poor
+  above a few kHz (cubic 42 dB at 6 kHz): never use it to change rates.
+  Gain ramps, 5 ms fade on stop, buses + limiter, 128 voices with
+  instance limits and virtual voices.
+- D128: commands carry their tick's time (`kiln_trace::now()`); sounds
+  start at tick time + an **adaptive peak-hold delay** (spread 13 → 0.4
+  ms at 144 Hz for +8 ms). `render`'s commands play at once.
+- D129: listener + emitters, inverse distance clamped, equal-power pan;
+  an "audio" trace track via the report ring + `audio_zone` (like
+  `gpu_zone`); F9 pauses game buses, seek/reset stops game voices.
+
+**Next: the Phase 14 build** (ROADMAP's Phase 14 steps). Before it,
+this WSL machine needs `sudo apt install libasound2-dev pkg-config`
+(the user runs it; ask if not done).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

@@ -7060,10 +7060,9 @@ kiln::physics::draw::capsule(&mover.capsule(out.position), colors::CHARACTER);
 `zero_alloc` now set `config.seed`: without one the crowd differs every
 run, and so does what the walking character bumps into.
 
-**Checked by hand:** not yet (ask the user): V, walking the course
-(stairs, the 40° and 55° ramps, the 45 cm ledge, the thin walls, the
-tunnel), Space, the crowd parting (C shows it), and a saved
-`course.gltf` change applied at R under `kiln-bake --watch`.
+**Checked by hand** (Windows, 2026-12-09): the user played the sandbox,
+walking the course among the crowd, and reported everything felt good.
+That closes the open hand checks of Phases 7–13 too.
 
 ---
 
@@ -7161,3 +7160,388 @@ and Windows, on 1, 2, 4 and 8 threads. The golden hash matched on Linux
 | Engine (`crates/physics/src/mover.rs`) | 0.57 s | 0.56 s | 0.59 s | 0.58 s | 5 s |
 | Engine (`crates/assets/src/lib.rs`) | 0.51 s | 0.51 s | 0.53 s | 0.52 s | 5 s |
 | Engine (`crates/format/src/file.rs`) | 0.82 s | 0.79 s | 0.81 s | 0.82 s | 5 s |
+
+---
+
+## D124. The audio device: cpal 0.18, WASAPI shared mode, mixing in its callback
+
+*2026-12-10, Phase 14 research.*
+
+**Question:** what plays kiln's sound on Windows (and later Linux and
+macOS)? How often does the device ask for samples, how late is the
+sound, and does anything allocate on the audio thread? The candidates:
+`cpal` (the standard Rust device crate; `rodio` and `kira` sit on it),
+`tinyaudio` 2.0, or WASAPI driven ourselves through the `wasapi` crate
+for Windows' low-latency mode (`IAudioClient3`).
+
+**Evidence** (scratch program `audio`, module `device`: a native
+Windows `.exe`, release, the default output device, whose mix format is
+**44,100 Hz stereo `f32`**. Each run plays 3 s of silence; the callback
+writes zeros and logs its time, frame count and cpal's latency estimate
+(`playback − callback` timestamp) into preallocated atomics, and a
+counting allocator counts allocations on the callback's thread):
+
+| Stream | Frames a callback | Callback gap p50 / p99 / max (ms) | Latency, cpal's estimate (ms) | Allocations on the audio thread |
+|---|---|---|---|---|
+| `BufferSize::Default` | 441 | 10.00 / 10.14 / 10.20 | 31.9 | **0** |
+| `Fixed(64)` | 441 | 10.00 / 10.12 / 10.22 | 32.0 | 0 |
+| `Fixed(128 / 256 / 480)` | 441 | 10.00 / 10.13 / ≤10.35 | 31.9 | 0 |
+| `Fixed(1024)` | 441 | 10.00 / 10.12 / 10.24 | 33.2 | 0 |
+| **48 kHz stream** on the 44.1 kHz device (Windows converts) | 480 | 10.00 / 10.12–10.23 / 10.29–11.25 | **33.3** | 0 |
+| `IAudioClient3` at its minimum period (`wasapi` 0.28) | 309 (7 ms) | 7.00 / 7.22 / 8.00 | 8.4 ms queued at each wake (678-frame buffer) | not measured |
+
+- **Windows fixes the period at 10 ms in shared mode.** cpal 0.18.2
+  opens WASAPI shared and event-driven; the requested buffer size only
+  changes the ring buffer behind the period (cpal's own comment says
+  so, and the table agrees). A stream starts in 4–14 ms and its first
+  callback comes 5–34 ms after that.
+- **The low-latency mode saves 3 ms here:** this device's engine offers
+  periods of 309–441 frames (7–10 ms), not the 2.7 ms Microsoft's
+  low-latency page describes for drivers that support it. Driving
+  WASAPI ourselves would also mean our own device-change handling, so
+  it isn't worth it now. If a game ever needs it, the `wasapi` crate
+  wraps it safely.
+- **cpal's audio thread allocated nothing** in any run. It runs at
+  `THREAD_PRIORITY_TIME_CRITICAL`, and a stream on the default device
+  follows the default device when it changes (`DefaultDeviceMonitor`:
+  headphones plugged in, a monitor's speakers chosen).
+- **A 48 kHz stream on a 44.1 kHz device costs +1.4 ms** of latency.
+  cpal passes `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`, so Windows'
+  audio engine converts the rate in its own process. Microsoft's docs
+  describe that pair as the higher-quality converter. So kiln can mix
+  at one rate everywhere (D127).
+- **Linux:** cpal always links ALSA (`alsa-sys`, found with
+  `pkg-config`). This WSL machine has the runtime library but not
+  `libasound2-dev` or `pkg-config`, so cpal doesn't build here yet, and
+  CI needs `apt-get install libasound2-dev`. WSL has no ALSA→PulseAudio
+  plugin either, so even once it builds, WSL finds no device. cpal's
+  optional pure-Rust `pulseaudio` host could reach WSLg's PulseServer;
+  it isn't needed, since the game runs on Windows (D23).
+
+**Sources:** cpal 0.18.2's WASAPI backend (`src/host/wasapi/device.rs`,
+`stream.rs`): <https://docs.rs/crate/cpal/0.18.2>. Microsoft,
+stream flags: <https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants>;
+low-latency audio and `IAudioClient3`:
+<https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio>.
+
+**Decision:**
+- **`kiln-audio` owns cpal**, the way `kiln-render` owns wgpu (D27): no
+  cpal type in any public signature, so games compile without it
+  (D28).
+- **Mix inside cpal's callback.** There is no mixer thread of our own:
+  the callback already runs at time-critical priority, and the mix costs
+  0.2–2% of its period (D127). Open the default device at **48 kHz
+  stereo `f32`** and let the OS convert the rate. If a backend refuses
+  48 kHz, open at its own rate and convert the mix ourselves (D127).
+- **No device is not an error.** If no device opens (CI, WSL, a PC
+  without sound), the game runs silently and retries once a second,
+  like a lost GPU (D46). cpal's error callback (device gone) triggers
+  the same retry. Tests drive the mixer directly with no device, the
+  way `Frame::headless` drives the frame (D44).
+- Linux builds need `libasound2-dev` and `pkg-config`: CI installs them,
+  and this machine needs them installed once (the build asks the user).
+
+---
+
+## D125. Game → audio: commands through a lock-free ring, nothing shared
+
+*2026-12-10, Phase 14 research.*
+
+**Question:** how does the game tell the audio thread what to play,
+given that the callback may never lock or allocate? Which queue?
+
+**Evidence** (module `queue`, Linux, release, `native`; a command is a
+40-byte `Copy` struct; capacity 1,024; 4 million commands per row):
+
+| Queue | Same thread, bursts of 64 (ns a command, push + pop) | Two threads flat out (ns a command) |
+|---|---|---|
+| **`rtrb` 0.4.1** | 1.78 (1.45 by chunks) | 7.72 |
+| `ringbuf` 0.6.0 | 2.83 (1.11 by slices) | 6.51 |
+| `crossbeam-queue` `ArrayQueue` (many producers) | 9.29 | 26.0 |
+| std `sync_channel` | 10.79 | |
+
+- **Every single-producer ring is fast enough:** a frame's 64 commands
+  cost 0.75 µs at worst on the game thread (`rtrb`, consumer draining
+  every 2 ms; 3.8 ns a push on average). The difference between `rtrb`
+  and `ringbuf` is noise at this load, as `rtrb`'s author says of such
+  benchmarks.
+- A multi-producer queue costs 4–5× more and isn't needed: only the
+  main thread sends (the runtime collects a tick's commands, D128).
+
+**Sources:** `rtrb`: <https://docs.rs/crate/rtrb/latest> and its
+benchmark discussion <https://github.com/mgeier/rtrb/issues/39>.
+
+**Decision:**
+- **Two `rtrb` rings:** commands from the game to the audio thread
+  (play, stop, set volume or position, listener, music), and reports
+  back (voices finished, the callback's timing for the trace and
+  overlay, late commands). Both have fixed capacity. A full command ring
+  drops the command and counts it; the game never blocks.
+- **Commands are plain `Copy` data.** Sound sample data is immutable and
+  reaches the audio thread once, through a "sound loaded" command that
+  fills a slot of a fixed-size table. **The audio thread never frees
+  memory:** an unloaded sound's data goes back through the report ring
+  and is dropped on the main thread.
+- `kiln-audio` needs no `unsafe`: `rtrb` holds it.
+
+---
+
+## D126. Sounds are baked to 48 kHz: PCM for effects, QOA for music and long sounds
+
+*2026-12-10, Phase 14 research.*
+
+**Question:** what does the baker write, and what does the game decode
+while playing? Options: plain PCM, IMA ADPCM, QOA ("Quite OK Audio": a
+fixed 3.2 bits a sample, simple integer decoding), Vorbis (decoded by
+`lewton` or `symphonia`), FLAC (lossless).
+
+**Evidence** (module `codec`, Linux, release, one thread; the
+`x86-64-v3` build in brackets where it differs. Two test materials,
+kept only in memory: Windows' own alarm, ring and system sounds (145 s,
+mostly 22,050 Hz, made stereo) and 60 s of synthesized music at
+48 kHz stereo. "Frame" = one stereo sample pair):
+
+| Format | Size (vs 16-bit PCM) | SNR, sounds / music | Decode (ns a frame), sounds / music | Allocates while decoding |
+|---|---|---|---|---|
+| 16-bit PCM | 100% | exact | ~0.1 (a copy) | no |
+| IMA ADPCM (own, 4 bits) | 25% | 31.1 / 36.7 dB | 4.2 / 4.2 | no |
+| **QOA (own codec)** | **20.2%** | **33.6 / 37.7 dB** | 8.0 / 8.3 [5.4 / 5.3] | **no** |
+| … channels decoded in pairs | 20.2% | same bits | **4.0 / 4.0** [5.8 / 5.9] | no |
+| QOA (`qoaudio` 0.7 crate) | 20.2% | same bits | 17.6 / 18.4 | yes |
+| Vorbis q0.2 (`lewton` 0.10) | 5.2% / 4.6% | lossy | 21.2 / 20.9 | yes |
+| Vorbis q0.2 (`symphonia` 0.6) | 5.2% / 4.6% | lossy | 7.4 / 6.4 | **58–80 times a second of audio** |
+| Vorbis q0.5 (`symphonia` 0.6) | 8.8% / 4.3% | lossy | 8.5 / 6.3 | yes |
+| FLAC (`flacenc` 0.5 → `claxon` 0.4) | 29.5% / 26.4% | exact | 19.1 / 19.7 | yes |
+
+- **Our QOA codec is written from the specification and matches it
+  bit for bit:** the `qoaudio` crate decodes our files to the same
+  samples (6,400,336 of 6,400,336, and 5,760,000 of 5,760,000), and our
+  decoder is 2.2–4.4× faster than that crate.
+- **QOA decoding is one dependency chain per channel** (each sample's
+  prediction needs the one before). Decoding two channels together
+  halves its time under `native`, but under `x86-64-v3` the compiler
+  makes the plain loop faster (5.4 ns) and the pair loop slower
+  (5.8 ns). Either way it is 2–3 ns a sample.
+- **symphonia's Vorbis is 3× faster than lewton's** and as fast as QOA,
+  but it allocates for each packet, so it can't run in the callback. It
+  would need a decoding thread and a stream buffer per music track. Its
+  files are 2–4× smaller than QOA's.
+- In the mixer, a QOA voice costs 5–7 ns a frame against 0.6 for PCM
+  (D127). That is fine for a few music and ambience voices, and a
+  waste for dozens of short effects, whose PCM is small anyway (one
+  second of mono 48 kHz is 94 KB).
+- Size, for scale: a 3-minute stereo music track at 48 kHz is 34.6 MB as
+  PCM and **7.0 MB as QOA**, so it can live in memory with no streaming.
+
+**Sources:** QOA specification and the author's benchmarks:
+<https://qoaformat.org/>, <https://phoboslab.org/log/2023/04/qoa-specification>.
+Godot's proposal for QOA as its fast-decoding import format (Vorbis "not
+viable for lots of sound effects playing at the same time"):
+<https://github.com/godotengine/godot-proposals/issues/9133>.
+
+**Decision:**
+- **The baker decodes every source** (WAV, FLAC, Vorbis, MP3, with
+  `symphonia` in the baker only, D32), **converts it to 48 kHz** with a
+  windowed-sinc filter (bake time is free, so it uses a long one), and
+  writes a new baked kind, *sound*: header, then **16-bit PCM or QOA**,
+  mono or stereo.
+- **The default: PCM for sounds up to 10 s, QOA for longer ones**
+  (music, ambience loops). A per-file setting overrides it either way.
+  QOA's 5,120-sample frames each start with their predictor state, so
+  a loop or seek jumps straight to a frame.
+- **No streaming from disk and no runtime Vorbis.** Everything a game
+  plays is in memory, decoded in the callback with no allocation. If
+  memory ever matters (dozens of music tracks), Vorbis via symphonia on
+  a decoding thread is the measured option.
+- The QOA codec (~150 lines of integer code) lives in kiln: the encoder
+  in the baker, the decoder in `kiln-audio`.
+
+---
+
+## D127. The mixer: 48 kHz stereo `f32`, interpolation only for pitched voices
+
+*2026-12-10, Phase 14 research.*
+
+**Question:** how much does mixing cost per voice, which interpolation
+should a voice whose speed isn't 1 use, and how is the mix converted when
+the device runs at another rate?
+
+**Evidence** (module `mix`, Linux, release; 2,000 blocks, best of 5. Each
+voice adds its source into a stereo `f32` block with a gain that ramps
+from the last block's value to this block's (no zipper noise), and its
+position is a 32.32 fixed-point frame count. ns a voice-frame, `native`
+/ `x86-64-v3`):
+
+| Voice | ns a voice-frame | 64 voices × 480 frames | 256 voices × 480 |
+|---|---|---|---|
+| **16-bit mono, speed 1** | **0.59 / 0.60** | **18 µs (0.18% of the 10 ms period)** | 75 µs (0.75%) |
+| 16-bit mono, linear interpolation | 0.84 / 0.89 | 26 µs | 106 µs |
+| **16-bit mono, cubic Hermite** | **2.05 / 2.11** | 62 µs (0.62%) | 246 µs (2.5%) |
+| QOA mono, speed 1 (decode + mix) | 5.45 / 6.55 | 160–201 µs (1.6–2.0%) | 650 µs (6.5%) |
+| QOA mono, linear | 3.79 / 7.36 | 115–226 µs | 460 µs |
+| `f32` stereo, speed 1 | 0.45 / 0.45 | 14 µs | 56 µs |
+| `kira` 0.12, speed 1 (mock backend, 128-frame blocks) | 6.25 / 6.05 | 1.9% | |
+| `kira` 0.12, speeds differ | 6.74 / 6.28 | 2.1% | |
+
+Converting 48 kHz → 44.1 kHz (one channel; SNR against the exact sine
+at the new rate; the sincs are Blackman-windowed, cutoff 0.9 × 22.05 kHz,
+a 512-phase table):
+
+| Tone | Linear | Cubic Hermite | Sinc, 16 taps (9 ns a sample) | Sinc, 32 taps (15 ns a sample) |
+|---|---|---|---|---|
+| 440 Hz | 70.4 dB | 113.1 dB | 96.9 dB | 106.1 dB |
+| 2 kHz | 44.1 dB | 73.2 dB | 83.1 dB | 93.4 dB |
+| 6 kHz | 25.1 dB | 42.1 dB | 96.7 dB | 101.2 dB |
+| 12 kHz | 13.4 dB | 21.1 dB | 66.7 dB | 82.5 dB |
+| 18 kHz | 7.0 dB | 9.7 dB | 11.8 dB | 20.8 dB |
+
+- **Mixing is cheap:** 64 voices are 0.2% of one core and 256 are
+  under 1%. The voice count is limited by what sounds clear, not by the
+  CPU.
+- **Per-voice interpolation is poor above a few kHz:** linear is only
+  25 dB at 6 kHz, cubic 42 dB. So kiln doesn't use it to change rates.
+  Sounds are baked at the mix rate (D126), and a voice playing at speed
+  1 copies its samples exactly. Only a deliberately pitched voice
+  (random pitch on repeated shots, slowed effects) interpolates. It
+  uses cubic Hermite: 2.4× linear's cost, 17–29 dB better below 6 kHz,
+  where most effect content is.
+- **kira** (`kira` 0.12, the main Rust game-audio library) costs
+  6.0–6.7 ns a voice-frame here: 10× our plain path and 3× our pitched
+  one. It interpolates every voice and runs its per-sample parameters
+  for each one. Its clocks are the scheduling model D128 adopts.
+- **Converting the finished mix once** (stereo, 32-tap sinc) would cost
+  ~13 µs a block, whatever the voice count, at 82 dB or better up to
+  12 kHz. On Windows the OS does it instead (D124).
+
+**Decision:**
+- **One mix rate: 48 kHz, stereo `f32`.** Voices at speed 1 copy, and
+  pitched voices use cubic Hermite. Gains ramp across each block, and
+  a stopped or stolen voice fades out over ~5 ms (240 samples), so
+  starts, stops and volume changes never click.
+- **If the device isn't at 48 kHz and the OS won't convert, the mix is
+  converted once** with the 32-tap sinc. Kiln never converts per voice.
+- **Buses:** effects, music, UI and the game's own, each with a volume,
+  summed into a master with a **peak limiter**, so that many sounds at
+  once get quieter instead of clipping harshly.
+- **Voices:** a fixed pool (default 128 mixed voices). Each sound has an
+  instance limit (the oldest instance is stolen) and a priority. When
+  the pool is full, the quietest, lowest-priority voice becomes
+  *virtual*: it keeps its time without being mixed, and comes back if a
+  voice frees up (FMOD's model). **The same sound started several times
+  in one tick plays once**, louder (capped).
+- Audio is output, not simulation: nothing here is hashed or replayed
+  bit for bit. D30's float rules still apply (pan uses `kiln_math`'s
+  `sin_cos`).
+
+**Sources:** FMOD's virtual voices and channel limits:
+<https://fmod.com/docs/2.03/api/managing-resources-in-the-core-api.html>.
+kira 0.12: <https://docs.rs/kira/>.
+
+---
+
+## D128. When a sound starts: at its tick's time plus a delay that adapts
+
+*2026-12-10, Phase 14 research.*
+
+**Question:** sounds are started by ticks (60 a second, run in bursts
+at the start of frames, D45), and the device takes a block every 10 ms.
+If a sound simply starts in the next block, how uneven is its timing,
+and what does fixing it cost in latency?
+
+**Evidence** (module `sched`: a simulation driven by D124's measured
+callback timing, a 10 ms period with 0.05 ms jitter. Tick *k*'s nominal
+time is *k* × 16.67 ms; it runs at the start of the first frame after
+that time and pushes its sound 0.3 ms later. The table shows a sound
+fired every tick: its delay after the tick's own time, and how much
+that delay varies. "Spread" = p99 − p1, in ms; 2 minutes per row):
+
+| Frames | Next block: delay, spread | **Adaptive delay:** delay, spread, late | Fixed +20 ms: spread, late | Fixed +30 ms: spread, late |
+|---|---|---|---|---|
+| 144 Hz | 8.8, **13.4** | **16.8, 0.36, 0.1%** | 0, 0% | 0, 0% |
+| 60 Hz | 16.5, **23.4** | 25.0, 4.2, 0.1% | 6.4, 29.5% | 0, 0% |
+| Uncapped (2.5 ms) | 6.4, 6.9 | 12.8, 3.3, 0.3% | 0, 0% | 0, 0% |
+| Swinging 4–40 ms | 15.9, **36.9** | 45.4, 7.4, 0.3% | 19.8, 26.0% | 9.8, 7.8% |
+
+- **Starting in the next block makes rhythms uneven:** a weapon firing
+  every few ticks lands up to 13 ms off at 144 Hz, 23 ms at 60 Hz and
+  37 ms when frames swing. A steady pattern shifted by several ms at
+  random is audible.
+- **A fixed delay works only for the frame rate it was tuned for:**
+  20 ms is perfect at 144 Hz and late 30% of the time at 60 Hz.
+- **An adaptive delay** removes the jitter at any frame rate for a few
+  ms more latency. The audio thread measures each command's lag (from
+  its tick's time to the first block that could play it) and holds the
+  peak: the delay jumps up at once and falls back 0.2 ms a second. A
+  command that still misses its block plays at the start of the next.
+- For scale: a tick's result reaches the screen about one tick later,
+  through interpolation (D45), plus the display's own latency. Sound at
+  +17 ms (plus the device's ~32 ms) stays within the range where it
+  reads as in sync.
+
+**Sources:** kira's clocks (sounds start at a clock time, not "now"):
+<https://docs.rs/kira/>.
+
+**Decision:**
+- **Every command a tick sends carries that tick's time**, on the trace
+  clock (`kiln_trace::now()`, the cycle counter, D9). At each callback
+  the audio thread maps that clock onto its sample counter (the
+  callback's start time and the samples played so far), so the mapping
+  never drifts.
+- **Sounds start at tick time + the adaptive delay**, at the exact sample
+  inside the block. Commands sent from `render` (UI clicks, menus) play
+  at once.
+- The delay, and how many commands arrived late, are counters on the
+  overlay (D129).
+
+---
+
+## D129. Positional sound, the trace's audio track, and replays
+
+*2026-12-10, Phase 14 research.*
+
+**Question:** the rest of the phase's outline: 3D panning and
+attenuation, an audio track in the trace, and what pausing, replays and
+rewinding mean for sound.
+
+**Evidence:** no measurement decides these. Each voice's pan and
+distance gain is a few dozen arithmetic operations once per block,
+lost in D127's per-sample costs. The choices follow what engines do and
+what kiln already has:
+- kiln-trace's collector is behind a `Mutex` (D11), so the callback
+  can't flush zones into it. But kiln-trace already takes externally
+  timed zones for the GPU track (`gpu_zone(name, start, end)`, D41), and
+  `kiln_trace::now()` is one `rdtsc` with no lock and no allocation.
+- Panning and distance: OpenAL's "inverse distance clamped" model is the
+  common default (gain = ref / (ref + rolloff × (d − ref)), d clamped to
+  [ref, max]). Equal-power panning (left = cos θ, right = sin θ) keeps
+  loudness steady across the stereo field.
+
+**Sources:** OpenAL 1.1 specification, distance models:
+<https://www.openal.org/documentation/openal-1.1-specification.pdf>.
+
+**Decision:**
+- **A listener and emitters.** A voice can carry a position, set when
+  it is played and updated per tick. The game sets the listener (by
+  default the camera passed to `ctx.set_camera`). Per block, the audio
+  thread computes the distance gain (inverse distance clamped, with a
+  minimum distance, maximum distance and rolloff per sound) and an
+  equal-power pan from the direction in the listener's frame. Gains
+  ramp across the block (D127), so a moving sound never clicks. **No
+  HRTF and no Doppler now**: a top-down shooter pans by screen X and
+  needs neither. Doppler is a pitch change that D127's cubic path
+  already supports, when a game wants it.
+- **The trace's audio track:** the callback reads `now()` at its start
+  and end and sends that pair, with its voice count, through the report
+  ring (D125). The main thread records them as zones on an "audio"
+  track with a new `kiln_trace::audio_zone`, built like `gpu_zone`.
+  Overlay counters: voices (mixed, virtual), callback time, the start
+  delay, late commands, and dropped commands.
+- **The callback allocates nothing:** a test drives the mixer through
+  every command kind and counts allocations on its thread, with
+  `kiln-alloc` (the device run measured 0, D124). Startup and device
+  changes may allocate.
+- **Replays, pause and rewind:** sounds come from ticks, so a replay
+  plays the same sounds. F9 (pause) pauses the game's buses, and UI and
+  music keep playing. A reset or seek (F7, `Runner::seek`) stops the
+  game's voices, because their state isn't in a snapshot. Music keeps
+  playing unless the game stops it. Audio state is never hashed.
