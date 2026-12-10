@@ -156,6 +156,20 @@ impl Shapes {
             prev = next;
         }
     }
+
+    /// Half of [`circle`](Shapes::circle): from `u` over `v` to `-u`.
+    fn half_circle(&mut self, center: Vec3, u: Vec3, v: Vec3, radius: f32, color: Color) {
+        let point = |i: usize| {
+            let (s, c) = circle_point(i);
+            center + (u * c + v * s) * radius
+        };
+        let mut prev = point(0);
+        for i in 1..=CIRCLE_SEGMENTS / 2 {
+            let next = point(i);
+            self.lines.line(prev, next, LINE_WIDTH, color);
+            prev = next;
+        }
+    }
 }
 
 /// `(sin, cos)` of the `i`th of `CIRCLE_SEGMENTS` steps around a circle,
@@ -529,6 +543,48 @@ pub fn sphere(center: Vec3, radius: f32, color: Color) {
             s.circle(center, Vec3::X, Vec3::Y, radius, color);
             s.circle(center, Vec3::Y, Vec3::Z, radius, color);
             s.circle(center, Vec3::Z, Vec3::X, radius, color);
+        }
+    });
+}
+
+/// A wire capsule: everything within `radius` of the segment `a`–`b`.
+/// Two rings at each end, a half circle over each end in two planes, and
+/// four lines along the side.
+pub fn capsule(a: Vec3, b: Vec3, radius: f32, color: Color) {
+    queue(|s| {
+        if !s.room_lines(4 * CIRCLE_SEGMENTS + 4) {
+            return;
+        }
+        let axis = b - a;
+        let len = axis.length();
+        let up = if len > 1e-6 {
+            axis * (1.0 / len)
+        } else {
+            Vec3::Y
+        };
+        let side = if up.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let u = up.cross(side).normalize();
+        let v = up.cross(u);
+        s.circle(a, u, v, radius, color);
+        s.circle(b, u, v, radius, color);
+        for w in [u, v] {
+            s.lines
+                .line(a + w * radius, b + w * radius, LINE_WIDTH, color);
+            s.lines
+                .line(a - w * radius, b - w * radius, LINE_WIDTH, color);
+            // The round ends: half circles in the planes of `w` and the axis.
+            s.half_circle(b, w, up, radius, color);
+            s.half_circle(a, w, -up, radius, color);
+        }
+    });
+}
+
+/// A wire circle round `center` in the plane of `u` and `v` (two unit
+/// vectors at right angles): on the ground, `Vec3::X` and `Vec3::Z`.
+pub fn circle(center: Vec3, u: Vec3, v: Vec3, radius: f32, color: Color) {
+    queue(|s| {
+        if s.room_lines(CIRCLE_SEGMENTS) {
+            s.circle(center, u, v, radius, color);
         }
     });
 }

@@ -12,19 +12,20 @@ own. A game depends on the single `kiln` crate, which re-exports the rest.
 | 0 | `kiln-trace` | Frame timing, zones, counters, trace export | nothing | none |
 | 0 | `kiln-alloc` | Counts every heap allocation, by scope (kiln, renderer, platform, dev tools: D34, D42); optional "who allocated?" stacks; `Arena`, the bump allocator for frame and job scratch (D70) | nothing | `mimalloc` v2 (default feature, D26), `backtrace` (optional) |
 | 0 | `kiln-core` | `Handle<T>` (index + generation, 8 bytes) and `Pool<T>`, the slot store behind meshes, materials and instances (D79); `Name`, an asset path hashed at compile time (D101) | nothing | `xxhash-rust` (D59) |
-| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data, scenes (D100, D113) | core, math | `bytemuck`, `xxhash-rust` |
+| 1 | `kiln-format` | The baked file format, shared by the baker and the game: header, sections, checksum, packs, the journal; textures, meshes (the 24-byte `Vertex`), materials, models, data, scenes, collision levels (D100, D113, D117) | core, math | `bytemuck`, `xxhash-rust` |
 | 1 | `kiln-input` | Keyboard and mouse state, actions (D47, D49); action maps saved as bytes | math | none |
 | 2 | `kiln-replay` | Replays: per-tick input records, the `StateHasher`, the replay file (D57–D60) | math, input, alloc | `xxhash-rust` (D59) |
 | 1 | `kiln-render` | GPU renderer: device, surface, frames and passes, 2D canvas and text, 3D lines, the HDR scene targets and tonemap, meshes and GPU-resident instances culled by a compute pass (D74–D88), materials and the bindless texture array (D103, D107), `Camera`, shader hot reload, GPU timing, device-loss detection; offscreen targets for tests (D21, D27, D35, D37–D42, D49). | math, core, format, trace, alloc | `wgpu`, `bytemuck` |
 | 1 | `kiln-jobs` | The job pool: worker threads (cores − 1) and the caller; ranges cut into chunks claimed with one atomic add, tree wake, results by chunk number, a scratch arena per thread; `unsafe` fenced in `pool.rs` (D66–D72) | trace, alloc, math | none |
-| 2 | `kiln-assets` | The asset store: one loader thread reading baked files (loose or packed), handles at once with placeholders, installs at frame boundaries within an upload budget, groups, hot reload from the baker's journal, the problems list (D99–D107) | core, math, format, render, trace, alloc | none |
-| tool | `tools/kiln-bake` | Offline, Linux (WSL): glTF scenes and images into the baked format, `--watch`, `--pack`. Never linked into a game (D32, D104) | core, math, format | `gltf`, `zune-jpeg`, `png`, `ctt` (bc7e, Intel's BC5/BC4), `meshopt`, `notify` |
+| tool | `tools/kiln-bake` | Offline, Linux (WSL): glTF scenes and images into the baked format, collision levels from glTF `collision` nodes (D117), `--watch`, `--pack`. Never linked into a game (D32, D104) | core, math, format, physics (without `debug-draw`) | `gltf`, `zune-jpeg`, `png`, `ctt` (bc7e, Intel's BC5/BC4), `meshopt`, `notify` |
 | 2 | `kiln-platform` | Window, OS events, mouse capture, the paced frame loop, the failure policy (D24, D25, D35, D46, D47) | math, input, render, trace, alloc | `winit` |
 | 2 | `kiln-nav` (Phase 13b) | Navigation data baked from levels, pathfinding, crowd steering | math, jobs | none |
 | 2 | `kiln-debug` | The overlay (frame graph, percentiles, flame chart, counters), debug draw from any thread, F12 trace export (D51–D55) | math, render, trace, alloc | none |
 | 3 | `kiln-world` | A game's things: `Store<T>` per kind (D109), effect lists (D110), `Hierarchy` (D111), `Spawners` for baked scenes and save games with numbered fields (D113, D114) | core, math, format, replay | `bytemuck`, `xxhash-rust` |
+| 3 | `kiln-physics` | Collision and movement with no physics world (D116): `Grid` (moving things over the ground, rebuilt each tick: pairs, queries, crowd `separate`), `Level` (a BVH over static triangles: rays, sweeps, contacts), shapes and exact sweeps, the character `Mover` (D116–D122); `draw` (debug shapes) under the `debug-draw` feature | math, jobs, format; debug (optional) | none |
 | 3 | `kiln-runtime` | The `Game` trait, the fixed-timestep loop, actions per tick, the frame's encoder and GPU timer, the overlay and its keys; recording every tick, replays, pause and step, snapshots and seeking (D113, D114); the job pool and the frame arena, lent as `ctx.jobs` and `ctx.arena` (D44, D45, D51, D57, D62, D72) | everything above | none |
-| 4 | `kiln` | Re-exports everything | everything | none |
+| 4 | `kiln-assets` | The asset store: one loader thread reading baked files (loose or packed), handles at once with placeholders, installs at frame boundaries within an upload budget, groups, hot reload from the baker's journal, the problems list (D99–D107); collision levels checked and built on the loader thread (D122) | core, math, format, render, physics, trace, alloc | none |
+| 5 | `kiln` | Re-exports everything | everything | none |
 | game | `games/sandbox`, later your first game (Phase 15) | Your games | `kiln` | none |
 
 **The one rule:** a crate may only depend on crates in a lower layer. Cargo
@@ -40,6 +41,10 @@ discipline:
   still touches no wgpu type.
 - `kiln-platform` does not know how to draw. It owns the window and the
   frame loop's order, and asks `kiln-render` to acquire and present.
+- `kiln-physics` keeps nothing between ticks: the game's stores hand it
+  slices each tick (D116). Its drawing goes through `kiln-debug` only
+  with the `debug-draw` feature, so the baker builds levels without a
+  GPU crate.
 - `kiln-jobs` knows nothing above it: the runtime hands it two plain
   function hooks (reserve and flush a worker's debug-draw queue, D71).
 - `kiln-input` does not know winit exists, so input can be recorded,

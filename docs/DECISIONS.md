@@ -6930,3 +6930,234 @@ build options: <https://jrouwe.github.io/JoltPhysics/md__build_2_r_e_a_d_m_e.htm
 - **Tests:** a golden hash of a scripted run (crowd + movers on a
   generated level) checked in, run on Linux and Windows in CI and on
   1–8 threads; the sandbox's replay covers the rest (Phase 8).
+
+---
+
+## D122. Phase 13 as built: `kiln-physics`, baked levels, the sandbox's walk, and where the build left the research
+
+*2026-12-09, Phase 13 build.* What was built (ROADMAP's Phase 13), and
+each place the build departed from D116–D121, with the reason.
+
+**How a game uses it:**
+
+```rust
+use kiln::physics::{Body, Grid, Level, Mover, Obstacles};
+// Once: room for every body (no allocation per tick), the level.
+let mut grid = Grid::with_capacity(1.2, MONSTERS + 1, MONSTERS * 4);
+let level = Level::build(&triangles);              // a generated map (5–15 ms)
+let course = assets.load_level(name!("levels/x.gltf#level")); // or baked (D117)
+// Each tick: the stores' positions in, answers out.
+grid.build_with(n + 1, |i| if i < n {
+    Body::sphere(monsters[i].pos, 0.35)            // or Body::upright(center, half_height, r)
+} else {
+    Body::upright(player.pos, 0.55, 0.35)
+});
+grid.separate(Some(ctx.jobs), 0.5, &mut pushes);    // crowds part (D120)
+grid.pairs_on(ctx.jobs, &mut pairs);                 // or touching, in_reach, in_box, along
+let out = mover.move_by(Obstacles::with_bodies(&level, &grid, n as u32),
+                        player.pos, motion, player.grounded, &mut hits);
+level.ray(eye, dir, 60.0);                           // picking, line of sight
+kiln::physics::draw::capsule(&mover.capsule(out.position), colors::CHARACTER);
+```
+
+**Built** (crate docs give the details):
+- **`kiln-physics`** (new): `shapes` (sphere, capsule, oriented box,
+  triangle; closest points, overlaps, rays, exact sweeps of spheres and
+  capsules against triangles, spheres and capsules), `Grid` (dense or
+  sorted layout picked per build; pairs on one thread or 64 bands on
+  the pool; `touching`, `in_reach`, `in_box`, `along`, `first_along`,
+  `sweep_capsule`, `sweep_sphere`; `separate`), `Level` (binned-SAH
+  BVH; `ray`, `ray_any`, `query`, `sweep_capsule`, `sweep_sphere`,
+  `contacts`, `deepest`, overlaps; `from_records` / `to_records`),
+  `Mover` (sweep and slide, steps, slopes, snapping, recovery, ground
+  probe, a hits list; blocked by the level and by a grid's bodies),
+  `draw` (every shape, a grid's bodies near a point, a level's
+  triangles in a box, sweeps, hits).
+- **`kiln-format::level`** (`AssetKind::Level`, sections 15 and 16:
+  32-byte nodes, 36-byte triangles; `check` validates a tree before
+  anything walks it) and **`kiln-bake`**: glTF nodes with a
+  `collision` custom property (`true`; `"only"`, not drawn; `false`
+  unmarks a branch) or a scene with `"collision": "all"` bake into
+  `file.gltf#level`, triangles in world space. A mesh only
+  collision-only nodes use gets no mesh file.
+- **`kiln-assets`**: `load_level`, `level`, `level_version`; the loader
+  thread checks the records and builds the `Level`, so the main thread
+  only swaps it in. Hot reload as for every asset; a game applies a new
+  version at a reset (D106).
+- **`kiln-debug`**: `capsule` and `circle`. **`kiln`**: `kiln::physics`;
+  the `debug-draw` feature turns on `kiln-physics/debug-draw`.
+- **Tests:** unit tests per module; property tests (`tests/
+  properties.rs`) against fine sampling and brute force: sweeps against
+  4,000-step sampling, closest points, box overlaps, every grid query
+  in both layouts against brute force and `pairs_on` on 1, 2, 4 and 8
+  threads, the level's sweeps and contacts against every triangle, and
+  movers at 6, 40 and 150 m/s that never tunnel or end deep; a golden
+  hash (`tests/golden.rs`: 3,000 monsters parting and 24 characters
+  walking a generated level among them, hashed every tick) checked in,
+  equal on Linux and Windows, `native` and `x86-64-v3`, 1–8 threads; a
+  zero-allocation program for both grid layouts, pairs, every query,
+  `separate`, level queries and the mover.
+- **The sandbox:** a course (`games/sandbox/src/course.rs`): stairs,
+  ramps of 20°, 40° and 55°, ledges of 15, 30 and 45 cm, a zig-zag of
+  5 cm walls, a tunnel with a 2 m roof, pillars turned 45°, walls
+  round the clearing. **V** walks it: a capsule character, a
+  third-person camera behind it (pulled in by a sphere sweep where the
+  level is in the way), **Space** jumps, **Shift** runs. Each tick the
+  100,000 monsters and the character go into one grid; `separate`
+  parts the monsters (and moves them out of the character's way); the
+  character's mover is blocked by the course and by the monsters. Its
+  debug shapes: the capsule, its hits, the bodies within 6 m, the
+  level's triangles near it. The character is hashed, snapshotted and
+  saved (fields 10–13).
+
+**Where the build departed from the research:**
+
+1. **Bodies are upright capsules** (`Body { center, radius,
+   half_height }`; 0 is a sphere), not circles: two bodies touch when
+   the distance over the ground and the vertical gap between their
+   segments say so, so things on different floors, or a flyer over a
+   crowd, don't pair. A grid entry is 24 bytes. It costs: the build is
+   6.2 ns a body (research 4.9) and pairs 5–18% more (D123).
+2. **A grounded move is one up, across, down** (PhysX's controller),
+   **and ground much lower is a ledge, not a slope.** The down cast
+   reaches the rise, the snap and the drop a 50° slope makes over the
+   move (up to 3.6 m at 150 m/s). The property test found a fast move
+   off a box landing at its foot in one tick. Now ground further below
+   than the snap plus the drop of the slope it lands on is left to fall
+   to. Cutting fast grounded moves into pieces a radius long was tried
+   and dropped: 40 m/s moves 5.3 → 8.8 µs, and 3 of 540,000 moves went
+   through 5 cm walls.
+3. **What counts as tunnelling:** the research counted a move whose
+   centres' straight line crosses a surface. That counts a step off a
+   ledge (up, across, down) as a tunnel. The tests and the benchmark
+   count a move only when the straight line *and* the step's path
+   (up past the higher end, across, down) cross a surface, which any
+   real pass through a wall or floor does.
+4. **Bodies are never ground** (a crowd isn't a floor; the character
+   slides off a monster), and when the level and a body are hit at the
+   same `t` the level wins.
+5. **`first_along` counts starting inside a body as a hit at 0** (a
+   point-blank shot): found by the property test.
+6. **Layers:** `kiln-physics` sits at layer 3, above `kiln-debug` (its
+   optional drawing), and `kiln-assets` moves to layer 4, because it
+   holds levels (ARCHITECTURE).
+7. **The sandbox's crowd now wanders ±200 m** (was ±60): 100,000
+   monsters on 14,400 m² was 6.9 a square metre, too packed for
+   `separate` ever to part them or for the character to pass. At ±200
+   it is 0.63 a square metre. Monsters collide as 0.35 m balls, the
+   size they are drawn; they walk flat ground and pass through the
+   course's boxes (colliding 100,000 of them with the level isn't
+   the point of the demo).
+8. **The course is built, and baked identically:** `course.rs` makes
+   the boxes; `assets/levels/course.gltf` holds the same triangles in
+   the same order as one collision-only mesh (positions as written,
+   `−0` made `+0`), so `kiln-bake`'s level equals `Level::build`'s
+   (`kiln-bake`'s end-to-end test compares them). With `KILN_ASSETS`,
+   the sandbox walks on the baked one; replays match either way. A test
+   checks the file still matches the code; an ignored test rewrites it.
+
+**Tests that needed a fixed seed:** the sandbox's course tests and
+`zero_alloc` now set `config.seed`: without one the crowd differs every
+run, and so does what the walking character bumps into.
+
+**Checked by hand:** not yet (ask the user): V, walking the course
+(stairs, the 40° and 55° ramps, the 45 cm ledge, the thin walls, the
+tunnel), Space, the crowd parting (C shows it), and a saved
+`course.gltf` change applied at R under `kiln-bake --watch`.
+
+---
+
+## D123. Phase 13 measurements
+
+*2026-12-09, Phase 13 build.* WSL2 on the 8-core machine, idle first
+(30 s over 92%); `cargo bench -p kiln-physics`, best of 30 runs per
+case unless said; `x86-64-v3` decides (D80).
+
+**The grid** (cell 1.2 m; packed: 1.5 m² a body; spread: 40 packs over
+2 km; build + every pair, µs a tick):
+
+| | `x86-64-v3` | `native` | D116's research |
+|---|---|---|---|
+| packed 1,000 | 12.3 | 12.7 | 21 |
+| packed 10,000 | 262 (164 on 8 threads) | 257 (171) | 248 (151) |
+| packed 100,000 | 2,961 (1,151) | 3,006 (1,171) | 2,615 (975) |
+| spread 10,000 (sorted layout) | 318 (175) | 313 (183) | 262 (174) |
+| spread 100,000 | 3,612 (1,284) | 3,566 (1,303) | 3,189 (1,209) |
+| build alone, 100,000 packed | 617 | 632 | 490 |
+| 200 towers' reach (9 m) in 10,000 | 40 | 42 | 35–66 |
+| shmup: 10,000 bullets gridded, 1,000 enemies ask | 133 | 158 ¹ | 77 |
+
+¹ A scratch program timing only this case (`native`, best of 50): 100
+µs, half of it gridding the bullets (55 µs). It also checked the cell
+size: 0.5 m is fastest (0.25 m: 142 µs; 1 m: 176; 2 m: 279). The
+bigger entries cost this (point 1 of D122).
+
+**The level** (generated: hilly floor, boxes, thin walls, stairs, two
+ramps; ns a query, 10,000 each, the level loaded from records):
+
+| | `x86-64-v3` | `native` | D117's research |
+|---|---|---|---|
+| build 10,140 / 36,516 / 138,420 triangles | 3.4 / 12.8 / 53 ms | 3.2 / 12.0 / 49 ms | 50 ms (138,420) |
+| load from records (9.5 MB, checked) | 0.72 ms | 0.69 ms | |
+| ray: picking, down from 30 m | 376 | 395 | 358 |
+| ray: line of sight, 60 m | 529 | 563 | 517 |
+| ray: a bullet's 5 m | 268 | 288 | 261 |
+| `ray_any`, line of sight | 377 | 397 | |
+| box query, a character's move | 416 | 420 | 429 |
+| capsule sweep, 0.5 m | 961 | 933 | |
+
+**The mover** (300 characters × 600 ticks on the 128 m level, turned
+back at its edge; µs a move, mean / p50 / p99):
+
+| Speed | `x86-64-v3` | `native` | D119's research | Tunnelled | Deeper than 2 cm |
+|---|---|---|---|---|---|
+| 6 m/s | 3.24 / 2.78 / 8.93 | 3.12 / 2.61 / 8.78 | 3.1 / 2.7 / 9.1 | 0 | 0 |
+| 40 m/s | 5.46 / 4.90 / 14.2 | 5.18 / 4.58 / 13.9 | 4.5 / 4.5 / 13.8 | 0 | 0 |
+| 150 m/s | 7.58 / 6.97 / 19.1 | 7.10 / 6.47 / 18.5 | 6.1 / 6.2 / 23 | 0 | 0 (research: 33) |
+
+The build's moves step (up, across, down) where the research's only
+slid, and none ends deep at 150 m/s (the recovery step and the ledge
+rule).
+
+**Crowd separation** (walk to a point and push apart; build + separate
++ apply, mean of ticks 60–180, µs a tick; the same bits on every thread
+count):
+
+| Bodies | 1 thread | 2 | 4 | 8 | D120's research (1 / 8) |
+|---|---|---|---|---|---|
+| 10,000 | 743 | 440 | 338 | 275 | 644 / 238 |
+| 100,000 | 6,756 | 3,865 | 2,467 | 1,882 | 5,819 / 1,524 |
+
+(`x86-64-v3`; `native` within 4%.) The grid build (0.62 ms at 100,000)
+is one thread: a parallel counting sort is the next step if a game
+separates crowds this big.
+
+**The sandbox** (`cargo test -p sandbox --release --test world --
+--ignored --nocapture`, a one-tick frame with no GPU, p50, 2,700 ticks
+in): **2.32 ms, against 0.89 ms before Phase 13** (a HEAD worktree, same
+day). The 1.4 ms is the grid of 100,000 monsters plus the character
+(0.6 ms build) and `separate` on the pool: D120's cost for a crowd that
+size. `hash_state` 91 µs, snapshot save / load 100 / 100 µs. In the
+window (Windows, RTX, `--release`, vsync; the display ran at 59 Hz on
+this run, not 144): the recorded flight with its walk replayed, every
+one of 1,247 ticks matched; CPU 2.81 ms p50 (a tick every frame), GPU
+0.57 ms p50, **0 kiln allocations a frame**.
+
+**Checks:** `cargo test --workspace --all-features` (Linux, GPU tests on
+llvmpipe) and `cargo wtest --workspace --all-features` (Windows, the
+RTX) pass; `zero_alloc` 0 kiln allocations on both, now while walking;
+clippy clean with and without features, and for `kiln-physics` alone.
+`flight.replay` was re-recorded on Windows (the crowd and the script
+changed: it now walks the course) and replays bit-identically on Linux
+and Windows, on 1, 2, 4 and 8 threads. The golden hash matched on Linux
+(debug, release `x86-64-v3`) and Windows.
+
+**Edit-to-run** (D28; touch and rebuild the sandbox, best of 3):
+
+| Edit | Linux `dev` | Linux `fast` | Windows `dev` | Windows `fast` | Budget |
+|---|---|---|---|---|---|
+| Game (`games/sandbox/src/lib.rs`) | 0.45 s | 0.45 s | 0.47 s | 0.46 s | 2 s |
+| Engine (`crates/physics/src/grid.rs`) | 0.55 s | 0.56 s | 0.58 s | 0.59 s | 5 s |
+| Engine (`crates/physics/src/mover.rs`) | 0.57 s | 0.56 s | 0.59 s | 0.58 s | 5 s |
+| Engine (`crates/assets/src/lib.rs`) | 0.51 s | 0.51 s | 0.53 s | 0.52 s | 5 s |
+| Engine (`crates/format/src/file.rs`) | 0.82 s | 0.79 s | 0.81 s | 0.82 s | 5 s |

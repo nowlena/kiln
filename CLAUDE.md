@@ -70,6 +70,8 @@ cargo bench -p kiln-debug --features enabled    # overlay record/draw (needs a G
 cargo bench -p kiln-replay                      # recording a tick, reading back, StateHasher, replay files
 cargo bench -p kiln-world                       # stores, effects, hierarchy (run under x86-64-v3 too, D80)
 cargo test -p sandbox --release --test world -- --ignored --nocapture   # the sandbox's world: tick, hash, snapshot, save (D115)
+cargo bench -p kiln-physics                     # grid pairs, level rays, the mover, crowds on 1-8 threads (D123)
+cargo test -p sandbox --test course -- --ignored write_the_course   # after changing course.rs: rewrites course.gltf
 cargo bench -p kiln-jobs                        # per-job cost, scaling 1-8 threads, wakes, frame-like test
 cargo bench -p kiln-bake                        # encode per texture kind, whole bakes (KILN_BENCH_SOURCES=<dir> adds one)
 cargo bench --target x86_64-pc-windows-gnullvm -p kiln-assets   # loading under budgets, paced at 144 Hz
@@ -134,7 +136,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D121)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D123)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -158,7 +160,9 @@ assets: `kiln-format`, `kiln-bake`, `kiln-assets`, materials and
 bindless textures, hot reload** (research D99–D106, build D107–D108),
 **Phase 12 `kiln-world`: stores, effects, the GPU hand-off, scenes,
 snapshots and seeking, save games** (research D109–D113, build
-D114–D115).
+D114–D115), **Phase 13 `kiln-physics`: the grid, baked levels, the
+character mover, crowds that part** (research D116–D121, build
+D122–D123).
 ROADMAP.md is the source of truth.
 
 Phase 3 notes worth knowing:
@@ -733,8 +737,46 @@ scratchpad):
   to the llvm-mingw under `~/.local/share/kiln/`, copy the `.exe` to
   the Windows temp folder and run it there.
 
-**Next: the Phase 13 build** (ROADMAP's Phase 13 steps). Not yet
-answered: the Phase 10, 11 and 12 hand checks (ask the user).
+**Phase 13, as built** (D122–D123; details in DECISIONS):
+- **A game uses physics like this:** keep a `Grid` (made once
+  `with_capacity`) and a `Level` (`Level::build` for generated maps, or
+  `assets.load_level(name!("x.gltf#level"))`, baked from glTF nodes
+  with a `collision` extra: `true`, `"only"` (not drawn), `false`; or
+  the scene's `"collision": "all"`). Each tick: `grid.build_with(n,
+  |i| Body::...)`, then `pairs_on` / `touching` / `in_reach` /
+  `along` / `separate(Some(ctx.jobs), ..)`, and `Mover::move_by(
+  Obstacles::with_bodies(&level, &grid, me), ..)` for a character.
+  Gravity and jumps are the game's (`motion.y`).
+- **Bodies are upright capsules** (`Body::sphere` / `Body::upright`):
+  things on different floors don't touch. Bodies are never ground.
+- `kiln-physics` is layer 3 (its drawing needs `kiln-debug`, under its
+  `debug-draw` feature; the `kiln` facade turns it on). `kiln-assets`
+  is layer 4 (it holds levels). The baker builds levels with no GPU
+  crate.
+- **Tunnelling is measured as:** the straight line between the centres
+  *and* the step's path (up, across, down) both cross a surface
+  (`tests/common/mod.rs::tunnelled`). The straight line alone counts a
+  step off a ledge.
+- **The golden hash** (`crates/physics/tests/golden.rs`) changes with
+  any physics result, or with the generated test level
+  (`tests/common/mod.rs`): update `GOLDEN` after checking the change
+  was meant, and run it on Windows too (`cargo wtest -p kiln-physics`).
+- **The sandbox:** V walks the course (`games/sandbox/src/course.rs`),
+  Space jumps, Shift runs; the crowd (now ±200 m, 0.63 a square metre)
+  is separated every tick and blocks the character. `course.gltf` must
+  hold exactly `course::triangles` (a test checks; the ignored
+  `write_the_course` rewrites it). **Tests that run the sandbox's
+  crowd set `config.seed`**: without it the crowd differs each run.
+  The flight replay now ends with a walk (re-recorded on Windows).
+- The sandbox's tick is 2.3 ms (0.89 before): separating 100,000
+  monsters. The grid build is single-threaded (0.6 ms).
+- Not yet checked by hand at the machine: walking the course (V, Space,
+  Shift, the ramps, the 45 cm ledge, the thin walls, the tunnel), the
+  crowd parting (C), and a `course.gltf` change applied at R.
+
+**Next: the Phase 14 research (`kiln-audio`)** (ROADMAP's Phase 14:
+research first). Not yet answered: the Phase 10, 11, 12 and 13 hand
+checks (ask the user).
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

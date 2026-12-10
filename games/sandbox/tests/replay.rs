@@ -3,7 +3,8 @@
 //!
 //! `data/flight.replay` is a scripted flight (flying, mouse-look, the
 //! swarm switched on, turning, the mouse freed, the run restarted with
-//! R), recorded on Windows by
+//! R, then a walk on the course among the crowd: V, W, A with Shift and
+//! a jump; Phase 13), recorded on Windows by
 //! `record_the_flight` below. CI replays it on Linux and on Windows and
 //! checks every tick's state hash against the recorded one, then records
 //! the same script afresh and checks that it records the same hashes.
@@ -32,8 +33,8 @@ use std::time::Duration;
 /// The recorded flight.
 const FLIGHT: &[u8] = include_bytes!("data/flight.replay");
 
-/// Frames in the script: about 12 s of play.
-const FRAMES: u64 = 1_200;
+/// Frames in the script: about 15 s of play.
+const FRAMES: u64 = 1_500;
 
 /// Frame times that cycle through 60, 144, 30, 250 and 120 Hz, so frames
 /// run 0, 1 or 2 ticks.
@@ -76,6 +77,19 @@ fn script(i: u64, input: &mut InputState) {
         1000 => {
             input.key_event(Key::D, false);
             input.key_event(Key::Up, false);
+            input.key_event(Key::E, false);
+        }
+        1010 => tap(input, Key::V), // walk (Phase 13)
+        1020 => input.key_event(Key::W, true),
+        1100 => {
+            input.key_event(Key::W, false);
+            input.key_event(Key::A, true);
+            input.key_event(Key::ShiftLeft, true);
+        }
+        1200 => tap(input, Key::Space), // jump
+        1400 => {
+            input.key_event(Key::A, false);
+            input.key_event(Key::ShiftLeft, false);
         }
         _ => {}
     }

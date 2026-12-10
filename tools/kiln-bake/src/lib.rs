@@ -16,6 +16,10 @@
 //! - `.scene` text files, and glTF files whose nodes have a `kind`
 //!   custom property (as `file.gltf#scene`) → scenes: things to spawn
 //!   (D113; the [`scene`] module describes both forms).
+//! - glTF files whose nodes have a `collision` custom property (`true`,
+//!   or `"only"` for shapes that aren't drawn), or whose scene has
+//!   `"collision": "all"` → a collision level as `file.gltf#level`: the
+//!   marked meshes' triangles in world space, in a BVH (D117).
 //! - Any other file → a data asset holding its bytes (levels, tuning
 //!   tables: D106's simulation data).
 //!
@@ -251,6 +255,15 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
             .iter()
             .map(|l| (Name::new(l), l.clone(), AssetKind::Scene)),
     );
+    // glTF files with `collision` nodes make a level each (D117).
+    let mut levels = Vec::new();
+    for m in &models {
+        if let Some(tris) = m.collision_triangles(&mut report.warnings) {
+            let label = format!("{}#level", m.label);
+            names.push((Name::new(&label), label.clone(), AssetKind::Level));
+            levels.push((label, tris, m.content_hash));
+        }
+    }
     names.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for w in names.windows(2) {
         if w[0].0 == w[1].0 {
@@ -358,6 +371,28 @@ pub fn bake(src: &Path, out: &Path, opts: &Options) -> Result<Report, String> {
             Ok(Some(w)) => written.push(w),
             Ok(None) => {}
             Err(e) => report.errors.push((label.clone(), e)),
+        }
+    }
+
+    // Levels: a BVH over each one's triangles (D117).
+    for (label, tris, hash) in &levels {
+        let name = Name::new(label);
+        let key = key_of(&[&hash.to_le_bytes(), b"level"]);
+        if out::existing_key(out, name) == Some(key) {
+            continue;
+        }
+        let level = kiln_physics::Level::build(tris);
+        if level.triangles().len() < tris.len() {
+            report.warnings.push(format!(
+                "{label}: {} degenerate triangles dropped",
+                tris.len() - level.triangles().len()
+            ));
+        }
+        let (nodes, records) = level.to_records();
+        let file = kiln_format::level::write(name, BAKER_VERSION, key, &nodes, &records);
+        match out::write_atomic(&out::path_of(out, name), &file) {
+            Ok(()) => written.push((name, label.clone(), file.len() as u64)),
+            Err(e) => report.errors.push((label.clone(), e.to_string())),
         }
     }
 

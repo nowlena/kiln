@@ -14,6 +14,7 @@ use kiln_format::model::ModelPart;
 use kiln_format::scene::{NodeSource, ParamSource};
 use kiln_format::{Vertex, mesh, model};
 use kiln_math::{Quat, Transform, Vec2, Vec3};
+use kiln_physics::Triangle;
 use std::path::Path;
 
 /// An image a model uses.
@@ -235,7 +236,8 @@ impl Source {
     /// first: for the collision check, before any baking.
     pub fn part_labels(&self) -> Vec<String> {
         let mut out = vec![self.label.clone()];
-        for m in self.doc.meshes() {
+        let hidden = self.collision_only_meshes();
+        for m in self.doc.meshes().filter(|m| !hidden[m.index()]) {
             for p in m.primitives() {
                 out.push(mesh_label(&self.label, m.index(), p.index()));
             }
@@ -271,7 +273,11 @@ impl Source {
             files.push((label, bytes));
         }
         let mut baked_meshes = vec![Vec::new(); self.doc.meshes().len()];
+        let hidden = self.collision_only_meshes();
         for m in self.doc.meshes() {
+            if hidden[m.index()] {
+                continue; // only collides: no mesh file
+            }
             for p in m.primitives() {
                 let label = mesh_label(&self.label, m.index(), p.index());
                 if p.mode() != gltf::mesh::Mode::Triangles {
@@ -311,6 +317,9 @@ impl Source {
             let mut stack: Vec<(gltf::Node<'_>, [[f32; 4]; 4])> =
                 scene.nodes().map(|n| (n, IDENTITY)).collect();
             while let Some((node, parent)) = stack.pop() {
+                if collision_of(&node) == Collision::Only {
+                    continue; // collision only: not drawn
+                }
                 let world = mul(&parent, &node.transform().matrix());
                 if let Some(m) = node.mesh() {
                     let (t, r, s) = decompose(&world);
@@ -404,6 +413,102 @@ impl Source {
             }
         }
         out
+    }
+
+    /// Per mesh: whether only `collision: "only"` branches use it (so it
+    /// isn't drawn and needs no mesh file).
+    fn collision_only_meshes(&self) -> Vec<bool> {
+        let n = self.doc.meshes().len();
+        let (mut drawn, mut only) = (vec![false; n], vec![false; n]);
+        let mut stack: Vec<(gltf::Node<'_>, bool)> = self
+            .doc
+            .scenes()
+            .flat_map(|s| s.nodes())
+            .map(|n| (n, false))
+            .collect();
+        while let Some((node, hidden)) = stack.pop() {
+            let hidden = hidden || collision_of(&node) == Collision::Only;
+            if let Some(m) = node.mesh() {
+                if hidden {
+                    only[m.index()] = true;
+                } else {
+                    drawn[m.index()] = true;
+                }
+            }
+            stack.extend(node.children().map(|c| (c, hidden)));
+        }
+        (0..n).map(|i| only[i] && !drawn[i]).collect()
+    }
+
+    /// The collision triangles (D117) in world space, or `None` if the
+    /// file marks none. A node's `collision` custom property marks its
+    /// meshes and its children's: `true` (drawn too) or `"only"` (it and
+    /// its children left out of the model); `false` unmarks a branch. `"collision": "all"`
+    /// on the glTF scene marks every mesh. Triangles that aren't in
+    /// `Triangles` mode are skipped with a warning.
+    pub fn collision_triangles(&self, warn: &mut Vec<String>) -> Option<Vec<Triangle>> {
+        let scene = self
+            .doc
+            .default_scene()
+            .or_else(|| self.doc.scenes().next())?;
+        let all = scene
+            .extras()
+            .as_ref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+            .and_then(|v| v.get("collision").cloned())
+            .is_some_and(|v| v.as_str() == Some("all") || v.as_bool() == Some(true));
+        let mut marked = all;
+        let mut out = Vec::new();
+        let mut stack: Vec<(gltf::Node<'_>, [[f32; 4]; 4], bool)> =
+            scene.nodes().map(|n| (n, IDENTITY, all)).collect();
+        while let Some((node, parent, inherited)) = stack.pop() {
+            let world = mul(&parent, &node.transform().matrix());
+            let on = match collision_of(&node) {
+                Collision::Unset => inherited,
+                Collision::Off => false,
+                Collision::On | Collision::Only => {
+                    marked = true;
+                    true
+                }
+            };
+            if on && let Some(m) = node.mesh() {
+                for p in m.primitives() {
+                    if p.mode() != gltf::mesh::Mode::Triangles {
+                        warn.push(format!(
+                            "{}: mesh {} primitive {}: {:?} primitives can't collide, skipped",
+                            self.label,
+                            m.index(),
+                            p.index(),
+                            p.mode()
+                        ));
+                        continue;
+                    }
+                    let r = p.reader(|b| self.buffers.get(b.index()).map(Vec::as_slice));
+                    let Some(pos) = r.read_positions() else {
+                        continue;
+                    };
+                    let pos: Vec<Vec3> = pos.map(|v| transform_point(&world, v)).collect();
+                    let n = pos.len();
+                    let indices: Vec<usize> = match r.read_indices() {
+                        Some(i) => i.into_u32().map(|i| i as usize).collect(),
+                        None => (0..n).collect(),
+                    };
+                    if indices.iter().any(|&i| i >= n) {
+                        warn.push(format!(
+                            "{}: mesh {}: bad indices, skipped",
+                            self.label,
+                            m.index()
+                        ));
+                        continue;
+                    }
+                    for t in indices.as_chunks::<3>().0 {
+                        out.push(Triangle::new(pos[t[0]], pos[t[1]], pos[t[2]]));
+                    }
+                }
+            }
+            stack.extend(node.children().map(|c| (c, world, on)));
+        }
+        marked.then_some(out)
     }
 
     fn material(&self, m: &gltf::Material<'_>) -> MaterialInfo {
@@ -566,6 +671,39 @@ const IDENTITY: [[f32; 4]; 4] = [
     [0.0, 0.0, 1.0, 0.0],
     [0.0, 0.0, 0.0, 1.0],
 ];
+
+/// A node's `collision` custom property.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collision {
+    /// Not given: as its parent.
+    Unset,
+    /// `false`.
+    Off,
+    /// `true`: collides and is drawn.
+    On,
+    /// `"only"`: collides, isn't drawn.
+    Only,
+}
+
+fn collision_of(node: &gltf::Node<'_>) -> Collision {
+    let v = node
+        .extras()
+        .as_ref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+        .and_then(|v| v.get("collision").cloned());
+    match v {
+        Some(serde_json::Value::Bool(true)) => Collision::On,
+        Some(serde_json::Value::Bool(false)) => Collision::Off,
+        Some(serde_json::Value::String(s)) if s == "only" => Collision::Only,
+        _ => Collision::Unset,
+    }
+}
+
+/// `m * (p, 1)`, column-major.
+fn transform_point(m: &[[f32; 4]; 4], p: [f32; 3]) -> Vec3 {
+    let r = |i: usize| m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2] + m[3][i];
+    Vec3::new(r(0), r(1), r(2))
+}
 
 /// `a * b`, column-major (`m[column][row]`, as glTF stores them).
 fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {

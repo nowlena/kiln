@@ -52,6 +52,9 @@ pub enum AssetKind {
     /// Things to spawn: kinds, places and parameters, parents first
     /// ([`crate::scene`], D113).
     Scene = 6,
+    /// A static level's collision: a tree of boxes over its triangles
+    /// ([`crate::level`], D117).
+    Level = 7,
 }
 
 impl AssetKind {
@@ -65,6 +68,7 @@ impl AssetKind {
             4 => Some(AssetKind::Model),
             5 => Some(AssetKind::Data),
             6 => Some(AssetKind::Scene),
+            7 => Some(AssetKind::Level),
             _ => None,
         }
     }
@@ -79,6 +83,7 @@ impl AssetKind {
             AssetKind::Model => "model",
             AssetKind::Data => "data",
             AssetKind::Scene => "scene",
+            AssetKind::Level => "level",
         }
     }
 }
@@ -119,6 +124,11 @@ impl SectionKind {
     pub const NAME_TEXT: SectionKind = SectionKind(13);
     /// The UTF-8 those records point into.
     pub const TEXT: SectionKind = SectionKind(14);
+    /// [`LevelNode`](crate::level::LevelNode) records, the root first.
+    pub const LEVEL_NODES: SectionKind = SectionKind(15);
+    /// [`LevelTriangle`](crate::level::LevelTriangle) records, in leaf
+    /// order.
+    pub const LEVEL_TRIANGLES: SectionKind = SectionKind(16);
 }
 
 /// The first 64 bytes of a baked file.

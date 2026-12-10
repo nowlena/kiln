@@ -40,7 +40,8 @@ fn the_sandbox_scene_bakes_and_loads() {
     let out = dir("e2e-baked");
     let report = bake(&sources(), &out, &Options::default()).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.assets, 13);
+    // 13, and Phase 13's course: its (empty) model and its level.
+    assert_eq!(report.assets, 15);
 
     let mut assets = Assets::open(&out).unwrap();
     let crate_ = assets.load_model(Name::new("models/crate.gltf"));
@@ -85,6 +86,29 @@ fn the_sandbox_scene_bakes_and_loads() {
     assert_eq!(scene.nodes[1].parent(), Some(0));
     assert_eq!(west.model(), Name::new("models/crate.gltf"));
 
+    // Phase 13: the course's collision-only mesh is a level (no mesh
+    // file), equal to the one the sandbox builds from the same triangles.
+    let course = assets.load_level(Name::new("levels/course.gltf#level"));
+    assets.wait();
+    let baked = assets.level(course).expect("the course's level");
+    let bin = std::fs::read(sources().join("levels/course.bin")).unwrap();
+    let f: Vec<f32> = bin
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let v = |i: usize| kiln_math::Vec3::new(f[i], f[i + 1], f[i + 2]);
+    let tris: Vec<kiln_physics::Triangle> = (0..f.len() / 9)
+        .map(|t| kiln_physics::Triangle::new(v(t * 9), v(t * 9 + 3), v(t * 9 + 6)))
+        .collect();
+    assert_eq!(*baked, kiln_physics::Level::build(&tris));
+    let mesh = Name::new("levels/course.gltf#mesh/0/0");
+    assert!(
+        !kiln_bake::out::path_of(&out, mesh).exists(),
+        "a mesh file for collision only"
+    );
+
     // With a GPU, the textures arrive too.
     let Ok(gpu) = Gpu::headless() else {
         eprintln!("no GPU: textures not checked");
@@ -101,7 +125,7 @@ fn the_sandbox_scene_bakes_and_loads() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let st = assets.stats();
-    assert_eq!((st.loading, st.ready, st.failed), (0, 12, 0), "{st:?}");
+    assert_eq!((st.loading, st.ready, st.failed), (0, 13, 0), "{st:?}");
     for t in [
         "textures/crate.png",
         "textures/crate_n.png",

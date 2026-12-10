@@ -5,8 +5,8 @@
 //! - [`Arena`]: towers and props spawned from a scene file
 //!   (`levels/arena.scene`, D113) into a `Hierarchy` (D111). Towers put
 //!   their effect on monsters in their radius; G carries one.
-//! - [`save_game`] / [`load_game`]: the camera, the towers and the crowd
-//!   in a save file (numbered fields, D113).
+//! - [`save_game`] / [`load_game`]: the camera, the character, the towers
+//!   and the crowd in a save file (numbered fields, D113).
 
 use kiln::Handle;
 use kiln::assets::SceneView;
@@ -27,12 +27,15 @@ pub const MONSTERS: usize = 100_000;
 /// (D66). Fixed, so the chunks (and the totals) are the same on every
 /// machine (D69).
 pub const MONSTER_CHUNK: usize = 2048;
-/// The crowd wanders inside a square this far from the middle, in metres.
-pub const CROWD_HALF: f32 = 60.0;
+/// The crowd wanders inside a square this far from the middle, in metres:
+/// 0.6 monsters a square metre, loose enough to part round the walking
+/// character (Phase 13).
+pub const CROWD_HALF: f32 = 200.0;
 /// Monsters marked with debug crosses: the first ones of chunk 0.
 const MARKED: usize = 32;
-/// The most effects of one kind at once (about 70,000 poisons are live
-/// in a steady crowd): reserved, so adding never allocates.
+/// The most effects of one kind at once (about 70,000 poisons were live
+/// when the crowd was packed 11× tighter): reserved, so adding never
+/// allocates.
 const MAX_EFFECTS: usize = 262_144;
 /// The most deaths handled in one tick; more wait for the next.
 const MAX_DEATHS: usize = 4096;
@@ -685,6 +688,10 @@ const F_TOWER_POSITION: u32 = 2;
 const F_MONSTERS: u32 = 7;
 const F_TICK: u32 = 8;
 const F_DEATHS: u32 = 9;
+const F_PLAYER_POSITION: u32 = 10;
+const F_PLAYER_VY: u32 = 11;
+const F_PLAYER_GROUNDED: u32 = 12;
+const F_WALKING: u32 = 13;
 
 /// The save game's name check.
 const GAME: Name = name!("sandbox");
@@ -698,9 +705,14 @@ pub struct Saved {
     pub time: f32,
     /// The run's seed.
     pub seed: u64,
+    /// The walking character (Phase 13).
+    pub player: crate::course::Player,
+    /// Whether the camera follows it.
+    pub walking: bool,
 }
 
-/// Writes a save game: the camera, the time and seed, each tower's place
+/// Writes a save game: the camera, the time and seed, the character,
+/// each tower's place
 /// (by its scene record, the id given at save time), and every monster
 /// (their effects in flight are not kept: they would have worn off).
 #[must_use]
@@ -713,7 +725,11 @@ pub fn save_game(saved: &Saved, tick: u64, arena: &Arena, crowd: &Crowd) -> Vec<
         .f32(F_TIME, saved.time)
         .u64(F_SEED, saved.seed)
         .u64(F_TICK, tick)
-        .u64(F_DEATHS, crowd.deaths);
+        .u64(F_DEATHS, crowd.deaths)
+        .vec3(F_PLAYER_POSITION, saved.player.position)
+        .f32(F_PLAYER_VY, saved.player.vy)
+        .u32(F_PLAYER_GROUNDED, u32::from(saved.player.grounded))
+        .u32(F_WALKING, u32::from(saved.walking));
     for (_, t) in arena.towers.iter() {
         // Saved as roots' places: a tower under another node moves with it.
         let p = arena.tree.local(t.node).map_or(Vec3::ZERO, |l| l.position);
@@ -756,6 +772,14 @@ pub fn load_game(
             F_TIME => saved.time = f.f32().unwrap_or(saved.time),
             F_SEED => saved.seed = f.u64().unwrap_or(saved.seed),
             F_DEATHS => crowd.deaths = f.u64().unwrap_or(crowd.deaths),
+            F_PLAYER_POSITION => {
+                saved.player.position = f.vec3().unwrap_or(saved.player.position);
+            }
+            F_PLAYER_VY => saved.player.vy = f.f32().unwrap_or(saved.player.vy),
+            F_PLAYER_GROUNDED => {
+                saved.player.grounded = f.u32().map_or(saved.player.grounded, |v| v != 0);
+            }
+            F_WALKING => saved.walking = f.u32().map_or(saved.walking, |v| v != 0),
             F_TOWER => {
                 let (mut record, mut at) = (None, None);
                 for g in f.message().into_iter().flatten().flatten() {

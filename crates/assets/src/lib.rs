@@ -100,6 +100,17 @@ pub struct SceneTag {
 /// spawners (`kiln_world::Spawners`).
 pub type SceneHandle = Handle<SceneTag>;
 
+/// A collision level in an [`Assets`] store. The type itself is only a
+/// label for [`LevelHandle`].
+#[derive(Debug)]
+pub struct LevelTag {
+    _private: (),
+}
+
+/// Refers to a collision level (`kiln_physics::Level`, D117): a glTF's
+/// collision triangles, baked as `<file>.gltf#level`.
+pub type LevelHandle = Handle<LevelTag>;
+
 /// A set of assets unloaded together: a level's, say. Assets asked for
 /// join the store's current group ([`Assets::set_group`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,6 +233,11 @@ struct Data {
     version: u64,
 }
 
+struct LevelEntry {
+    level: kiln_physics::Level,
+    version: u64,
+}
+
 #[derive(Debug, Clone)]
 struct SceneEntry {
     scene: kiln_format::scene::Scene,
@@ -241,6 +257,7 @@ pub struct Assets {
     models: Pool<Model>,
     data: Pool<Data>,
     scenes: Pool<SceneEntry>,
+    levels: Pool<LevelEntry>,
     /// Sorted by (name, kind).
     entries: Vec<Entry>,
     to_loader: Option<Sender<ToLoader>>,
@@ -365,6 +382,7 @@ impl Assets {
             models: Pool::new(),
             data: Pool::new(),
             scenes: Pool::new(),
+            levels: Pool::new(),
             entries: Vec::new(),
             to_loader,
             from_loader,
@@ -546,6 +564,29 @@ impl Assets {
             })
             .cast();
         self.request(name, AssetKind::Scene, h.to_bits());
+        h
+    }
+
+    /// Asks for a collision level (D117), baked from a glTF's collision
+    /// triangles: name it `<file>.gltf#level`. Levels are simulation
+    /// data: [`wait`] before the first tick that moves against one
+    /// (D106); a changed file arrives as a new
+    /// [`level_version`](Assets::level_version), to apply at a reset.
+    ///
+    /// [`wait`]: Assets::wait
+    pub fn load_level(&mut self, name: Name) -> LevelHandle {
+        if let Some(i) = self.index(name, AssetKind::Level) {
+            return LevelHandle::from_bits(self.entries[i].handle).expect("a stored handle");
+        }
+        let _scope = kiln_alloc::enter(Scope::Assets);
+        let h: LevelHandle = self
+            .levels
+            .insert(LevelEntry {
+                level: kiln_physics::Level::default(),
+                version: 0,
+            })
+            .cast();
+        self.request(name, AssetKind::Level, h.to_bits());
         h
     }
 
@@ -779,6 +820,15 @@ impl Assets {
                 }
                 bytes
             }
+            Payload::Level(new) => {
+                let h = LevelHandle::from_bits(entry.handle).expect("a stored handle");
+                let bytes = new.memory() as u64;
+                if let Some(l) = self.levels.get_mut(h.cast()) {
+                    l.level = new;
+                    l.version += 1;
+                }
+                bytes
+            }
         };
         // Dependencies asked for above may have moved it.
         let i = self.index(name, kind).expect("still there");
@@ -874,7 +924,7 @@ impl Assets {
                     m.version += 1;
                 }
             }
-            AssetKind::Data | AssetKind::Scene => {}
+            AssetKind::Data | AssetKind::Scene | AssetKind::Level => {}
         }
     }
 
@@ -938,6 +988,13 @@ impl Assets {
             AssetKind::Scene => {
                 self.scenes.remove(
                     SceneHandle::from_bits(e.handle)
+                        .expect("a stored handle")
+                        .cast(),
+                );
+            }
+            AssetKind::Level => {
+                self.levels.remove(
+                    LevelHandle::from_bits(e.handle)
                         .expect("a stored handle")
                         .cast(),
                 );
@@ -1007,6 +1064,22 @@ impl Assets {
     #[must_use]
     pub fn scene_version(&self, scene: SceneHandle) -> u64 {
         self.scenes.get(scene.cast()).map_or(0, |s| s.version)
+    }
+
+    /// A collision level, once arrived. `None` while loading, if it
+    /// failed, or for a stale handle.
+    #[must_use]
+    pub fn level(&self, level: LevelHandle) -> Option<&kiln_physics::Level> {
+        let l = self.levels.get(level.cast())?;
+        (l.version > 0).then_some(&l.level)
+    }
+
+    /// Counts up each time the level arrives again (its file changed). A
+    /// game applies a new version at a reset, so replays stay exact
+    /// (D106).
+    #[must_use]
+    pub fn level_version(&self, level: LevelHandle) -> u64 {
+        self.levels.get(level.cast()).map_or(0, |l| l.version)
     }
 
     /// Counts up whenever any asset arrives, fails or leaves.

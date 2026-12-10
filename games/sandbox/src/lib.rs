@@ -17,7 +17,12 @@
 //!   there, F9 pauses, F10 steps one tick (Phase 8, Phase 12);
 //! - G picks up the nearest tower (within 12 m) and carries it; G again
 //!   puts it down. F3 saves the game, F4 loads it, R restarts the run
-//!   (Phase 12).
+//!   (Phase 12);
+//! - V walks the course west of the start (Phase 13, [`course`]): a
+//!   capsule character with a third-person camera, Space to jump, Shift
+//!   to run; stairs, ramps, ledges, thin walls and a low tunnel. The
+//!   crowd pushes apart every tick and blocks the character (and steps
+//!   out of its way); its debug shapes show what the character touches.
 //!
 //! With `KILN_ASSETS=<baked folder>` (bake `games/sandbox/assets/` with
 //! `kiln-bake`), textured crates and potted plants stand where
@@ -35,6 +40,9 @@
 //!   then hashes them and totals their health by chunk, so the result is
 //!   the same on any number of threads (D69); a monster that dies is
 //!   replaced by a new one somewhere else;
+//! - puts the crowd and the character in a grid (D116), pushes the
+//!   monsters apart on the pool (D120) and moves the character with
+//!   `kiln::physics::Mover` (D119);
 //! - writes the crowd's instances (when shown): the GPU blends each one
 //!   between its last two ticks (D112);
 //! - does Phase 3's fake work: sums 100,000 numbers, sorts them in chunks,
@@ -49,7 +57,7 @@
 //! worker.
 //!
 //! The simulation (the camera, the clock, the swarm's settings, the crowd,
-//! the arena) starts over in [`Game::reset`] and is hashed every tick in
+//! the arena, the character) starts over in [`Game::reset`] and is hashed every tick in
 //! [`Game::hash_state`], so a replay can check it (D57, D59); every 5 s
 //! the runtime keeps a [`Snapshot`] of it (D113). The sum, the sorted
 //! numbers and the points are fake work that changes nothing.
@@ -77,7 +85,9 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::PathBuf;
 
+pub mod course;
 mod world;
+use course::{Course, Player};
 use world::{Arena, ArenaScratch, Crowd, CrowdScratch, Saved};
 pub use world::{MONSTERS, Monster};
 
@@ -116,6 +126,8 @@ const CLEARING: f32 = 66.0;
 /// instance's tint is its colour.
 struct Scene {
     instances: Instances,
+    /// The walking character (a stretched ball), written each tick.
+    player: InstanceHandle,
     /// The crowd's instances: one run, rewritten whole (D84).
     crowd: InstanceRun,
     /// Whether the crowd's instances are hidden on the GPU right now.
@@ -125,11 +137,11 @@ struct Scene {
 impl Scene {
     /// The ground, `field` cubes scattered round the clearing, and room
     /// for the crowd.
-    fn new(field: usize, meshes: &mut Meshes) -> Scene {
+    fn new(field: usize, meshes: &mut Meshes, blocks: &[course::Block], player: Vec3) -> Scene {
         let cube = meshes.add(MeshData::cube());
         let ball = meshes.add(MeshData::sphere(10, 6));
         let plane = meshes.add(MeshData::plane(1));
-        let mut instances = Instances::with_capacity(field + MONSTERS + 1);
+        let mut instances = Instances::with_capacity(field + MONSTERS + blocks.len() + 2);
         instances.add(
             plane,
             Instance::new(Vec3::new(0.0, -0.05, 0.0))
@@ -168,10 +180,22 @@ impl Scene {
                     .with_tint(tint),
             );
         }
+        // The walking course (Phase 13): the cube is 1 m on a side.
+        for b in blocks.iter().filter(|b| b.drawn) {
+            instances.add(
+                cube,
+                Instance::new(b.center)
+                    .with_rotation(b.rotation)
+                    .with_scale(b.half * 2.0)
+                    .with_tint(b.color),
+            );
+        }
+        let player = instances.add(ball, player_instance(player));
         // Hidden until C is pressed.
         let crowd = instances.add_run(ball, MONSTERS);
         Scene {
             instances,
+            player,
             crowd,
             crowd_hidden: true,
         }
@@ -211,6 +235,8 @@ pub mod actions {
     pub const SAVE: Action = Action(8);
     /// Read the save game back.
     pub const LOAD: Action = Action(9);
+    /// Walk the course (a third-person character), or fly again.
+    pub const WALK: Action = Action(10);
 }
 use actions::*;
 
@@ -231,6 +257,7 @@ pub fn bindings() -> ActionMap {
         .bind(RESTART, Key::R)
         .bind(SAVE, Key::F3)
         .bind(LOAD, Key::F4)
+        .bind(WALK, Key::V)
         .bind_axis(MOVE_X, Key::A, Key::D)
         .bind_axis(MOVE_Y, Key::Q, Key::E)
         .bind_axis(MOVE_Y, Key::ControlLeft, Key::Space)
@@ -362,6 +389,12 @@ pub struct Sandbox {
     /// The monsters and their effects (D109, D110).
     crowd: Crowd,
     crowd_scratch: CrowdScratch,
+    /// The walking course, the crowd's grid and the character's mover
+    /// (Phase 13).
+    course: Course,
+    /// The character, and whether V put the camera behind it.
+    player: Player,
+    walking: bool,
     /// The towers and props from the scene (D111, D113).
     arena: Arena,
     arena_scratch: ArenaScratch,
@@ -458,6 +491,9 @@ impl Sandbox {
             seed: 0,
             crowd: Crowd::new(),
             crowd_scratch: CrowdScratch::new(),
+            course: Course::new(MONSTERS),
+            player: Player::start(),
+            walking: false,
             arena: Arena::default(),
             arena_scratch: ArenaScratch::default(),
             spawners: world::spawners(),
@@ -570,6 +606,7 @@ impl Sandbox {
         let file = assets.load_data(kiln::name!("data/showcase.txt"));
         // The arena is simulation: it must be here before tick 0 (D106).
         self.level = Some(assets.load_scene(kiln::name!("levels/arena.scene")));
+        self.course.load(&mut assets);
         assets.wait();
         self.assets = assets;
         self.showcase = Some(Showcase {
@@ -603,8 +640,26 @@ impl Sandbox {
         &self.camera
     }
 
-    /// Moves the camera one tick from the actions and the mouse.
-    fn fly(&mut self, ctx: &UpdateCtx<'_>) {
+    /// The walking character after the latest tick.
+    #[must_use]
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+
+    /// Whether the camera follows the character (V).
+    #[must_use]
+    pub fn walking(&self) -> bool {
+        self.walking
+    }
+
+    /// The course: its level, grid and mover.
+    #[must_use]
+    pub fn course(&self) -> &Course {
+        &self.course
+    }
+
+    /// Turns the camera one tick from the mouse and the arrow keys.
+    fn look(&mut self, ctx: &UpdateCtx<'_>) {
         let a = ctx.actions;
         let c = &mut self.camera;
         if ctx.window.mouse_captured {
@@ -614,6 +669,29 @@ impl Sandbox {
         c.yaw += a.axis(TURN) * KEY_TURN * ctx.dt;
         c.pitch += a.axis(PITCH) * KEY_TURN * ctx.dt;
         c.clamp_pitch();
+    }
+
+    /// Where the character wants to go (m/s along the ground, relative to
+    /// the camera's heading) and whether it jumps.
+    fn wish(&self, ctx: &UpdateCtx<'_>) -> (Vec3, bool) {
+        let a = ctx.actions;
+        let speed = if a.is_down(FAST) {
+            course::SPEED.1
+        } else {
+            course::SPEED.0
+        };
+        let flat = a.axis_pair(MOVE_X, MOVE_Z);
+        let (s, co) = sin_cos(self.camera.yaw);
+        let ahead = Vec3::new(-s, 0.0, -co);
+        let wish = (self.camera.right() * flat.x + ahead * flat.y) * speed;
+        (wish, a.axis(MOVE_Y) > 0.5)
+    }
+
+    /// Moves the camera one tick from the actions and the mouse.
+    fn fly(&mut self, ctx: &UpdateCtx<'_>) {
+        self.look(ctx);
+        let a = ctx.actions;
+        let c = &mut self.camera;
         let speed = if a.is_down(FAST) { SPEED.1 } else { SPEED.0 };
         // Walk on the level (like most games), not along the look.
         let flat = a.axis_pair(MOVE_X, MOVE_Z);
@@ -628,6 +706,11 @@ impl Sandbox {
     fn restart(&mut self, seed: u64) {
         self.seed = seed;
         self.crowd.reset(seed);
+        // The baked course as it is now (D106), and the character at the
+        // start.
+        self.course.reset(&self.assets);
+        self.player = Player::start();
+        self.snap_player();
         let scene = self.level.and_then(|h| {
             let v = self.assets.scene_version(h);
             self.assets.scene(h).map(|s| (s, v))
@@ -644,6 +727,8 @@ impl Sandbox {
             camera: self.camera,
             time: self.time,
             seed: self.seed,
+            player: self.player,
+            walking: self.walking,
         };
         let bytes = world::save_game(&saved, tick, &self.arena, &self.crowd);
         self.note.clear();
@@ -673,6 +758,8 @@ impl Sandbox {
             camera: self.camera,
             time: self.time,
             seed: self.seed,
+            player: self.player,
+            walking: self.walking,
         };
         match world::load_game(&bytes, &mut saved, &mut self.arena, &mut self.crowd) {
             Ok(()) => {
@@ -681,7 +768,10 @@ impl Sandbox {
                 self.time = saved.time;
                 self.prev_time = saved.time;
                 self.seed = saved.seed;
+                self.player = saved.player;
+                self.walking = saved.walking;
                 self.snap_crowd = true;
+                self.snap_player();
                 let _ = write!(self.note, "loaded {}", self.save_path.display());
             }
             Err(e) => {
@@ -711,6 +801,25 @@ impl Sandbox {
             }
         }
         self.crowd_scratch.moved.clear();
+    }
+
+    /// The character's instance, written each tick: the GPU blends it
+    /// between ticks (D112).
+    fn write_player(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene
+                .instances
+                .set(scene.player, player_instance(self.player.position));
+        }
+    }
+
+    /// The character's instance jumps at its next write (a restart, a
+    /// loaded game or snapshot).
+    fn snap_player(&mut self) {
+        self.write_player();
+        if let Some(scene) = &mut self.scene {
+            scene.instances.snap(scene.player);
+        }
     }
 
     /// Phase 3's fake work, now on every core: a sum, a sort in chunks,
@@ -861,7 +970,7 @@ impl Sandbox {
         let stats = self.mesh_stats();
         let t = &mut self.text;
         t.clear();
-        let _ = writeln!(t, "kiln sandbox  (Phase 12: world)");
+        let _ = writeln!(t, "kiln sandbox  (Phase 13: physics)");
         let _ = write!(t, "ticks  ");
         debug::write_fixed(t, self.tick_rate.0, 0);
         let _ = write!(t, "/s  alpha ");
@@ -911,6 +1020,29 @@ impl Sandbox {
                 Some(_) => "",
             }
         );
+        let p = self.player;
+        let _ = writeln!(
+            t,
+            "walker {}  at ({:.1}, {:.1}, {:.1}){}  course: {} level",
+            if self.walking {
+                "walking"
+            } else {
+                "standing (V walks)"
+            },
+            p.position.x,
+            p.position.y,
+            p.position.z,
+            if p.grounded {
+                " on the ground"
+            } else {
+                " in the air"
+            },
+            if self.course.is_baked() {
+                "baked"
+            } else {
+                "built"
+            }
+        );
         if !self.arena_problems.is_empty() {
             t.push_str(&self.arena_problems);
         }
@@ -928,6 +1060,7 @@ impl Sandbox {
         let _ = write!(
             t,
             "WASD move  Q/E down/up  Shift fast  arrows turn  T triangles  C crowd\n\
+             V walk the course / fly  (walking: Space jumps, Shift runs)\n\
              G carry a tower  R restart  F3 save game  F4 load it\n\
              F1 overlay  F2 freeze flame chart  F12 write trace\n\
              F5 save replay  F6 replay it  F7 rewind 5 s  F9 pause  F10 step\n{}",
@@ -1043,7 +1176,12 @@ impl Game for Sandbox {
         // new renderer sends them whole, every handle unchanged (D83, D90).
         self.assets.setup_gpu(gpu);
         if self.scene.is_none() {
-            self.scene = Some(Scene::new(self.field, self.assets.meshes_mut()));
+            self.scene = Some(Scene::new(
+                self.field,
+                self.assets.meshes_mut(),
+                &self.course.blocks,
+                self.player.position,
+            ));
         }
         self.renderers = Some(Renderers {
             meshes: MeshRenderer::new(gpu, formats.scene),
@@ -1056,6 +1194,7 @@ impl Game for Sandbox {
     /// Back to the start; the crowd is spawned from `seed`.
     fn reset(&mut self, seed: u64) {
         self.restart(seed);
+        self.walking = false;
         self.camera = start_camera();
         self.prev_camera = self.camera;
         self.time = 0.0;
@@ -1097,7 +1236,14 @@ impl Game for Sandbox {
         if a.was_pressed(LOAD) {
             self.load();
         }
-        self.fly(ctx);
+        if a.was_pressed(WALK) {
+            self.walking = !self.walking;
+        }
+        if self.walking {
+            self.look(ctx);
+        } else {
+            self.fly(ctx);
+        }
         self.time += ctx.dt;
         {
             zone!("sandbox::crowd");
@@ -1112,6 +1258,25 @@ impl Game for Sandbox {
                 &mut self.crowd_scratch,
             );
         }
+        {
+            // Phase 13: the crowd parts, the character walks (D116–D120).
+            zone!("sandbox::physics");
+            let (wish, jump) = self.wish(ctx);
+            self.course.tick(
+                ctx.jobs,
+                &mut self.crowd,
+                &mut self.player,
+                (self.walking, wish, jump),
+                ctx.dt,
+            );
+        }
+        if self.walking {
+            // Third person: behind the character, along the look.
+            let target = self.player.position + Vec3::new(0.0, 0.7, 0.0);
+            self.camera.position = self.course.eye(target, self.camera.forward());
+            self.course.debug_shapes(&self.player);
+        }
+        self.write_player();
         self.write_crowd(ctx.jobs);
         self.fake_work(ctx.jobs, ctx.tick);
         self.debug_shapes();
@@ -1127,6 +1292,10 @@ impl Game for Sandbox {
         h.write_usize(self.count);
         h.write_bool(self.show_triangles);
         h.write_u64(self.seed);
+        h.write_vec3(self.player.position);
+        h.write_f32(self.player.vy);
+        h.write_bool(self.player.grounded);
+        h.write_bool(self.walking);
         self.crowd.hash_into(h);
         self.arena.hash_into(h);
     }
@@ -1143,6 +1312,7 @@ impl Game for Sandbox {
             self.show_triangles,
             self.seed,
         ));
+        s.save(&(self.player, self.walking));
         s.save(&self.crowd);
         s.save(&self.arena);
         true
@@ -1168,9 +1338,13 @@ impl Game for Sandbox {
             self.show_triangles,
             self.seed,
         ) = v;
+        let mut walk = (self.player, self.walking);
+        s.load(&mut walk);
+        (self.player, self.walking) = walk;
         s.load(&mut self.crowd);
         s.load(&mut self.arena);
         self.snap_crowd = true;
+        self.snap_player();
     }
 
     fn render(&mut self, ctx: &mut RenderCtx<'_>) {
@@ -1219,6 +1393,13 @@ impl Game for Sandbox {
             ctx.gpu.simulate_loss();
         }
     }
+}
+
+/// The character as drawn: a ball stretched to its capsule's size.
+fn player_instance(at: Vec3) -> Instance {
+    Instance::new(at)
+        .with_scale(Vec3::new(0.7, 1.8, 0.7))
+        .with_tint(Color::rgb(255, 200, 60))
 }
 
 /// The middle of cube (`i`, `j`) of the grid.

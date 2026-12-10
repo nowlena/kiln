@@ -57,8 +57,9 @@ mod overlay;
 
 pub use draw::{
     CHAR_CAPACITY, DrawStats, LINE_CAPACITY, SHAPE_CAPACITY, TEXT_CAPACITY, aabb, arrow, axes,
-    begin_tick, cross, end_tick, flush_thread, line, obb, reserve_main_thread, reserve_thread,
-    screen_line, screen_rect, screen_rect_outline, screen_text, sphere, stats, text,
+    begin_tick, capsule, circle, cross, end_tick, flush_thread, line, obb, reserve_main_thread,
+    reserve_thread, screen_line, screen_rect, screen_rect_outline, screen_text, sphere, stats,
+    text,
 };
 pub use num::{MAX_DECIMALS, write_fixed};
 pub use overlay::{FrameInfo, GRAPH_FRAMES, Overlay, Sample};

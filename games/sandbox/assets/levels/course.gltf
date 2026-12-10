@@ -1,0 +1,13 @@
+{
+  "asset": { "version": "2.0", "generator": "kiln sandbox: games/sandbox/src/course.rs" },
+  "scene": 0,
+  "scenes": [{ "nodes": [0] }],
+  "nodes": [{ "name": "collision", "mesh": 0, "extras": { "collision": "only" } }],
+  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+  "buffers": [{ "uri": "course.bin", "byteLength": 14688 }],
+  "bufferViews": [{ "buffer": 0, "byteLength": 14688 }],
+  "accessors": [{
+    "bufferView": 0, "componentType": 5126, "count": 1224, "type": "VEC3",
+    "min": [-66.5, -1.0, -66.5], "max": [66.5, 3.0, 66.5]
+  }]
+}

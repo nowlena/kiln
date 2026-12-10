@@ -13,6 +13,8 @@ publish.workspace = true
 kiln-core.workspace = true
 kiln-math.workspace = true
 kiln-format.workspace = true
+# Builds collision levels (D117); without `debug-draw`, so no GPU crate.
+kiln-physics.workspace = true
 # glTF 2.0 and .glb (D104). No `import` feature: it pulls in the `image`
 # crate; the baker reads buffers and images itself.
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength"] }

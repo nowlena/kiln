@@ -1,0 +1,44 @@
+[package]
+name = "kiln-physics"
+description = "Collision and movement: shapes and exact sweeps, a grid for moving things, a BVH for the level, the character mover, crowd separation (Phase 13, D116-D121)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+kiln-math.workspace = true
+# Pairs and crowd separation on the job pool (D116, D120).
+kiln-jobs.workspace = true
+# The baked level's records (D117).
+kiln-format.workspace = true
+# Debug draw for shapes, contacts and sweeps; only with `debug-draw`, so
+# the baker (which builds levels) doesn't pull in the renderer.
+kiln-debug = { workspace = true, optional = true }
+
+[features]
+# `kiln_physics::draw` draws through kiln-debug. Off, its functions are
+# empty. The `kiln` crate turns it on with its own `debug-draw`.
+debug-draw = ["dep:kiln-debug", "kiln-debug/enabled"]
+
+[dev-dependencies]
+kiln-alloc = { workspace = true, features = ["mimalloc"] }
+kiln-core.workspace = true
+
+# `cargo bench -p kiln-physics`: pairs, queries, rays and sweeps against a
+# level, the mover at three speeds, crowd separation on 1-8 threads
+# (ROADMAP Phase 13's "Measure it"). Run it under x86-64-v3 too (D80).
+[[bench]]
+name = "physics"
+harness = false
+
+# Counts every allocation a tick of grid, level and mover work makes:
+# 0 once reserved. Its own program: libtest's threads allocate (Phase 3).
+[[test]]
+name = "zero_alloc"
+harness = false
+
+[lints]
+workspace = true

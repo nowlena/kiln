@@ -117,7 +117,7 @@ edit-to-run time checked against its budget (D28).
 | 10 | 3D meshes | Lit, depth-tested meshes, 100,000 instances culled and drawn by the GPU. **Done** |
 | 11 | `kiln-bake` + `kiln-assets` | glTF and textures, baked offline, loaded in the background, hot-reloaded. **Done** |
 | 12 | `kiln-world` | Entities, scenes, save and load; rewinding replays. **Done** |
-| 13 | `kiln-physics` | Collision, ray casts, a character controller |
+| 13 | `kiln-physics` | Collision, ray casts, a character controller, crowds that part. **Done** |
 | 13b | `kiln-nav` | Pathfinding: monsters walk around walls, click to move (after Phase 15: the shoot-'em-up doesn't need it, the tower defense does) |
 | 14 | `kiln-audio` | Mixed, positional sound |
 | 15 | First game | A small complete game: a vertical shoot-'em-up |
@@ -881,11 +881,11 @@ the shoot-'em-up (Phase 15).
 
 ---
 
-## Phase 13: `kiln-physics`: collision and movement (research done, build next)
+## Phase 13: `kiln-physics`: collision and movement (done)
 
 Things touching, rays hitting walls, and a character walking a level
 without passing through it. Research and evidence: `docs/DECISIONS.md`,
-D116–D121.
+D116–D121 (research) and D122–D123 (the build and its measurements).
 
 **Engine ideas:**
 - **No physics world.** The game's stores (Phase 12) hold its things.
@@ -902,59 +902,52 @@ D116–D121.
   move and stops at the first touch, so no speed can carry it through
   a wall (D119).
 
-**Research decided** (numbers in DECISIONS):
-- **D116: a uniform grid over X and Z, rebuilt each tick** (counting
-  sort; dense cells when compact, sorted cell keys when sparse). Every
-  pair among 10,000 moving bodies: 248 µs (151 µs on the job pool);
-  100,000: 2.6 ms (1.0 ms). 2.6–2.8× faster than the dynamic tree
-  rapier, Box2D and Jolt use; sort-and-sweep and hashed cells lose
-  too. Shoot-'em-up: 10,000 bullets against 1,000 enemies in 77 µs when
-  the bullets are gridded and the enemies ask (brute force: 6.8 ms).
-- **D117: the level is a binary BVH over its triangles** (binned SAH,
-  32-byte nodes): rays 260–520 ns, the same as parry's `TriMesh`. Baked
-  by `kiln-bake`; built at run time for generated maps (5–15 ms).
-- **D118: shapes:** sphere, capsule, oriented box, static triangles,
-  with exact sweeps (no iteration, plain arithmetic). Convex hulls and
-  height fields wait for a game that needs them.
-- **D119: the character controller sweeps and slides** (up to 4
-  times, a 1 cm skin, then a recovery step): 3–6 µs a move, never
-  tunnelled at 6, 40 or 150 m/s. rapier's controller: 44–90 µs.
-  Box2D's plane-solver design (as ported) tested 2–3× more triangles.
-- **D120: no rigid-body solver now.** Crowds push apart on the job
-  pool (10,000 monsters: 0.24 ms a tick; rapier's full step for the
-  same balls: 9.1 ms). rapier with `enhanced-determinism` is the option
-  if a game ever needs stacking, joints or ragdolls.
-- **D121: determinism:** `+ − × ÷` and `sqrt` only, results in grid
-  then chunk order. The research's hashes matched on Linux and Windows,
-  `native` and `x86-64-v3`, 1 and 8 threads.
+**Built:**
+- **`kiln-physics`** (new): shapes (sphere, capsule, oriented box,
+  triangle) with exact rays and sweeps; `Grid` (bodies are upright
+  capsules; every touching pair on one thread or the pool; what touches
+  a body, what is in a tower's reach, in a box, along a shot; sweeps;
+  `separate`, which pushes a crowd apart); `Level` (a tree of boxes
+  over the triangles: rays, line of sight, sweeps, contacts); `Mover`
+  (the character: sweep and slide, steps up to 35 cm, slopes up to
+  50°, snapping down slopes and stairs, gravity and jumps left to the
+  game; blocked by the level and by the grid's bodies); `draw` (debug
+  shapes for all of them).
+- **Baked levels:** glTF nodes with a `collision` custom property (from
+  Blender: `true`, or `"only"` for shapes that aren't drawn) bake into
+  `file.gltf#level` (`kiln-format`, `kiln-bake`); `assets.load_level`
+  loads one, checked and built on the loader thread; a saved change
+  arrives as a new version, applied at a reset.
+- **Tests:** every exact test against slow sampling and brute force;
+  the grid's answers the same in both layouts and on 1–8 threads; a
+  golden hash of crowds and walkers on a generated level, the same on
+  Linux and Windows; 0 allocations a tick.
+- **Sandbox:** **V** walks the course beside the start (stairs, ramps
+  of 20°, 40° and 55°, ledges, a zig-zag of 5 cm walls, a low tunnel,
+  pillars) with a third-person camera; **Space** jumps, **Shift** runs.
+  The 100,000 monsters push apart every tick and block the character,
+  and step out of its way (**C** shows them). The recorded flight now
+  ends with a walk, and replays exactly on Linux and Windows.
 
-**Steps:**
-1. `kiln-physics`: shapes and their tests (overlap, closest points,
-   rays, sweeps), with randomized property tests against brute force
-   and slow reference versions.
-2. `Grid`: build (dense or sorted), pairs (one thread or the pool),
-   radius, segment and box queries; 0 allocations a tick.
-3. `Level`: the BVH build, rays, overlaps, sweeps, touching planes; a
-   baked kind in `kiln-format` and `kiln-bake` (collision meshes from
-   glTF), hot reload.
-4. The mover: sweep and slide, recovery, ground probe, slope limit,
-   steps, snapping, hits list; blocking against a grid of moving
-   things.
-5. `separate` for crowds; debug draw for every shape, contact and
-   sweep (`kiln-debug`).
-6. The sandbox: a walkable character (third-person camera) on a baked
-   level with stairs, ramps and thin walls; the crowd pushes apart and
-   blocks the player; a golden hash of a scripted run checked on Linux
-   and Windows, on 1–8 threads.
+**Measured (D123):**
+- Every touching pair among 10,000 bodies: 0.26 ms (0.16 ms on the job
+  pool); 100,000: 3.0 ms (1.15 ms). 5–18% over the research, because
+  bodies are capsules now (things on different floors don't touch).
+- Rays against a 138,000-triangle level: 270–530 ns; a character's
+  sweep under 1 µs.
+- The character: 3.2 µs a move walking, 5.5 at a dash, 7.6 at 150 m/s;
+  **never through a wall or floor, never ending deep** in 540,000
+  moves.
+- Crowds: 10,000 monsters pushed apart in 0.28 ms a tick on the pool;
+  100,000 in 1.9 ms. The sandbox's tick went 0.89 → 2.3 ms for that.
+- Edit-to-run 0.45–0.82 s (budgets 2 s and 5 s).
 
-**Measure it:** pairs at 1,000 / 10,000 / 100,000 (packed and sparse);
-rays and sweeps per second against a baked level; mover µs per move and
-tunnelling counts at walk, dash and extreme speeds; crowd separation
-per tick on 1–8 threads; all on `x86-64-v3` (D80).
-
-**Done when:** a character walks around a baked level without
-tunnelling through walls, identically in a replay on both operating
-systems.
+**For later:** a parallel grid build (0.6 ms of the 100,000-monster
+tick is one thread); a leaner grid entry for 2D games if the
+shoot-'em-up's bullets show up in its profile (D123); convex hulls,
+height fields and a 4-wide tree when a game needs them (D117, D118);
+rapier with `enhanced-determinism` if a game ever needs stacking or
+ragdolls (D120).
 
 ---
 

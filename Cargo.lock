@@ -983,6 +983,7 @@ dependencies = [
  "kiln-input",
  "kiln-jobs",
  "kiln-math",
+ "kiln-physics",
  "kiln-platform",
  "kiln-render",
  "kiln-replay",
@@ -1008,6 +1009,7 @@ dependencies = [
  "kiln-core",
  "kiln-format",
  "kiln-math",
+ "kiln-physics",
  "kiln-render",
  "kiln-trace",
 ]
@@ -1024,6 +1026,7 @@ dependencies = [
  "kiln-core",
  "kiln-format",
  "kiln-math",
+ "kiln-physics",
  "kiln-render",
  "meshopt",
  "notify",
@@ -1081,6 +1084,18 @@ dependencies = [
 [[package]]
 name = "kiln-math"
 version = "0.1.0"
+
+[[package]]
+name = "kiln-physics"
+version = "0.1.0"
+dependencies = [
+ "kiln-alloc",
+ "kiln-core",
+ "kiln-debug",
+ "kiln-format",
+ "kiln-jobs",
+ "kiln-math",
+]
 
 [[package]]
 name = "kiln-platform"

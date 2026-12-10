@@ -59,11 +59,16 @@ pub(crate) enum ToLoader {
 /// An asset, ready for the main thread to install.
 pub(crate) enum Payload {
     Texture(PendingTexture, Ticket),
-    Mesh { data: MeshData, material: Name },
+    Mesh {
+        data: MeshData,
+        material: Name,
+    },
     Material(MaterialInfo),
     Model(Vec<ModelPart>),
     Data(Vec<u8>),
     Scene(kiln_format::scene::Scene),
+    /// Checked and built on the loader thread.
+    Level(kiln_physics::Level),
 }
 
 /// To the main thread.
@@ -330,6 +335,10 @@ impl Loader {
             AssetKind::Data => Payload::Data(file.section(SectionKind::DATA).map_err(e)?.to_vec()),
             AssetKind::Scene => {
                 Payload::Scene(kiln_format::scene::read(&file).map_err(e)?.to_owned())
+            }
+            AssetKind::Level => {
+                let (nodes, tris) = kiln_format::level::read(&file).map_err(e)?;
+                Payload::Level(kiln_physics::Level::from_records(nodes, tris).map_err(e)?)
             }
         })
     }

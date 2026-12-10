@@ -19,6 +19,7 @@ kiln-replay.workspace = true
 kiln-jobs.workspace = true
 kiln-runtime.workspace = true
 kiln-world.workspace = true
+kiln-physics.workspace = true
 
 [features]
 default = ["trace", "mimalloc", "debug-draw"]
@@ -27,7 +28,7 @@ default = ["trace", "mimalloc", "debug-draw"]
 trace = ["kiln-trace/enabled", "kiln-jobs/trace"]
 # `kiln::debug::line(..)` and the other debug-draw calls. Off, they compile
 # to nothing (D53).
-debug-draw = ["kiln-debug/enabled"]
+debug-draw = ["kiln-debug/enabled", "kiln-physics/debug-draw"]
 # kiln-alloc counts over mimalloc (docs/DECISIONS.md D16, D26). Off: over the
 # system allocator.
 mimalloc = ["kiln-alloc/mimalloc"]

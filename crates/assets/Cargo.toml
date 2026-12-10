@@ -9,6 +9,7 @@ publish.workspace = true
 kiln-core.workspace = true
 kiln-math.workspace = true
 kiln-format.workspace = true
+kiln-physics.workspace = true
 kiln-render.workspace = true
 kiln-trace.workspace = true
 kiln-alloc.workspace = true

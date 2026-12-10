@@ -62,7 +62,9 @@ fn main() {
     sandbox.show_triangles(true);
     sandbox.set_field(FIELD);
     // The sandbox's own config: the overlay is shown.
-    let config = sandbox::config();
+    // A fixed seed: the same crowd round the walking character each run.
+    let mut config = sandbox::config();
+    config.seed = Some(0x5EED);
     assert!(config.overlay);
     let mut runner = Runner::new(&config, &mut sandbox);
     let export_dir: PathBuf = std::env::temp_dir();
@@ -70,7 +72,8 @@ fn main() {
     if let (Some(g), Some(t)) = (&gpu, &target) {
         runner.start(g, t.format());
     }
-    // Flying forward and looking around, with the mouse captured.
+    // Flying forward and looking around, with the mouse captured; then
+    // walking (V).
     let mut input = InputState::default();
     input.key_event(Key::W, true);
     input.key_event(Key::ShiftLeft, true);
@@ -96,6 +99,9 @@ fn main() {
         // rewritten on the pool and re-sent every frame (D84), then hidden
         // again. (Not for the whole run: llvmpipe draws them slowly.)
         input.key_event(Key::C, i == CROWD_FRAMES.0 || i == CROWD_FRAMES.1);
+        // V: the character walks (Phase 13: the mover against the course
+        // and the crowd's grid, and their debug shapes) from early on.
+        input.key_event(Key::V, i == 2);
         {
             let t = target.as_ref().map(Offscreen::target);
             let mut frame = Frame::headless(&input, gpu.as_ref(), t, window, dt, i);
@@ -166,7 +172,12 @@ fn main() {
     if gpu.is_some() {
         // The meshes drew, and the GPU's counts came back (D74).
         let stats = sandbox.mesh_stats();
-        assert_eq!(stats.instances as usize, 1 + FIELD + sandbox::MONSTERS);
+        // The ground, the field, the course's boxes, the character, the crowd.
+        let blocks = sandbox::course::blocks().iter().filter(|b| b.drawn).count();
+        assert_eq!(
+            stats.instances as usize,
+            1 + FIELD + blocks + 1 + sandbox::MONSTERS
+        );
         assert!(stats.visible > 0 && stats.triangles > 0, "{stats:?}");
         assert_eq!(stats.batches, 3, "cubes, the crowd's balls, the ground");
     }
@@ -174,14 +185,15 @@ fn main() {
     let frames = AllocSummary::WARM_UP + CHECKED;
     let expected = u128::from(frames) * dt.as_nanos() * 60 / 1_000_000_000;
     assert_eq!(u128::from(ticks), expected);
-    // Each tick flew 24 m/s × 1/60 s on the level, whichever way it faced.
-    let start = kiln::math::Vec3::new(0.0, 3.0, 28.0);
-    let flown = (sandbox.camera().position - start).length();
+    // From the third frame the character ran north (W + Shift: 9 m/s)
+    // from the start; monsters in the way may slow it, never speed it.
+    assert!(sandbox.walking());
+    let walked = sandbox::course::START.z - sandbox.player().position.z;
     #[allow(clippy::cast_precision_loss, reason = "a small count")]
-    let want = ticks as f32 * 24.0 / 60.0;
+    let most = ticks as f32 * sandbox::course::SPEED.1 / 60.0;
     assert!(
-        (flown - want).abs() < 0.01,
-        "flew {flown} m in {ticks} ticks, expected {want}"
+        walked <= most + 0.01 && walked > most * 0.5,
+        "walked {walked} m in {ticks} ticks, at most {most}"
     );
     let (low, high) = summary.renderer;
     if gpu.is_some() {
@@ -199,8 +211,11 @@ fn main() {
         first.sort_unstable();
         second.sort_unstable();
         let (m1, m2) = (first[first.len() / 2], second[second.len() / 2]);
+        // Within the drift upload sizes make (below): the walking
+        // character's debug shapes vary with what is near it. A leak would
+        // grow every frame.
         assert!(
-            m2 <= m1,
+            m2 <= m1 + 4,
             "wgpu's typical allocations per frame grew from {m1} to {m2}"
         );
         // wgpu's count also moves with how much a frame uploads (its

@@ -56,9 +56,17 @@
 //! a placeholder until they arrive, and swapped in while the game runs
 //! when their source file is saved.
 //!
+//! [`physics`] answers the questions a game's own stores ask each tick
+//! (D116): which of these things touch (a grid of the many, rebuilt every
+//! tick), what a ray or a sweep meets in the level (a BVH, baked from a
+//! glTF's `collision` nodes), and where a walking character ends up
+//! (`physics::Mover`: sweep and slide, steps, slopes, never through a
+//! wall). There is no physics world to keep in step.
+//!
 //! ## Features
 //! - `trace` (on): profiling zones and counters, and the job workers' rows.
-//! - `debug-draw` (on): the `kiln::debug` drawing calls.
+//! - `debug-draw` (on): the `kiln::debug` drawing calls, and
+//!   `kiln::physics::draw`.
 //! - `mimalloc` (on): the fast allocator under the counting one.
 //! - `alloc-backtraces`: "who allocated?" reports.
 //!
@@ -70,6 +78,7 @@ pub use kiln_debug as debug;
 pub use kiln_input as input;
 pub use kiln_jobs as jobs;
 pub use kiln_math as math;
+pub use kiln_physics as physics;
 pub use kiln_platform as platform;
 pub use kiln_render as render;
 pub use kiln_replay as replay;
