@@ -8301,3 +8301,368 @@ Data edits (the level or patterns file, with `kiln-bake --watch` and
 (the user's choice), more than one level, a high-score name entry
 (scores are kept by value only), rebinding keys in the game
 (they are actions, so it is possible later).
+
+---
+
+## D140. Navigation data: one grid of walkable spans, built at run time; no navmesh
+
+*2026-12-10, Phase 13b research.*
+
+**Question:** what do monsters find their way on? The tower defense
+needs a grid it can change whenever a tower goes down; the action RPG
+needs walls, rooms, ramps and floors above floors in a baked level. The
+candidates: a **navmesh** (convex polygons over the walkable ground, what
+Unity, Unreal and Godot build with Recast), or a **2.5D grid of
+"spans"** (per ground cell, every height where an agent can stand, each
+linked to the spans it can step to in the four neighbouring cells: Recast's
+own intermediate "compact heightfield").
+
+**Evidence** (scratch program `nav`, module `level`: release, thin LTO,
+mimalloc, `x86-64-v3`; `native` measured within noise of it. The levels
+are generated dungeons: 12 m rooms with a 2.5 m door in every inner wall,
+three pillars and sometimes a short wall per room, and in the "2 floors"
+version a walkway at 4 m over two columns of rooms, reached by a 30°
+ramp. The agent: radius 0.4 m, height 1.8 m, climbs 0.4 m. Navmeshes
+by **rerecast 0.5.1**, a pure-Rust port of Recast checked against the
+C++ output; shortest paths by **polyanya 0.18**, an exact any-angle
+search on that navmesh.)
+
+Baking (one thread, ms):
+
+| Level | Triangles | Cell | rasterize + filter | compact + erode | regions | contours + polygons | detail | **navmesh total** | spans (walkable) | polygons |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 60 m | 2,270 | 0.2 m | 5.8 | 2.6 | 6.0 | 2.4 | 1.1 | 18 | 86,621 (65,054) | 530 |
+| 60 m | 2,270 | 0.4 m | 1.3 | 0.7 | 1.2 | 4.6 | 0.4 | 8 | 19,325 (15,552) | 417 |
+| 120 m, 2 floors | 8,992 | 0.2 m | 17.4 | 10.8 | 19.0 | 12.7 | 4.0 | 64 | 378,472 (297,565) | 2,294 |
+| 120 m, 2 floors | 8,992 | 0.4 m | 5.2 | 3.4 | 5.1 | 23.8 | 2.0 | 39 | 87,474 (72,004) | 1,900 |
+
+The same spans **built from kiln-physics instead** (`Level::build` on
+the triangles; per 0.4 m column, rays straight down find every upward
+surface, an upright capsule the agent's size tests the room above each,
+and neighbouring floors link when they differ by at most the climb):
+
+| Level | Cell | rerecast, to eroded spans | **kiln-physics, rays + capsules** (one thread) | walkable spans: rerecast / physics | columns with 2+ floors |
+|---|---|---|---|---|---|
+| 60 m, 2 floors | 0.4 m | 4.5 ms | 9 ms | 18,457 / 22,176 | 2,630 |
+| 120 m, 2 floors | 0.4 m | 9.2 ms | 36 ms | 72,004 / 83,829 | 6,962 |
+| 120 m, 2 floors | 0.5 m | 7.1 ms | 24 ms | 44,587 / 52,342 | 4,310 |
+| 240 m, 2 floors | 0.4 m | 36.9 ms | 135 ms | 272,047 / 322,540 | 15,612 |
+
+- **The physics build finds 16–18% more ground** because it tests the
+  agent's real capsule; Recast rounds the radius up to whole voxels and
+  a wall's voxels reach past its face.
+- **With the same agent, rerecast's spans had no way up the ramp**
+  (0 of 8,630 walkway spans reached from the ground); the physics
+  build reached all 8,857. At 0.4 m cells a 30° ramp rises 0.23 m a
+  cell, and Recast's ledge filter compares a span's highest and lowest
+  neighbours (0.46 m) with the climb (0.4 m): every ramp span is
+  dropped. Recast's climb must be tuned against its cell size; the
+  physics build checks each step as the character makes it.
+- **It agrees with the character controller by construction**: the
+  same `Level`, the same capsule. A navmesh is a second model of the
+  world that can disagree with the collision one (doorways it thinks
+  open, ledges it thinks closed).
+
+Finding the way (D141–D143 have the details): over the **navmesh's
+polygons**, a field from the player costs 20 µs (60 m) to 92 µs (120 m)
+for the whole level, against 275–1,239 µs over 0.4 m spans: polygons
+are 40× fewer. But **the paths were no better**: monsters following the
+polygon field, each straightening its next 4–16 polygons with the
+funnel algorithm, came out 1.5–3.3% longer than the shortest path
+(worst 1.18–1.31×); following the span field with a look-ahead, 1.6–2.6%
+(worst 1.18–1.24×). The polygon field picks its corridor by centre-to-
+centre distances, which the funnel can only straighten, not correct.
+And **walking a navmesh is fragile**: moving an agent from polygon to
+polygon (Detour's `moveAlongSurface`) met three separate bugs in the
+scratch (corners an agent stood on, crossings at a vertex within 0.6 mm,
+a 1e-4 tolerance) and still lost 17–39% of the agents; the span
+walker, 30 lines, lost none of 3,000.
+
+**Memory:** spans need ~8 bytes each in a packed layout (height `u16`,
+four 6-bit links to the neighbour column's layer, as Recast packs them,
+plus a column table): 0.7 MB for the 120 m level at 0.4 m; a field over
+it 8 bytes a span more while in use.
+
+**Sources:** Recast and Detour (Mikko Mononen), the compact heightfield
+and the funnel ("simple stupid funnel algorithm", 2010):
+<https://github.com/recastnavigation/recastnavigation>; rerecast:
+<https://github.com/janhohenheim/rerecast>; polyanya (Cui, Harabor,
+Grastien 2017), Rust port <https://github.com/vleue/polyanya>.
+
+**Decision:**
+- **`kiln-nav` works on one data structure, a `NavGrid` of spans**:
+  columns over X/Z at a cell size the game picks (0.4–0.5 m for
+  people-sized agents; the tower defense's own tile size), any number of
+  spans per column, each with four links. **A flat grid is the special
+  case of one span per column**, so the tower defense and the 3D game
+  share every algorithm. A span can be closed and reopened (a tower, a
+  door) without rebuilding anything.
+- **Built at run time, not baked:** flat grids from the game's own
+  cells; 3D grids from the physics `Level` (D117) with the agent's
+  radius, height, climb and slope, its rows split over the job pool.
+  The level is already loaded or generated; the grid follows from it,
+  before tick 0 (D106), and is the same bits on every machine (only
+  rays and capsule tests, D121). A baked format can come later if a
+  level's build gets slow.
+- **No navmesh, no Recast in the engine.** rerecast + polyanya stay the
+  measured alternative if a game ever needs kilometre-sized open
+  worlds (where 40× fewer nodes would matter more than path quality)
+  or links a grid can't express.
+
+---
+
+## D141. Fields: 8-way Dijkstra with whole-number costs, a bucket queue, arrows written as cells settle
+
+*2026-12-10, Phase 13b research.*
+
+**Question:** how is a field (every cell's distance to the goal, and
+which way to step) built, and how fast? Many monsters with one goal
+read one field instead of each searching for itself.
+
+**Evidence** (module `td`; tower-defense maps with a 1-cell wall
+border; "random 35%" places towers at random cells until 35% are taken,
+never blocking; "serpentine" is the longest possible maze. **Each
+timing rotates over 8 maps and goals**: run on one map 50 times, the
+branch predictor learns the whole maze and small random maps measured
+6–9× too fast (1.2 ns a cell at 64×64, 9–12 ns from 112×112). µs, best
+/ median):
+
+| Map | Cells | BFS, 4-way | Dijkstra 8-way, binary heap | **Dijkstra 8-way, Dial's buckets** | + arrows pass | Fast marching (eikonal) | `pathfinding` 4.17 `dijkstra_all` |
+|---|---|---|---|---|---|---|---|
+| open 32×24 | 768 | 1.2 / 1.3 | 12.4 / 13.8 | 4.0 / 4.3 | +6.1 | 12.5 / 15.9 | 41 |
+| open 64×64 | 4,096 | 7.0 / 7.6 | 77.7 / 80.6 | 21.5 / 24.0 | +32.7 | 91.2 / 99.5 | 220 |
+| random 35% 64×64 | 2,459 | 32.2 / 35.9 | 72.1 / 79.4 | 47.8 / 55.2 | +37.5 | 110.9 / 122.2 | 149 |
+| random 35% 128×128 | 9,938 | 123.7 / 131.4 | 277.1 / 285.9 | 167.9 / 183.6 | +135.2 | 413.5 / 441.4 | 550 |
+| random 35% 256×256 | 40,083 | 517.3 / 550.0 | 1,163 / 1,205 | 701.7 / 773.2 | +547.9 | 1,693 / 1,757 | 2,200 |
+| serpentine 256×256 | 33,400 | 49.6 / 56.5 | 215.1 / 270.1 | 281.3 / 293.8 | +130.1 | 287.0 / 382.0 | 924 |
+
+- **Mispredicted branches dominate** on mazes (13 ns a cell for BFS
+  against 1.5 on an open map). Writing every neighbour into the queue
+  and counting it only if it is new (`q[len] = n; len += fresh`), with
+  walls pre-marked in the distance array: random 256×256 518 → 95 µs,
+  64×64 29 → 5.6 µs; open and serpentine maps 1.6–2× slower (24 → 39,
+  38 → 74 µs). **~2.4 ns a cell on every map**: a flat worst case.
+- The same for 8-way Dijkstra, writing each cell's arrow (toward the
+  neighbour it was reached from) as it is relaxed instead of a pass
+  after: random 64×64 75 → 51 µs, 256×256 1,302 → 891 µs; open 256×256
+  770 → 923 µs. A power-of-two bucket ring (no division) and 8 buckets
+  instead of 2,048 changed nothing.
+- **8-way BFS** (a diagonal costs the same as a step): 2× faster than
+  8-way Dijkstra (458 µs at random 256×256) but monsters' worst paths
+  were 10–18% long against 6–8% (D142).
+- `pathfinding` (a general graph library: `HashMap` results, a `Vec`
+  per expanded node) is 3–6× slower than Dial.
+- **Several fields at once on the job pool** (8 goals, random 128×128):
+  1,212 µs on 1 thread, 709 on 2, 371 on 4, 225 on 8 (5.4×).
+- **Over 3D spans** (D140's 120 m level, 2 floors, 0.4 m): the whole
+  level 1,239 µs; **within 40–45 m of the player 190–505 µs** (11,000–
+  24,000 spans), stopping when the next bucket is past the limit and
+  resetting only the spans the last field touched.
+- `native` (AVX-512) and `x86-64-v3` match within noise.
+
+**Decision:**
+- **8-way Dijkstra over spans, no corner cutting** (a diagonal step
+  needs both side cells open), costs 5 for a straight step and 7 for a
+  diagonal (×1.4) times a per-span cost byte (1–254; the game's mud,
+  danger, or a tower's slow), as whole numbers: no float in the search,
+  the same result on every machine. **Dial's bucket queue**, branch-free
+  relaxes, **arrows written as cells settle**, any number of goals
+  (several exits, several players).
+- **A limit** stops the search at a distance (a monster's interest
+  range); only touched spans are reset next time.
+- **Fields are values the game owns** (`Field`: distance + arrow per
+  span), rebuilt when it says so: after a tower is placed (50 µs at
+  64×64), or when the chased player has moved a cell (see D142 for why
+  a slightly old field is fine). Several fields build in parallel on
+  the pool, one per job.
+- 4-way BFS stays inside for reachability checks only (D143).
+
+---
+
+## D142. Following a field: aim at the farthest cell in sight along it
+
+*2026-12-10, Phase 13b research.*
+
+**Question:** a field gives each cell an arrow; monsters following
+arrows cell by cell walk in 45° zig-zags. How do they walk straight
+and stay off the walls, and at what cost?
+
+**Evidence** (modules `follow` and `level`: point agents step 0.1 cell
+or 0.1 m a tick; the path's length divided by the true shortest path
+from polyanya on the same obstacles; tower-defense maps 64×64, 8 maps ×
+64 agents each; "bumps" are steps a wall stopped):
+
+| Method | random 35%: mean / worst | random 15% | serpentine | open with walls | wall bumps per agent | ns per agent per step |
+|---|---|---|---|---|---|---|
+| 4-way BFS, the cell's arrow | 1.239 / 1.355 | 1.248 / 1.407 | 1.024 / 1.184 | 1.281 / 1.408 | 0 | 17–19 |
+| 4-way BFS, look-ahead 8 | 1.040 / 1.143 | 1.073 / 1.262 | 1.006 / 1.021 | 1.139 / 1.320 | 0 | 75–123 |
+| 8-way, the cell's arrow | 1.148 / 1.234 | 1.083 / 1.166 | 1.020 / 1.071 | 1.062 / 1.117 | 0 | 17–18 |
+| 8-way, arrows blended between 4 cells | 1.080 / 1.139 | 1.048 / 1.180 | 1.017 / 1.046 | 1.051 / 1.101 | 0–0.8 | 29–33 |
+| **8-way, look-ahead 4** | **1.027 / 1.084** | **1.017 / 1.062** | **1.006 / 1.021** | 1.028 / 1.076 | **0** | 60–73 |
+| 8-way, look-ahead 8 | 1.026 / 1.082 | 1.013 / 1.062 | 1.006 / 1.021 | 1.014 / 1.065 | 0 | 73–137 |
+| 8-way, look-ahead 16 | 1.026 / 1.082 | 1.012 / 1.062 | 1.006 / 1.021 | **1.005 / 1.058** | 0 | 69–254 |
+| 8-way BFS (diagonal = 1), look-ahead 8 | 1.028 / 1.122 | 1.020 / 1.103 | 1.006 / 1.021 | 1.019 / 1.176 | 0 | 79–132 |
+| eikonal gradient, blended | 1.074 / 1.136 | 1.035 / 1.133 | 1.015 / 1.036 | 1.010 / 1.081 | 0–1.5 | 20–23 |
+
+"Look-ahead k" walks the field's arrows k cells from the agent's cell
+and aims at the farthest one with a clear straight line to it (a grid
+line-of-sight walk; through a corner both side cells must be open).
+Looking again every step costs the 60–250 ns above; **looking again only
+when the agent reaches its aim's cell, a wall stops it, or 10 ticks
+pass** cost 12–30 ns per agent per tick in the 500-chaser run (D144).
+
+On the 3D levels (D140; 500 chasers 5–60 m from the player):
+
+| Level | Method | Mean | Worst | Arrived | ns per agent step |
+|---|---|---|---|---|---|
+| 60 m | spans 0.4 m, arrow to the next span | 1.071 | 1.230 | 500/500 | 19 |
+| 60 m | **spans 0.4 m, look-ahead 8** | **1.026** | **1.180** | 500/500 | 35 |
+| 60 m | polygons 0.2 m, funnel over 8 | 1.026 | 1.309 | 499/500 | 139 |
+| 120 m | spans 0.4 m, arrow to the next span | 1.065 | 1.300 | 500/500 | 19 |
+| 120 m | **spans 0.4 m, look-ahead 8** | **1.023** | 1.235 | 500/500 | 40 |
+| 120 m | spans 0.4 m, look-ahead 16 | 1.016 | 1.233 | 500/500 | 56 |
+| 120 m | polygons 0.2 m, funnel over 8 | 1.015 | 1.181 | 467/500 | — |
+
+**A path from A to B** (click to move; 300 pairs 10–60 m apart):
+
+| Level | A* over spans 0.4 m (5/7 costs, octile estimate, stamped so nothing is cleared) | + pulled straight by line of sight | length / shortest | polyanya (navmesh 0.2 m) |
+|---|---|---|---|---|
+| 60 m | 57 µs, 1,016 spans expanded | +3.5 µs | 1.018 (worst 1.062) | 36 µs, exact |
+| 120 m | 97 µs, 1,502 spans expanded | +4.2 µs | 1.016 (worst 1.066) | 56 µs, exact |
+
+**Decision:**
+- **Agents aim at the farthest span in sight along the field's arrows**
+  (look-ahead 8 by default, the game may change it), re-aiming when they
+  reach the aim's cell, are blocked, or every 10 ticks. 0.5–2.7%
+  longer than the shortest path on mazes, never against a wall. Arrows
+  blended between cells are the cheap option for crowds of 10,000+ that
+  don't need it (1–8% longer, they graze corners).
+- An agent that can see its goal goes straight for it (the field's
+  goal is one of the cells in sight).
+- **`NavGrid::path(a, b)`: A* over spans with the field's costs, then
+  pulled straight.** 60–100 µs a query is fine for clicks; for many
+  agents with one goal, use a field.
+- 4-way fields and the eikonal (fast marching) field are not used:
+  4-way paths are 24–28% long; the eikonal field takes 1.5–3× as long
+  to build, and its gradient grazes corners.
+
+---
+
+## D143. "Would this tower block the path?": a search per check, and every cell's answer at once
+
+*2026-12-10, Phase 13b research.*
+
+**Question:** in a maze tower defense, a tower may lengthen the path
+but never close it, nor shut a monster in. How fast can a placement be
+checked, for the cell under the mouse and for every cell (to colour
+where building is allowed)?
+
+**Reachability needs only 4-way links:** a diagonal step is allowed only
+when both side cells are open (D141), and then the two cells are also
+joined through either side cell; so cells reachable 8-way are exactly
+those reachable 4-way.
+
+**Evidence** (module `td`; required cells: the spawn plus the cells of
+200 monsters; every open cell tried as a 1×1 tower, every open 2×2 as a
+2×2 tower; µs a check):
+
+| Map | Candidates (blocking) | Search per check: BFS from the goal with the cells closed, stopping once every required cell is reached | Ring test first, then the search | Fell through to the search | **Every cell at once** (1×1; one Tarjan pass, 8 maps rotated) |
+|---|---|---|---|---|---|
+| random 35% 32×24, 1×1 | 337 (187) | 0.52 | 0.21 | 22% | 4.7 / 10.6 |
+| random 35% 32×24, 2×2 | 106 (102) | 0.21 | 0.08 | 7% | |
+| random 35% 64×64, 1×1 | 2,513 (397) | 4.82 | 2.73 | 47% | **48.6 / 59.3** |
+| random 35% 64×64, 2×2 | 658 (248) | 4.18 | 3.99 | 66% | |
+| random 35% 128×128, 1×1 | 10,055 (396) | 70.6 | 35.3 | 48% | 216.6 / 243.6 |
+| random 35% 128×128, 2×2 | 2,860 (388) | 70.8 | 64.1 | 80% | |
+| open 64×64, 1×1 | 4,096 (193) | 9.09 | 0.017 | 0% | 34.8 / 69.5 |
+| serpentine 64×64, 1×1 | 2,206 (1,929) | 2.12 | 1.64 | 79% | 19.3 / 21.2 |
+
+- **The ring test**: walk the 8 (or 12) cells around the footprint; if
+  its open side neighbours all lie in one unbroken run of open cells,
+  closing the footprint can't separate anything (they stay joined
+  around it). It decides at once on open ground, where an early game
+  spends its time; in mazes half the checks still need the search.
+- **Every cell at once**: one depth-first pass from the goal (Tarjan's
+  articulation points) finds, for each cell, whether removing it cuts off
+  a part of the map holding a required cell. 49 µs at 64×64 against
+  2,513 searches × 4.8 µs = 12 ms: ~250× faster. It works for single
+  cells only (removing a 2×2 block isn't removing one vertex). All
+  three methods agreed on every candidate.
+
+**Decision:**
+- `NavGrid::would_block(cells, required)`: the ring test, then the
+  early-stopping 4-way search. For any footprint; the hover check costs
+  at most ~70 µs at 128×128.
+- `NavGrid::cut_cells(goal, required, &mut out)`: every single cell's
+  answer in one pass, rebuilt each frame the building overlay shows
+  (monsters move, so the required cells change).
+- **Required cells are the game's to give**: the spawns, the cells
+  monsters stand on (a tower can't shut one in), any other goal. A
+  2×2-tower game whose towers sit on a 2×2 lattice uses a grid of that
+  size and gets the one-pass map too.
+
+---
+
+## D144. Crowds chasing: the field, then kiln-physics' separation, moving along the spans
+
+*2026-12-10, Phase 13b research.*
+
+**Question:** "500 monsters path to the player around walls ... inside
+the frame budget": what does a tick cost, and how do the monsters keep
+from piling into one spot?
+
+**Evidence** (module `crowd`: D140's 120 m level, 2 floors, spans from
+kiln-physics at 0.4 m; 500 monsters 5–35 m from a standing player, 4
+m/s, 600 ticks; a field within 45 m: 505 µs, 24,310 spans; µs a tick):
+
+| Avoidance | Threads | Steer (look-ahead) | Avoid | Move (along spans, sliding) | Within 3 m after 10 s | Pairs overlapping > 10 cm | Mean distance |
+|---|---|---|---|---|---|---|---|
+| none | 1 | 6 | 0 | 3 | 500 | 43,213 | 1.2 m |
+| **kiln-physics `separate`** (D120) | 1 | 12 | **68** | 5 | 163 | 1,481 | 3.9 m |
+| kiln-physics `separate` | 8 | 12 | 68 | 6 | 163 | 1,481 | 3.9 m |
+| ORCA (`dodgy` 0.3) | 1 | 15 | 439 | 4 | 32 | 2 | 9.3 m |
+
+- **Separation makes a ring round the player** at 1/6.5 of ORCA's cost.
+  ORCA's polite velocities jam the monsters in the doorways: only 32 of
+  500 reach the player in 10 s. A chaser game wants the crowd to press
+  in; ORCA suits people walking past each other.
+- Same results on 1 and 8 threads (at 500 bodies `separate` stays on
+  one thread, below its threshold).
+- **Moving along the spans** (step to the neighbouring span, slide on
+  x or z if blocked, the height is the span's) is 6–12 ns a monster.
+  The capsule mover (D119) costs 3–6 µs a move; it stays for the
+  player and anything that jumps.
+- A field within 45 m costs ~0.5 ms; rebuilt only when the player
+  enters another cell (every ~6 ticks at 4 m/s on 0.4 m cells), it is
+  ~0.1 ms a tick on average. Monsters that can see the player go
+  straight at them, so a field a few ticks old shows nowhere.
+
+**Decision:**
+- The frame's work for chasers: build the field when the goal's cell
+  changes (on a job, beside other tick work, if the game wants);
+  `steer` each monster (look-ahead, D142); add `Grid::separate`'s
+  push; `NavGrid::step` moves it along the spans. The done-when's
+  budget is met with room: ~0.2 ms a tick for 500.
+- **Each monster's speed is its own** (a slow effect scales it); the
+  field is the same for every speed. Flying things ignore the grid.
+- No ORCA in the engine; `dodgy` is the measured option if a game
+  needs polite crowds.
+
+---
+
+## D145. Determinism and the job pool for navigation
+
+*2026-12-10, Phase 13b research.*
+
+**Decision** (from D141–D144's runs):
+- Searches use whole-number costs and a fixed neighbour order; ties
+  resolve the same way on every machine. Line of sight, steering and
+  moving use `+ − × ÷`, `sqrt` and `floor` only (D121).
+- Several fields build in parallel, one per job (5.4× on 8 threads);
+  steering and moving split into fixed-size chunks of monsters (D69).
+  Results never depend on the thread count.
+- Fields, grids and search scratch are values the game owns and
+  snapshots as it likes; a field can always be rebuilt from the grid
+  and its goal, so a snapshot may leave it out and rebuild on load.
+- Nothing allocates per tick: the grid, fields, queues and A*'s scratch
+  are sized at build time (`with_capacity`) and reused.

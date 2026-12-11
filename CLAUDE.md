@@ -145,7 +145,7 @@ only while the user is at the machine.
   the mobs' path; Phase 13b comes before it), later a 3D action RPG with
   decay, slow and drain effects. Each phase's research checks they stay
   possible.
-- `docs/DECISIONS.md`: every decision with its evidence (D1–D139)
+- `docs/DECISIONS.md`: every decision with its evidence (D1–D145)
 - `docs/REVIEW-2026-12-09.md`: the open review findings and their fix plan
 - `docs/ARCHITECTURE.md`: crate layers and ownership
 - `docs/PERFORMANCE.md`: the speed rules
@@ -915,10 +915,44 @@ were in the session scratchpad):
 - Played by the user on Windows (2026-12-10): "played great and felt
   good".
 
-**Next:** ROADMAP puts Phase 13b (`kiln-nav`) before the maze tower
-defense; ask the user. CI for the Phase 15 build push (2cae158): ask
-the user what the Actions tab shows. CI passed for the Phase 14 build
-push (10810ec; confirmed 2026-12-10).
+CI for the Phase 15 build push (2cae158) failed only at the Linux
+job's last step, `cargo doc` (a public doc linked a private constant);
+fixed in 1f7c1b9, which also added CI's doc command to the list above.
+Ask the user what the Actions tab shows for 1f7c1b9, and for the
+Windows job.
+
+**Phase 13b research decided** (D140–D145; numbers in DECISIONS; the
+scratch program `nav` (modules `td`, `follow`, `level`, `crowd`, with
+rerecast 0.5.1, polyanya 0.18, pathfinding 4.17 and dodgy 0.3 as
+baselines) was in the session scratchpad):
+- D140: **`kiln-nav` = one `NavGrid` of walkable spans** (per cell,
+  each standing height, four links); flat grids are one span per cell
+  (the tower defense), 3D grids are **built at run time from the
+  physics `Level`**: rays down each column, an upright capsule the
+  agent's size for room, links within the climb. No navmesh, no Recast
+  in the engine: polygon fields were 13× cheaper but the paths no
+  better, and walking polygons broke in three ways. rerecast's spans
+  dropped a 30° ramp (its ledge filter vs a 0.4 m climb at 0.4 m cells).
+- D141: fields = 8-way Dijkstra, costs 5/7 × a cost byte per span,
+  Dial's buckets, branch-free, arrows written as cells settle, any
+  number of goals, an optional distance limit. **Benchmarks of searches
+  must rotate over several maps**: one map run 50 times lets the branch
+  predictor learn the maze (small random maps read 6–9× fast).
+- D142: agents aim at the farthest span in sight along the arrows
+  (look-ahead 8), re-aiming on reaching it, on a wall, or every 10
+  ticks; `NavGrid::path` = A* + pulling for clicks.
+- D143: `would_block` (ring test, then an early-stopping 4-way search;
+  4-way reachability equals 8-way without corner cutting) and
+  `cut_cells` (one Tarjan pass: every 1×1 cell's answer, for the build
+  overlay). Required cells (spawns, monsters' cells) come from the game.
+- D144: chasers = field + `Grid::separate` + stepping along spans
+  (not the capsule mover, not ORCA): ~0.2 ms a tick for 500.
+- D145: whole numbers, fixed orders, fixed chunks; nothing allocates
+  per tick.
+
+**Next: Phase 13b's build** (`crates/nav`, a sandbox demo of 500
+chasers on the course, tests incl. a replay on 1/8 threads), once the
+user has seen the research.
 
 **Pending decisions:**
 - The **MSVC target** (`cargo-xwin`, which needs the user to accept

@@ -976,6 +976,34 @@ as the baseline.
 **Done when:** 500 monsters path to the player around walls in a baked
 level, inside the frame budget, identically in a replay.
 
+**Research decided (2026-12-10, D140–D145):**
+- **One structure, no navmesh:** a `NavGrid` of walkable spans (per
+  ground cell, each height an agent can stand at, linked to the
+  neighbouring cells' spans). A flat grid is one span per cell, so the
+  tower defense and the 3D game share everything. 3D grids are built at
+  run time from the physics `Level` (rays down each column, the agent's
+  capsule for room): it agrees with the character's collision, found
+  16–18% more ground than Recast and climbed a ramp Recast dropped.
+  Over navmesh polygons the fields were 13× cheaper but the paths no
+  better, and walking a navmesh proved fragile (D140).
+- **Fields:** 8-way Dijkstra, whole-number costs (5 straight, 7
+  diagonal, × a cost byte per span), a bucket queue, branch-free, arrows
+  written as cells settle, optional distance limit: 50 µs for a 64×64
+  maze, 0.2–0.5 ms for 40–45 m round a player in 3D (D141).
+- **Following:** aim at the farthest span in sight along the arrows
+  (0.5–2.7% longer than the shortest path, never against a wall, 12–30
+  ns a monster a tick); A* + line-of-sight pulling for single paths
+  (60–100 µs) (D142).
+- **Tower placement:** a ring test plus an early-stopping search per
+  check (≤70 µs at 128×128); every cell's answer in one Tarjan pass for
+  the build overlay (49 µs at 64×64, ~250× faster than a search per
+  cell). Required cells (spawns, monsters' cells) are the game's (D143).
+- **Crowds:** the field, then kiln-physics' `separate` (ORCA cost 6.5×
+  and jammed the doorways), moving along the spans instead of the
+  capsule mover: ~0.2 ms a tick for 500 chasers (D144). Whole numbers,
+  fixed orders, chunks of fixed size: the same bits on any thread count
+  (D145).
+
 ---
 
 ## Phase 14: `kiln-audio`: sound (done)
