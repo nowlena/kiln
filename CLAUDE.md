@@ -57,6 +57,7 @@ something they can run at the end of each phase.
 cargo test --workspace                          # everything
 cargo test --workspace --all-features           # + the backtraces test
 cargo clippy --workspace --all-targets          # also run with --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features   # CI's doc check: run before pushing
 cargo bench -p kiln-math
 cargo bench -p kiln-core                         # handles and the pool
 cargo bench -p kiln-trace --features enabled
@@ -911,9 +912,12 @@ were in the session scratchpad):
   through `Runner` + `Frame::headless` into an `Offscreen`, then
   `read_pixels` → PNG (the session's `strike-shots`; not kept).
 
-**Next:** the user plays Strike Flight on Windows (the hand check),
-then the next phase: ROADMAP puts Phase 13b (`kiln-nav`) before the
-maze tower defense; ask the user. CI passed for the Phase 14 build
+- Played by the user on Windows (2026-12-10): "played great and felt
+  good".
+
+**Next:** ROADMAP puts Phase 13b (`kiln-nav`) before the maze tower
+defense; ask the user. CI for the Phase 15 build push (2cae158): ask
+the user what the Actions tab shows. CI passed for the Phase 14 build
 push (10810ec; confirmed 2026-12-10).
 
 **Pending decisions:**

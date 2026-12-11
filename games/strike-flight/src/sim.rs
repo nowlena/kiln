@@ -211,7 +211,7 @@ pub struct Enemy {
     pub hp: u16,
     /// Ticks since it spawned.
     pub age: u32,
-    /// Ticks spent inside the play area (it fires after [`HOLD_FIRE`]).
+    /// Ticks spent inside the play area (it fires after 60, `HOLD_FIRE`).
     pub inside: u16,
     /// A path's own timer (`hover`: ticks held).
     pub timer: u16,

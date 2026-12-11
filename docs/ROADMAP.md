@@ -1152,12 +1152,18 @@ enough passes to need one; bloom and the rest of post-processing.
 **Effects** (moved here from "Beyond" for the target game): GPU-simulated
 particles at 100,000+; decals projected onto the ground; dissolve and
 decay shaders driven by Phase 10's per-instance values; emissive glow;
-beams and trails (drains).
+beams and trails (drains). **Readability** (the user's play of Strike
+Flight, 2026-12-10): its shots, enemy bullets (the pale ring) and
+pickups are sometimes hard to see, because everything is lit alike on a
+light ground. A game needs ways to make a thing stand out: glow per
+instance (emissive plus bloom), maybe rim light or outlines. Strike
+Flight's bullets and pickups are this phase's test case.
 
 **Done when:** a baked glTF scene looks like it does in a reference
 viewer, with shadows, at 60 fps; and a crowd of monsters can be poisoned,
 visibly decaying with particles and a pool on the ground, inside the
-frame budget.
+frame budget; and Strike Flight's bullets and pickups read clearly at a
+glance on its ground.
 
 ---
 
